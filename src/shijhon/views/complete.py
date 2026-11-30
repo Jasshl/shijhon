@@ -7,7 +7,7 @@ the owned songs in the release's disc and track order. The album's ``songCount``
 ``duration`` become the complete album's: the one documented change to an answer about an
 owned item. The owned songs' entries and every other field stay Navidrome's. Nothing is
 written: the album is filled on the first action on it or one of those songs
-(``views/commits.py``), or automatically when the fill policy allows (``fill/fills.py``).
+(``views/commits.py``), and by nothing else (``fill/fills.py``).
 
 The same album in lists - ``getArtist``, ``search3``, ``getAlbumList2``, ``getStarred2``
 (JSON and XML; the ID3 methods, whose albums open with ``getAlbum``) - carries the
@@ -20,9 +20,16 @@ selected library (``collection/visibility.py``): which albums, their order, pagi
 while its original songs (not added by Shijhon), as the library index has them, are the
 plan's owned songs, all selected; else its selected counts. Once filled, such an album
 listed with all of its original songs has Navidrome's whole-album counts there, its
-placeholders unselected (``collection/query_index.py``). The folder-based lists (``getAlbumList``,
-``getStarred``, ``search2``, ``getMusicDirectory``) stay Navidrome's, like the album's
-directory view.
+placeholders unselected (``collection/query_index.py``).
+
+The folder methods answer the same, in their form (Navidrome 0.64.2 builds them from the
+same albums and songs): ``getMusicDirectory`` of such an album is its directory with the
+missing tracks among its songs and the complete ``songCount`` (its ``duration`` too where
+Navidrome gives one), and ``getAlbumList``, ``getStarred`` and ``search2`` carry the
+complete counts as their ID3 twins do, and an artist's directory as ``getArtist`` does -
+it lists the selected library, so there an album carries them under the same condition
+as in a selected list (its original songs asked of the library index for the albums
+shown complete only).
 
 A catalog album ID of a release matched to an owned album opens that album. A match that
 is not ready within the open budget (a slow or unavailable catalog) leaves Navidrome's
@@ -39,10 +46,16 @@ from typing import Any
 
 from shijhon.fill.fills import Decision, Fills
 from shijhon.proxy.app import Forward, Handler, HandlerResult, RequestContext
-from shijhon.proxy.auth import CheckFailed
+from shijhon.proxy.auth import Caller, CheckFailed
 from shijhon.proxy.params import RestCall
 from shijhon.proxy.upstream import Upstream
-from shijhon.views.answers import LibraryAnswer, accepts_gzip, captured, library_answer
+from shijhon.views.answers import (
+    KEPT_DIRECTORY,
+    LibraryAnswer,
+    accepts_gzip,
+    captured,
+    library_answer,
+)
 from shijhon.views.entries import each, owned_album_song, seconds
 from shijhon.views.ids import CatalogId, song_id
 from shijhon.views.library_artists import LibraryArtists
@@ -56,6 +69,19 @@ LISTS: dict[str, str] = {
     "search3": "searchResult3",
     "getAlbumList2": "albumList2",
     "getStarred2": "starred2",
+    # ... and their folder twins.
+    "search2": "searchResult2",
+    "getAlbumList": "albumList",
+    "getStarred": "starred",
+    "getMusicDirectory": "directory",  # (an artist's: its children are albums)
+}
+# What marks an album among a directory's children, in JSON and in XML: a directory
+# without one (an album's, of songs) is not read for counts.
+_ALBUM_CHILD = (b'"isDir":true', b'isDir="true"')
+# An album's view (method -> its answer's element and its songs' key).
+VIEWS: dict[str, tuple[str, str]] = {
+    "getAlbum": ("album", "song"),
+    "getMusicDirectory": ("directory", "child"),
 }
 
 
@@ -68,11 +94,14 @@ class CompleteAlbums:
         self.library_artists = library_artists
 
     def wrap(self, inner: Handler | None) -> Handler:
-        """``getAlbum``: owned albums shown complete, the rest as ``inner`` answers them
-        (catalog albums' virtual views) or Navidrome."""
+        """``getAlbum`` and ``getMusicDirectory``: owned albums shown complete, the rest
+        as ``inner`` answers them (catalog albums' virtual views, artists' directories) or
+        Navidrome."""
 
         async def handle(call: RestCall, ctx: RequestContext) -> HandlerResult:
             try:
+                if call.name == "getMusicDirectory":
+                    return await self._directory(call, ctx, inner)
                 result = await self._view(call, ctx)
             except CheckFailed:  # no verdict on the credentials: the proxy's error
                 raise
@@ -84,6 +113,51 @@ class CompleteAlbums:
             return await inner(call, ctx) if inner is not None else None
 
         return handle
+
+    async def _directory(
+        self, call: RestCall, ctx: RequestContext, inner: Handler | None
+    ) -> HandlerResult:
+        """``getMusicDirectory``: the caller is checked before anything is looked up, and
+        an ID is an album's only when the caller's own directory answer says so - an
+        artist's directory never reaches the album matcher. That answer, read once, is
+        kept for the artist's additions (``KEPT_DIRECTORY``) and is the reply when nothing
+        is looked up. An album that may be completed is read again after its decision
+        (which can wait for the catalog): what is sent is what the caller may read then,
+        as for ``getAlbum``. A catalog album ID matched to an owned album opens that
+        album."""
+
+        async def rest() -> HandlerResult:
+            return await inner(call, ctx) if inner is not None else None
+
+        cid = CatalogId.parse(call.get("id") or "")
+        if (cid is not None and cid.kind != "al") or call.fmt == "jsonp" or ctx.head:
+            return await rest()
+        caller = await ctx.caller()
+        if caller is None:
+            return await rest()  # Navidrome's own credential error
+        if cid is not None:
+            result = await self._view(call, ctx)  # (the caller is known: one query)
+            return result if result is not None else await rest()
+        answer = await library_answer(self.upstream, call, caller=caller)
+        if answer is None:
+            return await rest()
+        found = await answer.parsed("directory")
+        children = found[1].get("child") if found is not None else None
+        rows = children if isinstance(children, list) else []
+        album = (
+            found is not None
+            and "parent" in found[1]
+            and not any(isinstance(row, dict) and row.get("isDir") for row in rows)
+        )
+        if not album:
+            ctx.kept[KEPT_DIRECTORY] = answer  # an artist's (or an error): as it is read
+            result = await rest()
+            return result if result is not None else answer.reply(compress=accepts_gzip(call))
+        album_id = call.get("id") or ""
+        if not await self.fills.viewable(album_id):
+            return answer.reply(compress=accepts_gzip(call))
+        # (Not the answer read before the decision: access may have changed meanwhile.)
+        return await self._completed(call, caller, album_id, None, None)
 
     def wrap_list(self, method: str, inner: Handler | None) -> Handler:
         """An album list (``LISTS``): as ``inner`` answers it (catalog additions) or
@@ -99,13 +173,21 @@ class CompleteAlbums:
                 result = None
             if call.fmt == "jsonp" or ctx.head:
                 return result
-            if (method == "search3" and call.get("albumCount") == "0") or not (
-                await self.fills.any_shown()
-            ):
-                return result  # no album entries, or none shown complete: nothing to count
+            plain = getattr(result, "plain", None)
+            if key == "directory" and plain is not None and not _lists_albums(plain):
+                return result  # an album's directory, as it came: nothing read again
+            if method in ("search2", "search3") and call.get("albumCount") == "0":
+                return result  # no album entries: nothing to count
+            # Whether any album is shown complete is a flag of the installation, kept a few
+            # seconds: known to be no, a list has nothing to count and needs no caller (the
+            # music gate stays lazy, ``tests/unit/test_lazy_music_gate.py``). Not known, it
+            # is asked of the database only for an accepted caller.
+            if self.fills.any_shown_known() is False:
+                return result
+            # Current credentials and library grant before anything is looked up.
             caller = await ctx.caller()
-            if caller is None:
-                return result  # current credentials and library grant before metadata work
+            if caller is None or not await self.fills.any_shown():
+                return result
             # A ready reply of the selected library (catalog additions to a search): sent
             # as it came unless a count changes, also a refusal's encoded bytes and headers.
             unchanged: HandlerResult = None
@@ -138,13 +220,22 @@ class CompleteAlbums:
         A selected library list counts the selected songs, which can match the plan's
         number while other songs are left out: there the album's original songs, as the
         list's snapshot has them, must be the plan's owned songs, all selected."""
+        directory = key == "directory"
+        if directory and not _lists_albums(answer.body):
+            return None
         found = await answer.parsed(key)
         if found is None:
             return None
         document, container = found
-        albums = [a for a in container.get("album") or [] if isinstance(a, dict)]
+        albums = [
+            a
+            for a in container.get("child" if directory else "album") or []
+            if isinstance(a, dict) and (not directory or a.get("isDir") is True)
+        ]
         shown = await self.fills.shown(str(a.get("id") or "") for a in albums)
         originals = answer.original_songs
+        if originals is None and answer.originals is not None and shown:
+            originals = await answer.originals(sorted(shown))
         changed = False
         for album in albums:
             ident = str(album.get("id") or "")
@@ -162,28 +253,49 @@ class CompleteAlbums:
     async def _view(self, call: RestCall, ctx: RequestContext) -> HandlerResult:
         album_id = call.get("id") or ""
         cid = CatalogId.parse(album_id)
-        if cid is not None:
-            if cid.kind != "al":
-                return None
-            owner = await self.fills.owner(str(cid.ref))  # no work: one query
-            if owner is None or await ctx.caller() is None:
-                return None  # a catalog album (virtual view), or Navidrome's error
-            call = rewrite(call, {"id"}, {album_id: owner})
-            album_id = owner
-        elif call.fmt == "jsonp" or ctx.head or not await self.fills.viewable(album_id):
-            return None
-        # Navidrome's own answer, as it is (nothing looked at): JSONP and HEAD.
-        as_it_is = Forward(call) if cid is not None else None
+        plain = call.fmt == "jsonp" or ctx.head  # Navidrome's own answer, nothing added
+        if (cid is not None and cid.kind != "al") or (cid is None and plain):
+            return None  # (a native ID in JSONP or HEAD: nothing looked at)
+        # The caller's credentials and library grant before anything is looked up (the
+        # selected library's answer asks for them in any case: no request more).
         caller = await ctx.caller()
-        if caller is None or call.fmt == "jsonp" or ctx.head:
-            return as_it_is  # (without a caller: Navidrome's own credential error)
+        if caller is None:
+            return None  # Navidrome's own credential error
+        if cid is not None:
+            owner = await self.fills.owner(str(cid.ref))  # one query
+            if owner is None:
+                return None  # a catalog album (its virtual view)
+            call = rewrite(call, {"id"}, {album_id: owner})
+            if plain:
+                # The catalog ID is the owned album's in every format, as in a directory:
+                # Navidrome's own answer to that album, nothing matched or added.
+                return Forward(call)
+            album_id = owner
+        elif not await self.fills.viewable(album_id):
+            return None
+        as_it_is = Forward(call) if cid is not None else None
+        return await self._completed(call, caller, album_id, None, as_it_is)
+
+    async def _completed(
+        self,
+        call: RestCall,
+        caller: Caller,
+        album_id: str,
+        answer: LibraryAnswer | None,
+        as_it_is: HandlerResult,
+    ) -> HandlerResult:
+        """The album's view with its missing tracks, when its plan fits Navidrome's answer
+        (``answer``: already read for the caller, else read here when needed)."""
         decision, why = await self.fills.view(album_id, (caller.username, call.client))
         if (decision is None or decision.release is None) and not why:
-            return as_it_is  # nothing to add or to log: the answer is not read
-        answer = await library_answer(self.upstream, call, caller=caller)
+            # Nothing to add or to log: the answer is not read (or as it was read).
+            return answer.reply(compress=accepts_gzip(call)) if answer is not None else as_it_is
+        if answer is None:
+            answer = await library_answer(self.upstream, call, caller=caller)
         if answer is None:
             return as_it_is
-        found = await answer.parsed("album")
+        container, field = VIEWS[call.name]
+        found = await answer.parsed(container)
         if answer.selected_view:
             if why and found is not None:
                 log.info("album view: %s: %s; the owned songs only", _named(found[1]), why)
@@ -196,7 +308,7 @@ class CompleteAlbums:
         library: Mapping[str, str] = (
             await self.library_artists.ids() if self.library_artists is not None else {}
         )
-        if not complete(album, decision, library):
+        if not complete(album, decision, library, field=field):
             return answer.reply(compress=accepts_gzip(call))
         answer.headers = [
             (key, str(album["songCount"]).encode())
@@ -207,21 +319,32 @@ class CompleteAlbums:
         return answer.reply(document=document, compress=accepts_gzip(call))
 
 
-def complete(album: dict[str, Any], decision: Decision, library: Mapping[str, str]) -> bool:
-    """Add the release's missing tracks to Navidrome's album entry (in place). False when
-    the answer does not hold the owned songs the plan links (then it is left as it is)."""
+def _lists_albums(body: bytes) -> bool:
+    """Whether a directory's answer has an album among its children (an artist's)."""
+    return any(mark in body for mark in _ALBUM_CHILD)
+
+
+def complete(
+    album: dict[str, Any], decision: Decision, library: Mapping[str, str], *, field: str = "song"
+) -> bool:
+    """Add the release's missing tracks to Navidrome's album entry (in place), or to its
+    directory (``field``: "child"). False when the answer does not hold the owned songs
+    the plan links (then it is left as it is)."""
     release = decision.release
     assert release is not None
-    songs = album.get("song")
+    songs = album.get(field)
     if not isinstance(songs, list):
         return False
+    described = album if field == "song" else _directory_album(album, songs)
     # Exactly the owned songs the plan links: any other song (a placeholder of a fill
     # running at this moment, a file added since) means Navidrome's answer has moved on.
     owned_ids = {str(s.get("id")) for s in songs if isinstance(s, dict)}
     if owned_ids != set(decision.links.values()) or len(owned_ids) != len(songs):
         return False
     missing = [t for t in release.tracks if t.ref not in decision.links]
-    added = each(missing, lambda t: owned_album_song(t, release, album, library=library), "track")
+    added = each(
+        missing, lambda t: owned_album_song(t, release, described, library=library), "track"
+    )
     if not added:
         return False
     shown = {e["id"] for e in added}
@@ -234,16 +357,38 @@ def complete(album: dict[str, Any], decision: Decision, library: Mapping[str, st
         return (_int(entry.get("discNumber"), 1), _int(entry.get("track"), 0),
                 int(ident.startswith("sh.")))  # fmt: skip
 
-    album["song"] = sorted([*songs, *added], key=place)
+    album[field] = sorted([*songs, *added], key=place)
     # Navidrome's album row can lag behind its songs (after placeholders were removed): the
-    # count is the list's, the length its own unless the row disagrees with the list.
+    # count is the list's, the length its own unless the row disagrees with the list. (A
+    # directory has a length only where Navidrome gives it one.)
     extra = sum(seconds(t.duration_ms) for t in missing)
-    if _int(album.get("songCount"), -1) == len(songs):
-        album["duration"] = _int(album.get("duration"), 0) + extra
-    else:
-        album["duration"] = sum(_int(s.get("duration"), 0) for s in songs) + extra
+    if field == "song" or "duration" in album:
+        if _int(album.get("songCount"), -1) == len(songs):
+            album["duration"] = _int(album.get("duration"), 0) + extra
+        else:
+            album["duration"] = sum(_int(s.get("duration"), 0) for s in songs) + extra
     album["songCount"] = len(songs) + len(added)
     return True
+
+
+def _directory_album(directory: Mapping[str, Any], songs: list[Any]) -> dict[str, Any]:
+    """The album of Navidrome's directory of it, as far as the added songs' entries read
+    an album entry (``entries.owned_album_song``): the directory's own ID, name and cover,
+    and what its songs say of their album - a placeholder copies those from an owned file
+    too."""
+    first: Mapping[str, Any] = next((s for s in songs if isinstance(s, dict)), {})
+    album: dict[str, Any] = {
+        "id": directory.get("id"),
+        "name": directory.get("name") or first.get("album"),
+        "year": first.get("year"),
+        "genre": first.get("genre"),
+        "genres": first.get("genres"),
+        "artists": first.get("albumArtists"),
+        "displayArtist": first.get("displayAlbumArtist"),
+    }
+    if isinstance(directory.get("coverArt"), str):
+        album["coverArt"] = directory["coverArt"]
+    return album
 
 
 def _int(value: Any, default: int) -> int:

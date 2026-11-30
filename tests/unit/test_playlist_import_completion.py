@@ -19,6 +19,7 @@ from shijhon.playlists import import_completion
 from shijhon.playlists.import_completion import align, changes, merge
 from shijhon.playlists.imports import Imports
 from shijhon.playlists.model import PlaylistError, Track
+from tests.unit.test_collection_workspace import signed_in
 from tests.unit.test_playlist_import_batches import Native, prepare_native, process_until
 from tests.unit.test_playlist_requests import service_at
 
@@ -194,7 +195,7 @@ def planned(
     return target, plan
 
 
-def test_owner_example_keeps_edits_and_places_found_songs_next_to_their_neighbours() -> None:
+def test_owner_example_keeps_edits_and_places_found_songs_next_to_their_neighbors() -> None:
     # Import A B C D E; C and E missing, so A B D was published. The owner removed B
     # and added X; Recheck finds C and E.
     rows = [matched("a"), matched("b"), matched("c"), matched("d"), matched("e")]
@@ -270,7 +271,7 @@ def test_merge_skips_entries_still_missing_and_alignment_is_bounded(
 
 
 def test_alignment_of_a_large_reordered_playlist_stays_fast() -> None:
-    """Swapped neighbours in a long list of distinct songs: the quadratic matcher is not
+    """Swapped neighbors in a long list of distinct songs: the quadratic matcher is not
     used for so large an edited middle; every song keeps its entry."""
     previous = [f"song-{n}" for n in range(8000)]
     current = previous[:]
@@ -462,7 +463,11 @@ async def page(service: Any, ident: str, **kw: Any) -> str:
 
 async def context(service: Any, ident: str, **kw: Any) -> dict[str, Any]:
     render = AsyncMock(return_value=HTMLResponse("page"))
-    dashboard = SimpleNamespace(services=SimpleNamespace(playlists=service), _render=render)
+    dashboard = SimpleNamespace(
+        services=SimpleNamespace(playlists=service),
+        still_signed_in=lambda session: signed_in,
+        _render=render,
+    )
     await Pages(dashboard).render(SimpleNamespace(user_id="owner"), ident=ident, **kw)  # type: ignore[arg-type]
     shown: dict[str, Any] = render.call_args.kwargs["shown"]
     return shown

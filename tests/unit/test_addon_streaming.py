@@ -20,15 +20,11 @@ from shijhon.config import DeliverySettings
 from shijhon.delivery.addon import Addon, AddonError
 from shijhon.delivery.bulk import BulkAcquisition, effective_capacity
 from shijhon.delivery.pacing import Limits, Paces
-from shijhon.delivery.playback import (
-    Deliverer,
-    Departure,
-    NoSource,
-    PlaybackSettings,
-    Track,
-    file_plays,
-)
+from shijhon.delivery.playback import Deliverer
+from shijhon.delivery.plays import PlaybackSettings, Track
+from shijhon.delivery.signals import NoSource
 from shijhon.delivery.sources import Source, SourceRegistry
+from shijhon.delivery.traces import Departure, file_plays
 from shijhon.store import Store
 from tests.harness.library import tone
 
@@ -484,7 +480,7 @@ async def test_a_lookup_timeout_is_a_timeout_unless_it_was_another_request_s(
 ) -> None:
     """A lookup that took too long is the add-on's timeout, as audio's is; one this request
     shared - another request's lookup, waited for - is not counted again here."""
-    from shijhon.delivery import playback
+    from shijhon.delivery import signals
 
     async with world(tmp_path, [Server()]) as (d, sources):
         source = sources[0]
@@ -493,18 +489,18 @@ async def test_a_lookup_timeout_is_a_timeout_unless_it_was_another_request_s(
             raise AddonError("timeout", "ReadTimeout", shared=shared)
 
         monkeypatch.setattr(source.addon, "find", slow_lookup)
-        with pytest.raises(playback._Failed) as caught:
+        with pytest.raises(signals._Failed) as caught:
             await d._resolve_at(source, track(1), 2.0)
-        assert isinstance(caught.value, playback._TimedOut) is not shared
+        assert isinstance(caught.value, signals._TimedOut) is not shared
 
 
 def test_a_sign_in_answer_pauses_a_background_song_s_add_on() -> None:
     """A playlist preparation waits for an add-on whose operator must sign in, as for one
     rate limited - it is not ruled out for the song."""
-    from shijhon.delivery import bulk, playback
+    from shijhon.delivery import bulk, signals
 
     assert bulk._limited(AddonError("sign_in", "needs sign-in"))
-    assert bulk._limited(playback._SignIn("needs sign-in"))
+    assert bulk._limited(signals._SignIn("needs sign-in"))
     assert not bulk._limited(AddonError("failed", "add-on error (HTTP 503)"))
 
 
@@ -861,3 +857,389 @@ async def test_no_audio_at_the_add_ons_for_a_song_whose_file_plays_is_noted_so(
         with file_plays(), anyio.fail_after(10), pytest.raises(NoSource):
             await d.open(track(3), None, departure=departure)
         assert not d.recent[-1].file and "the client left" in d.recent[-1].ended
+
+
+# --- a plain link that answers with an HLS playlist -------------------------------------------
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "content_type", ["application/vnd.apple.mpegurl", "application/octet-stream", "text/plain"]
+)
+async def test_a_plain_link_that_answers_with_an_hls_playlist_is_joined(
+    tmp_path: Path, content_type: str
+) -> None:
+    """The link names no playlist (no ``manifest``, no ``.m3u8``): its answer's content
+    type says it is one, or - a generic or text type - its first bytes do."""
+    import shutil
+
+    from shijhon.delivery.dash import Dash
+    from tests.harness.hls_fixtures import hls_audio
+    from tests.unit import test_hls_join
+
+    playlists = test_hls_join.Server(hls_audio("unit-plain-hls", 6, "ts"))
+    playlists.content_type = content_type
+    addon = Server("demo.plain-hls")
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if "/stream/" in request.url.path:
+            return httpx.Response(200, json={"url": "https://lists.example/t/1/play"})
+        if request.url.host in ("lists.example", "cdn.example"):
+            return await playlists.handle(request)
+        return await addon.handle(request)
+
+    async with world(tmp_path, [addon]) as (d, sources):
+        source = sources[0]
+        await source.http.aclose()
+        source.http = source.addon.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        d.dash = Dash(tmp_path / "dash", shutil.which("ffmpeg") or "ffmpeg")
+        song = Track("1", "DMXXX2600001", "Song 1", "Demo", 6000)
+        with anyio.fail_after(20):
+            opened = await d.open(song, None)
+        try:
+            assert opened.body is not None
+            data = b"".join([chunk async for chunk in opened.body])
+        finally:
+            await opened.close()
+    assert data[4:8] == b"ftyp" and data.find(b"moov") < data.find(b"mdat")
+    lists = [r for r in playlists.seen if r.url.host == "lists.example"]
+    assert len(lists) == 2  # (once as the link's answer, once by the join)
+    assert [r for r in playlists.seen if r.url.host == "cdn.example"]
+
+
+@pytest.mark.anyio
+async def test_audio_of_a_generic_type_is_read_on_as_it_came(tmp_path: Path) -> None:
+    """A small file of a generic content type has its first bytes read (it might be a
+    playlist): the answer goes on whole, from those bytes."""
+
+    class Generic(Server):
+        async def handle(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/a"):
+                self.calls.append(request)
+                headers = {
+                    "content-length": str(len(AUDIO)),
+                    "content-type": "application/octet-stream",
+                }
+                return httpx.Response(200, headers=headers, stream=Body())
+            return await super().handle(request)
+
+    server = Generic("demo.generic")
+    async with world(tmp_path, [server]) as (d, _):
+        with anyio.fail_after(10):
+            opened = await d.open(track(1), None)
+        try:
+            assert opened.body is not None
+            data = b"".join([chunk async for chunk in opened.body])
+        finally:
+            await opened.close()
+    assert data == AUDIO and server.asked("a") == 1
+
+
+async def _plain_hls_world(tmp_path: Path) -> tuple[Any, Server]:
+    """(handle, the playlists' server) for an add-on whose link names no playlist and
+    whose origin answers ranges, with a generic content type."""
+    from tests.harness.hls_fixtures import hls_audio
+    from tests.unit import test_hls_join
+
+    playlists = test_hls_join.Server(hls_audio("unit-plain-hls", 6, "ts"))
+    playlists.content_type = "application/octet-stream"
+    addon = Server("demo.plain-hls")
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if "/stream/" in request.url.path:
+            return httpx.Response(200, json={"url": "https://lists.example/t/1/play"})
+        if request.url.host in ("lists.example", "cdn.example"):
+            return await playlists.handle(request)
+        return await addon.handle(request)
+
+    return handle, playlists
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("origin", ["plain", "capped", "byte order mark", "flaky"])
+@pytest.mark.parametrize("first", ["head", "bytes=0-1", "bytes=200-", "bytes=60000-"])
+async def test_a_cold_head_short_range_or_seek_of_a_generic_link_is_the_song_s(
+    tmp_path: Path, first: str, origin: str
+) -> None:
+    """The first request for the song is a HEAD (one byte asked of the add-on), a short
+    range, a seek within the playlist's size or past its end (the origin answers 416): the
+    link's first bytes, read once, tell it is a playlist - the answer is the joined song's,
+    as the whole file asked for afterwards shows. Also from an origin that answers a range
+    with one byte at most ("capped"; "byte order mark": a playlist that starts with one, cut
+    by the cap), and from one whose first answer for those bytes is an HTTP 503 ("flaky")."""
+    import shutil
+
+    from shijhon.delivery.dash import Dash
+
+    handle, playlists = await _plain_hls_world(tmp_path)
+    cap = None if origin in ("plain", "flaky") else 1
+    playlists.cap = cap  # (an origin that answers a range with one byte at most)
+    if origin == "byte order mark":
+        playlists.bom = True
+    if origin == "flaky":  # (the first request for the first bytes alone: a 503)
+        failing = [True]
+        served = handle
+
+        async def handle(request: httpx.Request) -> httpx.Response:
+            if request.headers.get("range") == "bytes=0-63" and failing:
+                failing.clear()
+                return httpx.Response(503)
+            return await served(request)
+
+    async with world(tmp_path, [Server("demo.plain-hls")]) as (d, sources):
+        source = sources[0]
+        await source.http.aclose()
+        source.http = source.addon.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        d.dash = Dash(tmp_path / "dash", shutil.which("ffmpeg") or "ffmpeg")
+        song = Track("1", "DMXXX2600001", "Song 1", "Demo", 6000)
+
+        async def answer(
+            range_header: str | None, head: bool = False
+        ) -> tuple[int, dict[bytes, bytes], bytes]:
+            with anyio.fail_after(20):
+                opened = await d.open(song, range_header, head=head)
+            try:
+                data = b"" if opened.body is None else b"".join([c async for c in opened.body])
+            finally:
+                await opened.close()
+            return opened.status, dict(opened.headers), data
+
+        status, headers, data = await answer(None if first == "head" else first, first == "head")
+        _, _, whole = await answer(None)
+    assert whole[4:8] == b"ftyp" and len(whole) > 60_000
+    if first == "head":
+        assert status == 200 and data == b""
+        assert headers[b"content-length"] == str(len(whole)).encode()
+        assert headers[b"content-type"] == b"audio/mp4"
+    else:
+        start, _, end = first[6:].partition("-")
+        assert status == 206 and data == whole[int(start) : int(end) + 1 if end else None]
+    asked = [r for r in playlists.seen if r.url.host == "lists.example"]
+    # The request, the first bytes (up to #EXTM3U's seven and a byte order mark's three, a
+    # byte a time when capped), the join's - once for the link.
+    assert len(asked) <= {"plain": 3, "flaky": 3, "capped": 10, "byte order mark": 13}[origin]
+
+
+@pytest.mark.anyio
+async def test_a_generic_answer_is_let_go_as_soon_as_its_first_bytes_rule_out_a_playlist() -> None:
+    """A chunked FLAC of a generic type: its first chunk says FLAC, and the answer goes on
+    at once - not after its next chunk."""
+    from shijhon.delivery.plays import PLAYLIST, _sniffed
+
+    class Slow(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"fLaC\x00\x00\x00\x22"
+            await anyio.sleep(2)
+            yield b"rest"
+
+    response = httpx.Response(
+        200,
+        headers={"content-type": "application/octet-stream"},
+        stream=Slow(),
+        request=httpx.Request("GET", "https://cdn.example/a"),
+    )
+    began = anyio.current_time()
+    sniffed = await _sniffed(response)
+    assert anyio.current_time() - began < 0.5
+    assert sniffed.extensions[PLAYLIST] is False
+    first = await sniffed.aiter_bytes().__anext__()
+    assert first.startswith(b"fLaC")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("manifest", ["hls", "dash"])
+@pytest.mark.parametrize("tags", ["late", "none"])
+async def test_a_join_begins_while_a_catalog_song_s_tags_are_computed(
+    tmp_path: Path, manifest: str, tags: str
+) -> None:
+    """A catalog song played before its commit, its link an HLS playlist or a DASH manifest
+    joined first: the join's segments are asked for at once, not after its tags. Tags that
+    come later than the time they are waited for but before the join ends are in the file
+    served; none: the file as it is."""
+    import shutil
+    import time
+
+    from mutagen.flac import FLAC
+
+    from shijhon.delivery.dash import Dash
+    from shijhon.delivery.plays import Coming
+    from tests.harness.dash_fixtures import dash_audio
+    from tests.harness.hls_fixtures import hls_audio
+    from tests.unit import test_dash, test_hls_join
+
+    if manifest == "hls":
+        media = test_hls_join.Server(hls_audio("unit-tags-beside", 6, "flac"))
+        media.delays["seg_1.m4s"] = 1.0
+        url, hosts = test_hls_join.PLAYLIST, ("lists.example", "cdn.example")
+    else:
+        media = test_dash.Server(dash_audio("unit-tags-beside", 6))
+        media.segment_delay = 1.0
+        url, hosts = test_dash.MANIFEST, ("manifests.example", "cdn.example")
+    addon = Server("demo.tags")
+    asked: list[float] = []  # (when each segment was asked for)
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if "/stream/" in request.url.path:
+            return httpx.Response(200, json={"url": url, "manifest": manifest})
+        if request.url.host in hosts:
+            if request.url.host == "cdn.example":
+                asked.append(time.monotonic())
+            return await media.handle(request)
+        return await addon.handle(request)
+
+    computed: list[float] = []
+
+    async def work() -> str | None:
+        await anyio.sleep(0.6)
+        computed.append(time.monotonic())
+        return '{"TITLE": ["Made-up title"]}' if tags == "late" else None
+
+    async with world(tmp_path, [addon], dash_start="complete") as (d, sources):
+        source = sources[0]
+        await source.http.aclose()
+        source.http = source.addon.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        d.dash = Dash(tmp_path / "dash", shutil.which("ffmpeg") or "ffmpeg")
+        song = Track("1", "DMXXX2600001", "Song 1", "Demo", 6000, coming=Coming(work))
+        with anyio.fail_after(20):
+            opened = await d.open(song, None)
+        try:
+            assert opened.body is not None
+            data = b"".join([chunk async for chunk in opened.body])
+        finally:
+            await opened.close()
+    assert asked and computed and asked[0] < computed[0]  # (the join did not wait for them)
+    path = tmp_path / "served.flac"
+    path.write_bytes(data)
+    if tags == "late":
+        assert FLAC(path)["title"] == ["Made-up title"] and opened.final is not None
+    else:
+        assert "title" not in (FLAC(path).tags or {}) and opened.final is None
+
+
+def _tagged_world_handle(
+    manifest: str, media: Any, url: str, hosts: tuple[str, ...], addon: Server
+) -> Any:
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if "/stream/" in request.url.path:
+            return httpx.Response(200, json={"url": url, "manifest": manifest})
+        if request.url.host in hosts:
+            return await media.handle(request)
+        return await addon.handle(request)
+
+    return handle
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("manifest", ["hls", "dash"])
+async def test_a_link_s_file_stays_plain_once_it_went_out_plain(
+    tmp_path: Path, manifest: str
+) -> None:
+    """A catalog song played before its commit whose tags come only after its first whole
+    answer went out without them: a range of the same play and link - and one asked for
+    while the join ran - get the very file that answer was (its ETag, its bytes), not a
+    tagged copy (a link has one form, fixed at its first request)."""
+    import shutil
+
+    from shijhon.delivery.dash import Dash
+    from shijhon.delivery.plays import Coming
+    from tests.harness.dash_fixtures import dash_audio
+    from tests.harness.hls_fixtures import hls_audio
+    from tests.unit import test_dash, test_hls_join
+
+    if manifest == "hls":
+        media: Any = test_hls_join.Server(hls_audio("unit-one-form", 6, "flac"))
+        url, hosts = test_hls_join.PLAYLIST, ("lists.example", "cdn.example")
+    else:
+        media = test_dash.Server(dash_audio("unit-one-form", 6))
+        url, hosts = test_dash.MANIFEST, ("manifests.example", "cdn.example")
+    addon = Server("demo.one-form")
+    release = anyio.Event()
+
+    async def work() -> str | None:
+        await release.wait()
+        return '{"TITLE": ["Made-up title"]}'
+
+    async def answer(d: Deliverer, song: Track, range_header: str | None) -> tuple[Any, bytes]:
+        with anyio.fail_after(20):
+            opened = await d.open(song, range_header)
+        try:
+            data = b"" if opened.body is None else b"".join([c async for c in opened.body])
+        finally:
+            await opened.close()
+        return opened, data
+
+    async with world(tmp_path, [addon], dash_start="complete") as (d, sources):
+        source = sources[0]
+        await source.http.aclose()
+        handle = _tagged_world_handle(manifest, media, url, hosts, addon)
+        source.http = source.addon.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        d.dash = Dash(tmp_path / "dash", shutil.which("ffmpeg") or "ffmpeg")
+        song = Track("1", "DMXXX2600001", "Song 1", "Demo", 6000, coming=Coming(work))
+        results: dict[str, tuple[Any, bytes]] = {}
+
+        async def one(name: str, range_header: str | None) -> None:
+            results[name] = await answer(d, song, range_header)
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(one, "whole", None)
+            await anyio.sleep(0.05)
+            group.start_soon(one, "meanwhile", "bytes=5000-5050")
+        release.set()  # (the tags, now)
+        await anyio.sleep(0.1)
+        later, part = await answer(d, song, "bytes=12000-12050")
+    first, whole = results["whole"]
+    _, meanwhile = results["meanwhile"]
+    assert first.final is None  # (its tags were not there by the end of its join)
+    tag = dict(first.headers)[b"etag"]
+    assert dict(later.headers)[b"etag"] == tag and later.final is None
+    assert part == whole[12000:12051] and meanwhile == whole[5000:5051]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("pending", [True, False])
+@pytest.mark.parametrize("first", ["bytes=100-", None])
+async def test_a_refused_playlist_ends_as_any_failure_while_tags_are_pending(
+    tmp_path: Path, first: str | None, pending: bool
+) -> None:
+    """A playlist in several parts, the song's tags still being computed (or not): the
+    refusal is the attempt's like any other, never an exception group. A first whole
+    answer (the race) comes from the next add-on; a first seek, which has no file of a play
+    to go on with, ends as a failed seek does (``PinBroken``) - with tags pending or not."""
+    import shutil
+
+    from shijhon.delivery.dash import Dash
+    from shijhon.delivery.plays import Coming
+    from shijhon.delivery.signals import PinBroken
+    from tests.harness.hls_fixtures import hls_audio
+    from tests.unit import test_hls_join
+
+    media = test_hls_join.Server(hls_audio("unit-parts-pending", 6, "ts-parts"))
+    hls_addon, direct = Server("demo.parts"), Server("demo.direct")
+
+    async def work() -> str | None:
+        await anyio.sleep(5)
+        return None
+
+    async with world(tmp_path, [hls_addon, direct]) as (d, sources):
+        source = sources[0]
+        await source.http.aclose()
+        handle = _tagged_world_handle(
+            "hls", media, test_hls_join.PLAYLIST, ("lists.example", "cdn.example"), hls_addon
+        )
+        source.http = source.addon.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        d.dash = Dash(tmp_path / "dash", shutil.which("ffmpeg") or "ffmpeg")
+        coming = Coming(work) if pending else None
+        song = Track("1", "DMXXX2600001", "Song 1", "Demo", 3000, coming=coming)
+        if first is not None:
+            with anyio.fail_after(20), pytest.raises(PinBroken, match="several parts"):
+                await d.open(song, first)
+            return
+        with anyio.fail_after(20):
+            opened = await d.open(song, None)
+        try:
+            data = b"" if opened.body is None else b"".join([c async for c in opened.body])
+        finally:
+            await opened.close()
+        failure = sources[0].stats.last_failure or ""
+    assert direct.asked("a") == 1 and data and opened.status == 200
+    assert "ExceptionGroup" not in failure and "several parts" in failure

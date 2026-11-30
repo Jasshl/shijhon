@@ -11,6 +11,7 @@ from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import anyio
 import pytest
@@ -23,6 +24,7 @@ from shijhon.collection.policy import (
     shijhon_albums,
 )
 from shijhon.collection.query_index import Binding, Budgets, IndexPending, QueryIndex, SourcePage
+from shijhon.proxy.params import RestCall
 from shijhon.store import apply_migrations
 
 LIBRARY = "1"
@@ -435,6 +437,47 @@ async def test_a_large_random_pick_holds_distinct_visible_items(tmp_path: Path) 
         assert pick.total == visible.total
         past = await index.page(key, BINDING, "song", None, visible.total, 12, random=True)
         assert past.rows == []
+        await index.close()
+        group.cancel_scope.cancel()
+
+
+def genre_call(genre: str) -> RestCall:
+    query = urlencode([("size", "20"), ("genre", genre)]).encode()
+    return RestCall.build("getRandomSongs", "GET", b"/rest/getRandomSongs", query, [], None)
+
+
+@pytest.mark.anyio
+async def test_a_random_pick_of_a_genre_stays_quick_in_a_large_library(tmp_path: Path) -> None:
+    """getRandomSongs' genre (Navidrome's LIKE: any case, its wildcards) is matched by the
+    genre names first, then each song by them: a large library's first pick of a genre
+    takes a moment, not seconds, and holds exactly that genre's songs."""
+    songs = 6000
+    collection = tmp_path / "collection.sqlite3"
+    ids = library(collection, songs)
+    of_genre = {f"s{n}" for n in range(songs) if (n // 5) % 3 == 1}
+    async with anyio.create_task_group() as group:
+        index = QueryIndex(tmp_path / "cache" / "db", collection, group.start_soon)
+        key = await index.ensure(BINDING, "song", source(rows_of("song", ids["song"])), valid)
+        visible: set[str] = set()  # (the selection's songs: the facts built meanwhile)
+        while page := (await index.page(key, BINDING, "song", None, len(visible), 500)).rows:
+            visible |= {row["id"] for row in page}
+        of_genre &= visible
+        started = time.monotonic()
+        pick = await index.page(
+            key, BINDING, "song", None, 0, 20, random=True, song_filters=genre_call("genre 1")
+        )
+        took = time.monotonic() - started
+        assert took < 1.0, took
+        assert len(pick.rows) == 20 and {row["id"] for row in pick.rows} <= of_genre
+        assert pick.total == len(of_genre)
+        wildcard = await index.page(
+            key, BINDING, "song", None, 0, 20, random=True, song_filters=genre_call("Genre _")
+        )
+        assert wildcard.total == len(visible)
+        none = await index.page(
+            key, BINDING, "song", None, 0, 20, random=True, song_filters=genre_call("Jazz")
+        )
+        assert none.rows == [] and none.total == 0
         await index.close()
         group.cancel_scope.cancel()
 

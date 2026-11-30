@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% set title = "Licenses and credits" %}
+{% block main %}
+<div class="page-head">
+  <div class="page-title">
+    <h1>Licenses and credits</h1>
+    <p class="page-summary">Music in the library that was published with an open license, with the credit to pass on with it.</p>
+  </div>
+  <p><a href="{{ prefix }}/collection">Back to your collection</a></p>
+</div>
+<div class="notice notice-info" role="note">
+  <p>Each license is the one declared by whoever uploaded the release at its source. Neither the source nor Shijhon checked that declaration. The release's own page has the uploader's notes and any notice that belongs with the music; when you pass a recording on, pass on its credit, its license and that link.</p>
+</div>
+{% if releases %}
+<section class="group" aria-labelledby="credits-title">
+  <div class="group-head">
+    <h2 id="credits-title">Albums with a declared license</h2>
+    <p class="group-meta">{{ "{:,}".format(total) }} album{{ "s" if total != 1 }}{% if pages > 1 %}, {{ "{:,}".format(first) }} to {{ "{:,}".format(first + releases|length - 1) }} shown{% endif %}</p>
+    <p class="group-help">The line under each title is the album's credit. An album that names other artists for some songs lists them under <strong>Songs by other artists</strong>, each with its own credit.</p>
+  </div>
+  <div class="table-wrap">
+  <table class="table">
+    <thead><tr><th scope="col">Album</th><th scope="col">Artist</th><th scope="col">Declared license</th><th scope="col">Source</th></tr></thead>
+    <tbody>
+{% for release in releases %}
+      <tr>
+        <th scope="row">{{ release.title }}<span class="cell-sub">{{ release.credit }}</span>
+{% if release.tracks %}
+          <details class="inline-about"><summary>Songs by other artists ({{ release.tracks|length }})</summary>
+            <ul class="credit-tracks">
+{% for track in release.tracks %}
+              <li>“{{ track.title }}” by {{ track.artist }}, {{ release.license }}</li>
+{% endfor %}
+            </ul>
+          </details>
+{% endif %}
+        </th>
+        <td>{{ release.artist }}</td>
+        <td>{% if release.license_url %}<a href="{{ release.license_url }}" rel="license noreferrer noopener">{{ release.license }}</a>{% else %}{{ release.license }}{% endif %}</td>
+        <td>{% if release.source_url %}<a href="{{ release.source_url }}" rel="noreferrer noopener">Release page<span class="visually-hidden"> of {{ release.title }}</span></a>{% endif %}</td>
+      </tr>
+{% endfor %}
+    </tbody>
+  </table>
+  </div>
+{% if pages > 1 %}
+  <nav class="collection-pagination" aria-label="Pages of credits">{% if previous %}<a href="{{ previous }}">← Previous</a>{% endif %}<span>Page {{ page }} of {{ pages }}</span>{% if following %}<a href="{{ following }}">Next →</a>{% endif %}</nav>
+{% endif %}
+</section>
+{% else %}
+<div class="empty">
+  <p class="empty-title">No music with a declared open license in the library</p>
+  <p>Albums appear here when their catalog names a license, as the demo add-on's free music does.</p>
+</div>
+{% endif %}
+{% endblock %}

@@ -373,7 +373,8 @@ class NativeVisibility:
                 [(b"retry-after", b"1"), (b"x-shijhon-view-state", b"indexing")],
             )
         except SetupRequired as exc:
-            await self._send(sending, scope, 503, {"error": str(exc), "message": str(exc)})
+            message = exc.text(self.visibility.dashboard)
+            await self._send(sending, scope, 503, {"error": message, "message": message})
         except (
             AccessUnavailable,
             IndexFailed,

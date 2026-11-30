@@ -27,7 +27,8 @@ from shijhon.music_imports import (
     MusicImports,
     NativeFile,
 )
-from shijhon.music_imports import service as import_service
+from shijhon.music_imports import intake as import_intake
+from shijhon.music_imports import publishing as import_publishing
 from shijhon.store import Store
 from tests.harness.library import tone
 from tests.unit.test_collection import FakeAccess, song
@@ -298,13 +299,13 @@ async def test_upgrade_does_not_adopt_unproven_old_binding(harness, mismatch):
     assert refused.value.code == ("not_found" if mismatch == "library" else "configuration_changed")
 
 
-@pytest.mark.parametrize("terminal", ["cancelled", "done"])
+@pytest.mark.parametrize("terminal", ["canceled", "done"])
 async def test_terminal_import_deletes_unpublished_bytes_and_releases_quota(
     harness, terminal, monkeypatch
 ):
     h = harness
     states = ["rejected", "excluded", "skipped"]
-    if terminal == "cancelled":
+    if terminal == "canceled":
         states += ["received", "eligible", "matched", "copying", "joined"]
     job = await declared(h, [ManifestEntry(str(n), f"{n}.flac", 4) for n in range(len(states))])
     for item, state in zip(job["items"], states, strict=True):
@@ -328,7 +329,7 @@ async def test_terminal_import_deletes_unpublished_bytes_and_releases_quota(
     await h.store.execute("UPDATE music_import_jobs SET state='review'")
     assert not await h.service._release_unpublished()
     await h.store.execute("UPDATE music_import_jobs SET state=?", [terminal])
-    monkeypatch.setattr(import_service, "RECEIVED_CLEANUP_BATCH", 2)
+    monkeypatch.setattr(import_intake, "RECEIVED_CLEANUP_BATCH", 2)
     assert await h.service.tick()
     assert (
         await h.store.fetchone(
@@ -717,9 +718,9 @@ async def test_upload_rechecks_current_access_by_elapsed_time_not_chunk_count(ha
     item = result["items"][0]
     clock = [0.0]
     monkeypatch.setattr(
-        import_service,
+        import_intake,
         "time",
-        SimpleNamespace(time=import_service.time.time, monotonic=lambda: clock[0]),
+        SimpleNamespace(time=import_intake.time.time, monotonic=lambda: clock[0]),
     )
     checks = []
     original = h.access.authorize
@@ -752,9 +753,9 @@ async def test_upload_revocation_at_interval_or_before_receipt_discards_partial_
     item = result["items"][0]
     clock = [0.0]
     monkeypatch.setattr(
-        import_service,
+        import_intake,
         "time",
-        SimpleNamespace(time=import_service.time.time, monotonic=lambda: clock[0]),
+        SimpleNamespace(time=import_intake.time.time, monotonic=lambda: clock[0]),
     )
 
     async def stream():
@@ -824,7 +825,7 @@ async def test_changed_staging_after_review_cannot_publish(harness):
     assert not await harness.store.fetchone("SELECT 1 FROM collection_originals")
 
 
-@pytest.mark.parametrize("crash", ["intent", "linked", "scanned", "revoked", "cancelled"])
+@pytest.mark.parametrize("crash", ["intent", "linked", "scanned", "revoked", "canceled"])
 async def test_publication_recovery_retains_original_and_never_duplicates(
     harness, monkeypatch, crash
 ):
@@ -845,7 +846,7 @@ async def test_publication_recovery_retains_original_and_never_duplicates(
         async def stop():
             if crash == "revoked":
                 h.access.allowed = False
-            elif crash == "cancelled":
+            elif crash == "canceled":
                 await h.service.cancel("a", result["id"])
             else:
                 raise OSError("simulated scan failure")
@@ -854,12 +855,12 @@ async def test_publication_recovery_retains_original_and_never_duplicates(
     await h.service.tick()
     h.access.allowed = True
     status = await h.service.status("a", result["id"])
-    assert status["state"] == ("cancelled" if crash == "cancelled" else "paused")
+    assert status["state"] == ("canceled" if crash == "canceled" else "paused")
     assert not await h.store.fetchone("SELECT 1 FROM collection_originals")
     paths = list((h.root / "_imports").rglob("*.flac"))
     if crash != "intent":
         assert len(paths) == 1 and paths[0].read_bytes() == audio()
-    if crash == "cancelled":
+    if crash == "canceled":
         await h.service.resume("a", result["id"])
         assert not await h.service.tick()
         return
@@ -1325,7 +1326,7 @@ async def test_stop_after_manifest_capacity_cannot_insert_or_retain_late_reserva
     async def stop_after_capacity(owner, added=0):
         await capacity(owner, added)
         stopped = await h.service.cancel(owner, job["id"])
-        assert stopped["state"] == "cancelled" and stopped["total_files"] == 0
+        assert stopped["state"] == "canceled" and stopped["total_files"] == 0
 
     monkeypatch.setattr(h.service, "_capacity", stop_after_capacity)
     with pytest.raises(ImportError) as refused:
@@ -1345,7 +1346,7 @@ async def test_stop_after_manifest_capacity_cannot_insert_or_retain_late_reserva
     # A committed declaration can still replay after Stop without reacquiring quota.
     await h.service.cancel("a", next_job["id"])
     replay = await h.service.declare("a", next_job["id"], "page", entries)
-    assert replay["state"] == "cancelled" and replay["total_files"] == 1
+    assert replay["state"] == "canceled" and replay["total_files"] == 1
     assert (await h.store.fetchone("SELECT sum(reserved_size) FROM music_import_items"))[0] == 0
     third = await h.service.create("b", "third")
     assert (await h.service.declare("b", third["id"], "page", entries))["total_files"] == 1
@@ -1387,10 +1388,10 @@ async def test_batch_shares_one_scan_and_full_refresh_and_keeps_exact_file_proof
 async def test_bounded_phases_resume_without_starving_large_files(harness, monkeypatch, bound):
     h = harness
     if bound == "files":
-        monkeypatch.setattr(import_service, "PUBLISH_BATCH_FILES", 2)
+        monkeypatch.setattr(import_publishing, "PUBLISH_BATCH_FILES", 2)
     else:
         monkeypatch.setattr(
-            import_service,
+            import_publishing,
             "PUBLISH_BATCH_BYTES",
             len(audio()) * 2 if bound == "bytes" else len(audio()) - 1,
         )
@@ -1479,14 +1480,14 @@ async def test_stop_during_batch_retains_placed_files_and_atomic_completed_recei
         monkeypatch.setattr(h.service, "_credit", credited)
     assert await h.service.tick()
     stopped = await h.service.status("a", approved["id"])
-    assert stopped["state"] == "cancelled"
+    assert stopped["state"] == "canceled"
     completed = 1 if boundary == "receipt" else 0
     assert stopped["complete_files"] == completed
     assert (await h.store.fetchone("SELECT count(*) FROM collection_originals"))[0] == completed
     paths = list((h.root / "_imports").rglob("*.flac"))
     assert len(paths) == (1 if boundary == "placement" else 3)
     assert all(p.read_bytes() == audio() for p in paths)
-    assert (await h.service.resume("a", approved["id"]))["state"] == "cancelled"
+    assert (await h.service.resume("a", approved["id"]))["state"] == "canceled"
     while await h.service.tick():
         pass
     # Cleanup frees only files Stop prevented from being placed.
@@ -1494,7 +1495,7 @@ async def test_stop_during_batch_retains_placed_files_and_atomic_completed_recei
 
 
 @pytest.mark.parametrize("boundary", ["placement", "scan", "refresh", "receipt"])
-async def test_cancelled_task_restarts_remaining_batch_without_duplicate_credit(
+async def test_canceled_task_restarts_remaining_batch_without_duplicate_credit(
     harness, monkeypatch, boundary
 ):
     h = harness
@@ -1646,7 +1647,7 @@ async def test_stop_wins_after_final_upload_read_without_retained_bytes_or_lost_
         current = await original_job(*args, **kwargs)
         if not stopped and item["id"] in h.service._uploads and staged.stat().st_size == 4:
             stopped = True
-            assert (await h.service.cancel("a", job["id"]))["state"] == "cancelled"
+            assert (await h.service.cancel("a", job["id"]))["state"] == "canceled"
             live = await h.store.fetchone(
                 "SELECT * FROM music_import_items WHERE id=?", [item["id"]]
             )
@@ -1720,7 +1721,7 @@ async def test_received_commit_wins_while_stop_waits_and_retained_bytes_stay_res
     assert live["digest"] == hashlib.sha256(b"abcd").hexdigest()
     staged = h.root / "_imports" / ".incoming" / item["staging_name"]
     assert staged.read_bytes() == b"abcd"
-    assert (await h.service.status("a", job["id"]))["state"] == "cancelled"
+    assert (await h.service.status("a", job["id"]))["state"] == "canceled"
     next_job = await h.service.create("b", "next")
     with pytest.raises(ImportError) as full:
         await h.service.declare("b", next_job["id"], "page", [ManifestEntry("next", "two.flac", 4)])
@@ -2053,7 +2054,7 @@ async def test_actual_receive_crash_restart_then_stop_does_not_orphan_partial_by
         )
         assert not staged.exists()
         stopped = await h.service.cancel("a", ids["job"])
-        assert stopped["state"] == "cancelled" and stopped["received_files"] == 0
+        assert stopped["state"] == "canceled" and stopped["received_files"] == 0
         assert (
             await store.fetchone(
                 "SELECT reserved_size FROM music_import_items WHERE id=?", [ids["item"]]
@@ -2213,7 +2214,7 @@ async def test_album_copy_deadline_allows_time_for_its_bytes(harness, monkeypatc
 
 async def test_unindexed_file_does_not_starve_other_files_or_later_batches(harness, monkeypatch):
     h = harness
-    monkeypatch.setattr(import_service, "PUBLISH_BATCH_FILES", 2)
+    monkeypatch.setattr(import_publishing, "PUBLISH_BATCH_FILES", 2)
     job = await approved_batch(h, count=5)
     failed = min(job["items"], key=lambda i: i["id"])["id"]
     item = await h.service._item(job["id"], failed)

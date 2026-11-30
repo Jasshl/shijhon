@@ -13,6 +13,7 @@ import anyio
 
 from shijhon.catalog.base import CatalogError
 from shijhon.collection.contracts import Access, CollectionError
+from shijhon.locks import fenced
 from shijhon.playlists.import_completion import (
     CHANGED,
     align,
@@ -721,7 +722,11 @@ class Imports:
     ) -> None:
         from shijhon.playlists.import_publish import Publisher
 
-        await Publisher(self, data.get("actor")).step(connection, mix, ident, data)
+        # The run's intent, Navidrome's playlist and its identity - created, appended,
+        # replaced, renamed or reconciled - span both databases: inside the backup fence,
+        # whoever calls (the playlist worker, or a publication).
+        async with fenced(self.service.fence):
+            await Publisher(self, data.get("actor")).step(connection, mix, ident, data)
 
     async def reviewed(self, mix: dict[str, Any], data: dict[str, Any]) -> None:
         evidence = await self.evidence(mix["owner"], mix["id"])

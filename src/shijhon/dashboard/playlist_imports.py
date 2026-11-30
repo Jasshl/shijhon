@@ -15,9 +15,10 @@ from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 
 from shijhon.dashboard.auth import Session
+from shijhon.dashboard.core import HEADERS, Refused
 from shijhon.playlists.import_completion import changes as changes_of
 from shijhon.playlists.import_formats import COLUMNS, FORMATS, MAX_BYTES, MAX_ROWS
-from shijhon.playlists.model import Definition, PlaylistError
+from shijhon.playlists.model import PlaylistError
 
 if TYPE_CHECKING:
     from shijhon.dashboard.app import Dashboard
@@ -26,8 +27,6 @@ if TYPE_CHECKING:
 
 async def read_form(request: Request, *, max_bytes: int = MAX_BYTES) -> dict[str, str]:
     """Parse a bounded form in memory; no upload is written to disk."""
-    from shijhon.dashboard.app import HEADERS, Refused
-
     kind = request.headers.get("content-type", "")
     multipart = kind.split(";", 1)[0].lower() == "multipart/form-data"
     limit = max_bytes * 2 + 65536 if multipart else max_bytes * 3 + 65536
@@ -156,22 +155,13 @@ class Pages:
         connection = await service.repo.connection(session.user_id)
         if connection:
             try:
-                await service.connection(session.user_id)
+                await service.connection(
+                    session.user_id, guard=self.dashboard.still_signed_in(session)
+                )
             except PlaylistError as exc:
                 error = error or str(exc)
                 connection = None
-        listing = []
-        if connection:
-            listing = await service.repo.store.fetchall(
-                "SELECT m.*,r.state AS import_state,"
-                "json_extract(r.data,'$.skipped') AS missing_count"
-                " FROM playlist_mixes m JOIN playlist_imports i ON i.id=m.id"
-                " LEFT JOIN playlist_runs r ON r.id=(SELECT id FROM playlist_runs"
-                " WHERE mix=m.id ORDER BY created DESC LIMIT 1)"
-                " WHERE m.owner=? AND i.library=? ORDER BY m.rowid DESC LIMIT 100",
-                [session.user_id, service.requests.library],
-            )
-        else:
+        if not connection:
             ident = ""
         shown: dict[str, Any] | None = None
         if ident:
@@ -251,10 +241,6 @@ class Pages:
             error=error,
             connected=bool(connection),
             shown=shown,
-            listing=[
-                {**dict(r), "spec": Definition.model_validate_json(r["definition"])}
-                for r in listing
-            ],
             form=form or {},
             request_key=(form or {}).get("request_key", secrets.token_hex(16)),
             formats=FORMATS,

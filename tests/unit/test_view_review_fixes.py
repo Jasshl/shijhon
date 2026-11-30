@@ -83,6 +83,7 @@ async def test_complete_capture_passes_the_verified_caller(detail: bool) -> None
         viewable=AsyncMock(return_value=True),
         view=AsyncMock(return_value=(None, "unavailable")),
         any_shown=AsyncMock(return_value=True),
+        any_shown_known=lambda: None,
     )
     complete = CompleteAlbums(fills, upstream)
     asked = call("getAlbum" if detail else "getAlbumList2", [("id", "native")])

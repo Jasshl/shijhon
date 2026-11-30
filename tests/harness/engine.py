@@ -151,6 +151,12 @@ class _Idle:
     async def wait_idle(self) -> None:
         return None
 
+    async def files_changed(self, album_id: str, release_ref: str) -> bool:
+        return False
+
+    async def note_files(self, album_id: str, release_ref: str, changed: bool) -> bool:
+        return False
+
 
 async def track_lists_for(
     engine: PlaceholderEngine,

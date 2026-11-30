@@ -59,7 +59,7 @@ def world(
         # No history profile/key, API key, runner or real inference is needed.
         response = browser.submit(
             "playlists",
-            {"password": ADMIN_PASSWORD, "history_user": "", "backend": "none"},
+            {"history_user": "", "backend": "none"},
             "playlists/connection",
         )
         assert response.status_code == 303
@@ -165,10 +165,6 @@ def test_prompt_without_history_resolves_catalog_and_uses_direct_or_preview_publ
         service.curator.api = ai
 
     w.server.call(install)
-    form = browser.get("playlists/describe")
-    name_input = re.search(r'<input name="name"[^>]*>', form.text)
-    assert name_input and "Leave blank to choose automatically" in name_input[0]
-    assert "required" not in name_input[0] and "value=" not in name_input[0]
     response = browser.submit(
         "playlists",
         {
@@ -179,6 +175,11 @@ def test_prompt_without_history_resolves_catalog_and_uses_direct_or_preview_publ
         "playlists/connection",
     )
     assert response.status_code == 303
+    # (The form is offered once a usable AI connection is saved.)
+    form = browser.get("playlists/describe")
+    name_input = re.search(r'<input name="name"[^>]*>', form.text)
+    assert name_input and "Leave blank to choose automatically" in name_input[0]
+    assert "required" not in name_input[0] and "value=" not in name_input[0]
     response = browser.submit(
         "playlists/describe",
         {

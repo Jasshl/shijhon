@@ -148,7 +148,7 @@ def test_agent_reads_tags_playlists_and_sound_for_its_own_account(
                 song("Loud Window"): SongSound(tempo=172.0, energy=95, features={"party": 80}),
                 song("Fast Door"): SongSound(tempo=180.0, energy=90),
             }
-            sound.neighbours = [song("Slow Lamp"), song("Fast Door"), song("Plain Song")]
+            sound.neighbors = [song("Slow Lamp"), song("Fast Door"), song("Plain Song")]
             sound.matches = [song("Fast Door"), song("Plain Song")]
             sound.route = [song("Slow Lamp"), song("Fast Door"), song("Loud Window")]
 

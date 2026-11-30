@@ -84,8 +84,9 @@ def test_personal_navigation_profiles_and_installation_denials(world: DeliveryWo
     try:
         assert a.get("").headers["location"] == "/shijhon/collection"
         page = a.get("playlists")
-        assert page.status_code == 200 and "Connected as listener-a." in page.text
-        assert 'name="password" autocomplete="current-password" required' not in page.text
+        assert page.status_code == 200
+        assert "Connected as listener-a with your sign-in." in page.text
+        assert 'name="password"' not in page.text
         for path in (
             "addons",
             "playback",
@@ -104,11 +105,10 @@ def test_personal_navigation_profiles_and_installation_denials(world: DeliveryWo
             "catalog/check",
             "catalog/wait",
             "playback",
-            "library/policy",
-            "library/pass",
             "library/settings",
-            "library/review/other",
-            "library/no-match/other",
+            "library/album/other",
+            "library/bulk",
+            "library/bulk/stop",
             "cleanup/settings",
             "cleanup/downloads",
             "cleanup/check",
@@ -527,7 +527,7 @@ def test_personal_requests_idempotency_status_and_disconnect_are_isolated(
             assert await world.app.agents.oauth.verify_token(tb["access_token"]) is not None
 
         world.server.call(verify)
-        assert "Personal native request" in b.get("playlists/describe").text
+        assert "Personal native request" in b.get("playlists").text  # (Your playlists)
     finally:
         a.close()
         b.close()

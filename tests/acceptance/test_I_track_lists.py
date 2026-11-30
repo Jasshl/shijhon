@@ -1,4 +1,4 @@
-"""Suite I (continued) - what the library pass's reading of a track list must not do,
+"""Suite I (continued) - what the background check's reading of a track list must not do,
 against a real Navidrome.
 
 - A track the catalog lists under a new ID - at another number, on another disc - is the
@@ -9,6 +9,9 @@ against a real Navidrome.
 - A picked album (its release numbered differently from the owned files) gains a new
   track, but none on an owned song's number; a placeholder a part's own file plays for
   keeps that file when its length is corrected.
+- A song with no audio yet gets the corrected length under its own ID, also one that was
+  played; a song whose audio is saved keeps its length, also one saved while the reading
+  was under way (checked again under the song's lock).
 
 The stops in the middle of these are in ``test_R_stops.py``.
 """
@@ -94,7 +97,7 @@ async def test_a_track_under_a_new_id_is_not_added_beside_itself(
         before = await listed_songs(parts, made.album_id)
         lists = await track_lists_for(parts.engine, parts.store, parts.navidrome, listed)
         if how == "reading":
-            counts = await lists.run(dry_run=False, run_seconds=RUN_SECONDS)
+            counts = await lists.run(run_seconds=RUN_SECONDS)
             assert counts == {"read": 1, "same": 1}
             row = await parts.store.fetchone(
                 "SELECT left_out FROM release_refreshes WHERE ref = ?", [str(release.ref)]
@@ -136,7 +139,7 @@ async def test_a_catalog_that_alternates_between_two_answers_adds_nothing_twice(
             lists = await track_lists_for(
                 parts.engine, parts.store, parts.navidrome, answer, days=31 * month
             )
-            counts = await lists.run(dry_run=False, run_seconds=RUN_SECONDS)
+            counts = await lists.run(run_seconds=RUN_SECONDS)
             assert counts is not None and counts["read"] == 1
             seen.append((counts.get("added", 0), await listed_songs(parts, made.album_id)))
         expected = [
@@ -147,6 +150,76 @@ async def test_a_catalog_that_alternates_between_two_answers_adds_nothing_twice(
         ]
         assert seen == [(1, expected)] + [(0, expected)] * 4
         assert len(await assert_in_step(parts, made.folder)) == 4
+
+
+# --- lengths of songs that have no audio yet ---------------------------------------------
+
+
+async def test_a_reading_corrects_the_length_of_songs_that_have_no_audio_yet(
+    navidrome: NavidromeInstance, tmp_path: Path
+) -> None:
+    """A silent placeholder gets the length the catalog corrected, under the same song ID -
+    also one that was streamed or played, and one whose delivered audio expired and
+    reverted to silence. A song whose audio is saved keeps its length: one saved before
+    the reading, and one saved after the reading planned it (checked again under the
+    song's lock)."""
+    release = catalog_release("lists-lengths", "Lengths Album", "Player", 4)
+    longer = replace(
+        release, tracks=tuple(replace(t, duration_ms=t.duration_ms + 3000) for t in release.tracks)
+    )
+    async with engine_for(navidrome, tmp_path) as parts:
+        made = await parts.engine.materialize(release)
+        played, reverted, saved, racing = (made.created[t.ref] for t in release.tracks)
+        before = {made.created[t.ref]: t.duration_ms for t in release.tracks}
+        # Streamed while it stayed a silent placeholder, and played in Navidrome; delivered
+        # audio that expired and reverted to silence (the delivery stays a use).
+        await parts.store.execute(
+            "UPDATE placeholders SET last_used_at = 1 WHERE song_id = ?", [played]
+        )
+        navidrome.client().ok("scrobble", {"id": played, "submission": "true"})
+        await parts.store.execute(
+            "UPDATE placeholders SET last_used_at = 2, delivered_at = NULL,"
+            " state = 'placeholder' WHERE song_id = ?",
+            [reverted],
+        )
+        # Audio saved before the reading (its row says so; its file is left as it is).
+        await parts.store.execute(
+            "UPDATE placeholders SET state = 'delivered', delivered_at = 3 WHERE song_id = ?",
+            [saved],
+        )
+        correct = parts.engine.correct_length
+        raced: list[str] = []
+
+        async def saved_meanwhile(song_id: str, duration_ms: int) -> bool:
+            if song_id == racing:  # audio saved after the reading planned it, before its lock
+                await parts.store.execute(
+                    "UPDATE placeholders SET state = 'delivered', delivered_at = 4"
+                    " WHERE song_id = ?",
+                    [song_id],
+                )
+                raced.append(song_id)
+            return await correct(song_id, duration_ms)
+
+        parts.engine.correct_length = saved_meanwhile  # type: ignore[method-assign]
+        lists = await track_lists_for(parts.engine, parts.store, parts.navidrome, longer)
+        counts = await lists.run(run_seconds=RUN_SECONDS)
+        assert counts is not None and counts["read"] == 1 and raced == [racing]
+        assert counts.get("updated") == 2
+        rows = await placeholders(parts, release)
+        assert {str(r["song_id"]): int(r["duration_ms"]) for r in rows.values()} == {
+            **before,
+            played: before[played] + 3000,
+            reverted: before[reverted] + 3000,
+        }
+        assert {str(r["song_id"]) for r in rows.values()} == set(before)  # the same IDs
+        listed = {
+            str(s["id"]): int(s["duration"])
+            for s in await parts.navidrome.songs_of_album(made.album_id)
+            if not s.get("missing")
+        }
+        assert set(listed) == set(before)
+        assert all(listed[s] == round((before[s] + 3000) / 1000) for s in (played, reverted))
+        assert all(listed[s] == round(before[s] / 1000) for s in (saved, racing))
 
 
 # --- a credits repair under way -----------------------------------------------------------
@@ -194,7 +267,7 @@ async def test_a_credits_repair_under_way_keeps_what_a_refresh_wrote_meanwhile(
         ) -> Mapping[CatalogRef, tuple[CatalogRef, ...]]:
             if not refreshed:  # the repair has read its tracks and waits here
                 if how == "reading":
-                    counts = await lists.run(dry_run=False, run_seconds=RUN_SECONDS)
+                    counts = await lists.run(run_seconds=RUN_SECONDS)
                     assert counts is not None
                     refreshed.append(counts["updated"])
                 else:

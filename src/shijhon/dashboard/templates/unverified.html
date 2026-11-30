@@ -16,6 +16,12 @@
       <p class="notice-title">Navidrome gives no answer</p>
       <p>Shijhon can't confirm your account and library access without it. Reload this page once Navidrome answers again. You stay signed in.</p>
     </div>
+{% if disconnect_csrf|default("") %}
+    <h2>Disconnect downloads</h2>
+    <p>You can still delete the copy of your sign-in that Downloads keep. Unfinished preparation pauses until you connect downloads again and resume it.</p>
+    {% if disconnect_note|default("") %}<div class="notice notice-warn"><p>{{ disconnect_note }}</p></div>{% endif %}
+    <form method="post" action="{{ prefix }}/downloads/disconnect"><input type="hidden" name="csrf" value="{{ disconnect_csrf }}"><button class="btn-danger-fill">Disconnect downloads</button></form>
+{% endif %}
   </div>
 </main>
 {% from "_macros.html" import legal %}

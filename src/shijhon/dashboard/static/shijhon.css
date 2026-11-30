@@ -552,6 +552,95 @@ hr {
   display: none;
 }
 
+/* Finding a setting, under "Server" (settings_find.js): a quiet field with a magnifier;
+   what it finds opens in a list over the page, wider than the sidebar.
+   <form class="find"><input class="find-field" type="search">
+     <div class="find-list" role="listbox"><div role="option">…</div></div></form> */
+.find {
+  position: relative;
+  margin: var(--space-1) 0 var(--space-2);
+}
+.find::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 0.625rem;
+  width: 0.875rem;
+  height: 0.875rem;
+  background: var(--muted);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round'%3E%3Ccircle cx='7' cy='7' r='4.75'/%3E%3Cpath d='M10.5 10.5 14 14'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.find-field {
+  min-height: 2rem;
+  padding: 0.25rem 0.625rem 0.25rem 1.875rem;
+  background: var(--sunken);
+  border-color: transparent;
+  font-size: var(--text-sm);
+}
+.find-field:hover {
+  border-color: var(--rule);
+}
+.find-field:focus-visible {
+  background: var(--field);
+}
+.find-list {
+  position: fixed;
+  z-index: 40;
+  margin: 0;
+  padding: var(--space-1);
+  overflow-y: auto;
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-group);
+  box-shadow: var(--shadow-raised);
+  animation: find-in 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+@keyframes find-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+.find-list [role="option"] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+.find-list [role="option"]:hover {
+  background: var(--sunken);
+}
+.find-list [role="option"][aria-selected="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.find-label {
+  color: var(--ink);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.find-where {
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.find-list .find-all {
+  color: var(--accent);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.find-none {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
 /* Appearance and the account, at the foot of the sidebar. */
 .account {
   position: sticky;
@@ -708,10 +797,12 @@ hr {
 }
 
 /* Vertical rhythm between the blocks of a page. */
-.page > * + * {
+.page > * + *,
+.page-part > * + * {
   margin-top: var(--space-5);
 }
-.page > .page-head + * {
+.page > .page-head + *,
+.page-part > .page-head + * {
   margin-top: 0;
 }
 
@@ -882,7 +973,7 @@ hr {
 .more-settings[open] > summary {
   margin-bottom: var(--space-5);
 }
-.more-settings[open] .more-contents {
+.more-settings[open] > summary .more-contents {
   display: none;
 }
 /* (A form's own save, inside: the Catalog page's wait.) */
@@ -910,6 +1001,44 @@ hr {
 }
 .more-nested > .group-help {
   margin-bottom: var(--space-2);
+}
+/* The deeper level inside "Advanced settings": "Rarely changed", a lighter bar of its own
+   after the advanced groups. */
+.more-rare {
+  margin-top: var(--space-6);
+}
+.more-rare > summary {
+  padding: var(--space-2) var(--space-4);
+  background: none;
+  border-style: dashed;
+  font-size: var(--text-sm);
+}
+.more-rare > summary::before {
+  border-left-width: 0.3125rem;
+  border-top-width: 0.3125rem;
+  border-bottom-width: 0.3125rem;
+}
+/* The row a search result or a link leads to is lit for a moment. */
+.setting.is-found,
+.setting:has(:target) {
+  animation: found 2.4s ease-out;
+}
+@keyframes found {
+  0%,
+  35% {
+    background: var(--accent-soft);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+}
+.setting :target {
+  scroll-margin-block: 30vh;
+}
+.setting:focus {
+  outline: none;
+}
+.setting:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 
 /* 6. Buttons ----------------------------------------------------------------------------
@@ -1802,6 +1931,21 @@ select.select-small {
   color: var(--muted);
   font-size: var(--text-xs);
 }
+/* Its tag in the meta line ("Has a catalog"), and "Use its catalog" under its name. */
+.source-meta .tag {
+  vertical-align: baseline;
+}
+.source-use {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  margin-top: var(--space-2);
+}
+.source-use-note {
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
 /* Its operator says it is signed in again: asked again at once. */
 .source-again {
   margin-top: var(--space-1);
@@ -2083,7 +2227,7 @@ select.select-small {
   color: var(--muted);
   font-weight: 400;
 }
-/* After its step an add-on goes on trying: its bar's colour carried on, fading toward where
+/* After its step an add-on goes on trying: its bar's color carried on, fading toward where
    apps stop waiting, and filled as a run passes. It takes no pointer: the bar is what is
    pulled. */
 .plan-trail {
@@ -2719,6 +2863,15 @@ select.select-small {
 .start-steps li + li {
   margin-top: 2px;
 }
+.start-later-head {
+  margin: 0;
+  padding: 0 var(--space-4) var(--space-1) calc(3.25rem + var(--space-4) + var(--space-3));
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.start-later-time {
+  font-variant-numeric: tabular-nums;
+}
 @media (max-width: 40rem) {
   .start summary {
     grid-template-columns: 3.25rem minmax(0, 1fr);
@@ -2730,6 +2883,112 @@ select.select-small {
   .start-steps {
     padding-left: calc(var(--space-4) + 1rem);
   }
+  .start-later-head {
+    padding-left: var(--space-4);
+  }
+}
+
+/* A new installation's first steps, on top of the Add-ons page until all are done. */
+.first-steps {
+  margin-bottom: var(--space-5);
+  padding: var(--space-4);
+  background: var(--accent-soft);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-group);
+}
+.first-steps h2 {
+  font-size: var(--text-lg);
+}
+.first-steps-about {
+  max-width: 75ch;
+  margin-top: var(--space-1);
+  color: var(--muted);
+}
+.first-steps-list {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  list-style: none;
+}
+.first-steps-list > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.first-steps-list > li.is-done {
+  color: var(--muted);
+}
+.first-step-mark {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 1.375rem;
+  height: 1.375rem;
+  border: 2px solid var(--control);
+  border-radius: 50%;
+  font-size: var(--text-sm);
+  font-weight: 700;
+  line-height: 1;
+}
+.first-step-mark.is-done {
+  border-color: var(--ok);
+  background: var(--ok);
+  color: var(--surface);
+}
+
+.credit-tracks {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-5);
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 400;
+}
+
+/* The test song's result, under its form on the Add-ons page: the song, the verdict, the
+   player with the song's first seconds, and other results to try. */
+.test-result {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding: var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-group);
+  box-shadow: var(--shadow-card);
+}
+.test-result[data-outcome="played"] {
+  border-color: var(--ok-rule);
+}
+.test-result[data-outcome="no_audio"],
+.test-result[data-outcome="catalog"] {
+  border-color: var(--error-rule);
+}
+.test-ok {
+  color: var(--ok-ink);
+}
+.test-player {
+  width: 100%;
+  max-width: 30rem;
+}
+.test-steps {
+  margin: 0;
+  padding-left: var(--space-5);
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.test-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+}
+.test-pick-artist {
+  color: var(--muted);
+  font-weight: 400;
 }
 
 /* 12. Tables and pager ------------------------------------------------------------------
@@ -2801,29 +3060,125 @@ select.select-small {
   color: var(--muted);
 }
 
-/* Review list: fill from a release, or the two quiet alternatives below it. */
-.review-actions {
-  display: grid;
-  gap: var(--space-1);
-  min-width: 17rem;
+/* The Library page: the main switch beside its words, the status line, and each album's
+   actions (one button, or Change edition folded beside Don't complete). */
+.completion-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: 0;
 }
-.review-actions select {
-  flex: 1 1 10rem;
+.completion-words {
+  min-width: 0;
+  max-width: 44rem;
+}
+.completion-title {
+  margin: 0;
+  font-weight: 600;
+}
+.completion-words .field-help {
+  margin-block: 0.15rem 0;
+}
+.completion-row > form {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-1);
+}
+.completion-locked {
+  margin: 0;
+  font-weight: 600;
+}
+.completion-status {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--rule);
+}
+.completion-status > p {
+  margin: 0;
+}
+.completion-off {
+  margin: 0;
+}
+.table .cell-strong {
+  display: block;
+  font-weight: 600;
+}
+.state-tag {
+  display: inline-block;
+  margin-top: var(--space-1);
+  padding: 0 var(--space-2);
+  border-radius: 999px;
+  background: var(--sunken);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1.6;
+}
+.state-tag.is-added {
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+/* A completed album whose edition a use of an added song fixed (no actions). */
+.state-tag.is-fixed {
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+}
+.album-actions-set {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-1) var(--space-2);
+  min-width: 14rem;
+}
+.change-release > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.change-release > summary::-webkit-details-marker {
+  display: none;
+}
+.change-release[open] {
+  flex-basis: 100%;
+}
+.change-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  margin-top: var(--space-2);
+}
+.change-form select {
+  flex: 1 1 12rem;
   width: auto;
   min-width: 0;
 }
-.review-actions .actions {
-  gap: 0;
-  margin-left: calc(-1 * var(--space-2));
+.change-form > p {
+  flex-basis: 100%;
+  margin: 0;
 }
-
+.working {
+  margin: 0;
+}
+.list-filter {
+  margin: 0 0 var(--space-2);
+}
+.list-filter .switch {
+  padding-left: 0;
+}
 .review .col-album {
   width: 30%;
 }
-
-/* A filled album's other releases, folded until someone looks for them. */
-.change-release > form {
-  margin-top: var(--space-2);
+.review .col-reason {
+  width: 34%;
+}
+@media (max-width: 40rem) {
+  .completion-row {
+    align-items: flex-start;
+  }
+  .album-actions-set {
+    min-width: 0;
+  }
 }
 
 /* The Library page's search, above its album lists. */
@@ -2881,17 +3236,6 @@ select.select-small {
 .cell-pick > input {
   flex: none;
   margin-top: 0.1875rem;
-}
-.review .col-reason {
-  width: 30%;
-}
-
-/* The library pass: mode on the left, its button beside it. */
-.pass-mode {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-3);
 }
 
 /* 13. Progress, counts, readouts --------------------------------------------------------- */
@@ -2979,6 +3323,13 @@ progress::-moz-progress-bar {
 }
 .readout .status {
   font-size: inherit;
+}
+/* A line under a value that says what to do with it. */
+.readout-note {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--muted);
+  font-size: var(--text-sm);
 }
 
 /* 14. Empty state, confirmation ---------------------------------------------------------- */
@@ -3195,6 +3546,48 @@ progress::-moz-progress-bar {
 
 /* 16. Utilities -------------------------------------------------------------------------- */
 
+/* The page of a setting search's results (without the sidebar's script, or "All …"). */
+.find-page {
+  display: flex;
+  gap: var(--space-2);
+  max-width: 36rem;
+  margin-bottom: var(--space-4);
+}
+.find-count {
+  margin-bottom: var(--space-3);
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.find-results {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-group);
+}
+.find-results li {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+}
+.find-results li + li {
+  border-top: 1px solid var(--rule);
+}
+.find-results a {
+  font-weight: 700;
+}
+.find-help {
+  max-width: 70ch;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.find-key {
+  align-self: flex-start;
+  font-size: var(--text-xs);
+}
+
 .visually-hidden:not(:focus):not(:active) {
   position: absolute;
   width: 1px;
@@ -3301,6 +3694,14 @@ progress::-moz-progress-bar {
   }
   .menu-body .sections-heading {
     grid-column: 1 / -1;
+  }
+  .menu-body .find {
+    grid-column: 1 / -1;
+    max-width: 28rem;
+  }
+  .menu-body .find-field {
+    min-height: 2.5rem;
+    font-size: var(--text-md);
   }
   .menu-body .sections ul + .sections-heading {
     margin-top: var(--space-4);
@@ -3449,6 +3850,9 @@ progress::-moz-progress-bar {
   *::before,
   *::after {
     transition: none !important;
+  }
+  .find-list {
+    animation: none;
   }
 }
 
@@ -3780,6 +4184,28 @@ progress::-moz-progress-bar {
 .playlist-list form {
   margin: 0;
 }
+/* Your playlists: on a narrow screen the name has its line, how it was made the next. */
+@media (max-width: 40rem) {
+  .playlist-all > li > a {
+    flex-basis: 100%;
+  }
+  .playlist-all > li {
+    gap: var(--space-1) var(--space-2);
+  }
+}
+/* The quiet line for an administrator while agent access is off. */
+.agent-off + * {
+  margin-top: var(--space-6);
+}
+
+/* The discovery mix form, folded behind its tile: with scripting the tile opens it, and
+   it shows only while open; without, its own bar does. */
+.new-mix {
+  margin-top: var(--space-3);
+}
+.new-mix.is-tile-folded:not([open]) {
+  display: none;
+}
 
 /* Settings that are set once: connection, AI. Open at the top until connected. */
 .playlist-settings-body > .group + .group,
@@ -3845,10 +4271,6 @@ progress::-moz-progress-bar {
   gap: var(--space-1);
 }
 
-/* Downloads: the connection on one line, each prepared playlist as a card. */
-.downloads-connect > input {
-  max-width: 24rem;
-}
 /* New releases: the follow switch beside its words, the artists followed, the releases. */
 .follow-row,
 .release-row {
@@ -4230,4 +4652,31 @@ progress::-moz-progress-bar {
   margin-top: var(--space-5);
   padding-top: var(--space-4);
   border-top: 1px solid var(--rule);
+}
+
+/* Diagnostics: the report "Copy report" copies, shown for reading or copying by hand. */
+.report-text {
+  display: block;
+  width: 100%;
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  white-space: pre;
+  resize: vertical;
+}
+.report-copied {
+  color: var(--ok-ink);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  opacity: 0;
+  transition: opacity 200ms ease-out;
+}
+.report-copied.is-shown {
+  opacity: 1;
 }

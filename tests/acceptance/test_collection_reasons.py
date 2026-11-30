@@ -378,7 +378,6 @@ def library(
             connected = browser.submit(
                 "playlists",
                 {
-                    "password": ADMIN_PASSWORD,
                     "backend": "none",
                     "history_user": "invented-history",
                     "history_key": "invented-history-key-907",
@@ -763,9 +762,9 @@ def test_the_collection_page_filters_show_and_source(library: Library) -> None:
             assert f">{label}</option>" in text
         for label in ("Any", "Imported", "From the catalog"):
             assert f">{label}</option>" in text
-        assert "Original imported library · in my apps</option>" in text
+        assert "Your apps show <strong>Original imported library</strong>." in text
         assert "Used in my apps" in text and "All music on this server" not in text
-        assert ">Use in my apps</button>" in browser.get("collection?profile_id=all").text
+        assert 'aria-label="Use All in my apps">Use in my apps</button>' in text
         # In this library: the library's whole albums.
         shijhon = set(titles_on(browser, profile_id="shijhon"))
         assert set(OWNER_SHIJHON) <= shijhon and OWNED_ONLY.title not in shijhon
@@ -1032,10 +1031,15 @@ def test_audio_prepared_on_the_downloads_page_brings_its_album_in(library: Libra
         "createPlaylist", {"name": "To prepare", "songId": song}
     )["playlist"]["id"]
     assert library.albums[PREPARED.title] not in listed(library.client(PREPARER, PASSWORD))
+    # The dashboard sign-in saves the authorization Downloads uses: no password again.
+    browser = Browser(world.server.base_url)
+    try:
+        assert browser.sign_in(PREPARER, PASSWORD).status_code == 303
+    finally:
+        browser.close()
 
     async def prepare() -> None:
         assert service is not None
-        await service.connect(owner, PREPARER, PASSWORD, "127.0.0.1")
         await service.prepare(owner, PREPARER, made)
 
     world.server.call(prepare)

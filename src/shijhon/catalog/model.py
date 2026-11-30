@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+import httpx
+
 
 class Twins(StrEnum):
     """Which of a clean/explicit pair to show (albums and songs alike)."""
@@ -116,10 +118,82 @@ class CatalogRelease:
     # none, and they are counted in the order it listed the tracks - filled into an owned
     # album only when the owned files are numbered the same way (else: review).
     numbered: bool = True
+    # For music under an open license: the license's short name ("CC BY 4.0"), its
+    # address, and the release's page at its source - what the release is credited with
+    # (``credit``). None: the catalog names none. They say nothing about which recordings
+    # the release holds (``CREDIT_FIELDS``: left out where a release is compared).
+    license: str | None = None
+    license_url: str | None = None
+    source_url: str | None = None
 
     @property
     def year(self) -> int | None:
         return _year(self.release_date)
+
+
+MAX_LINK = 1000  # characters of an address shown as a link
+
+
+def link(value: Any) -> str | None:
+    """An http(s) address for people to open (a license, a release's page): shown as a
+    link, never fetched. None for anything else, one with a user name, one longer than
+    ``MAX_LINK``, or with signs that are no part of an address."""
+    address = value.strip() if isinstance(value, str) else ""
+    if not address or len(address) > MAX_LINK:
+        return None
+    if any(ch.isspace() or not ch.isprintable() or ch in "\"'<>`{}\\" for ch in address):
+        return None
+    try:
+        parsed = httpx.URL(address)
+    except (httpx.InvalidURL, ValueError, TypeError):
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.host or parsed.userinfo:
+        return None
+    return address
+
+
+# A release's fields that credit it and do not identify its contents.
+CREDIT_FIELDS = ("license", "license_url", "source_url")
+
+
+def credit(release: CatalogRelease) -> str | None:
+    """The credit of a release under an open license, in one line: the work, its artist,
+    its license and where it is from, as the license asks to be told. None: the catalog
+    named no license."""
+    if not release.license:
+        return None
+    by = f" by {release.artist}" if release.artist else ""
+    line = f'"{release.title}"{by}, {release.license}'
+    if release.license_url:
+        line += f" ({release.license_url})"
+    if release.source_url:
+        line += f". Source: {release.source_url}"
+    return line
+
+
+def license_tags(track: CatalogTrack, release: CatalogRelease) -> dict[str, list[str]]:
+    """The tags that credit a recording of a release with a declared open license, as
+    Vorbis comments: ``copyright`` in the form Creative Commons recommends for embedded
+    metadata ("<year> <artist>. Licensed to the public under <license> verify at <the
+    release's page>"), ``license`` (the license's address, else its name: the field
+    Xiph's comment guidelines name for it, and the one MusicBrainz Picard and Navidrome
+    read), and ``comment`` (the track's credit in one line, which apps show). Empty for a
+    release without a license. The track's own artist and title, so that each song of a
+    compilation carries its own creator."""
+    if not release.license:
+        return {}
+    named = release.license_url or release.license
+    year = f"{release.year} " if release.year else ""
+    by = track.artist or release.artist
+    copyright = f"{year}{by}. Licensed to the public under {named}".strip()
+    if release.source_url:
+        copyright += f" verify at {release.source_url}"
+    line = f'"{track.title}"' + (f" by {by}" if by else "") + f", {release.license}"
+    if release.license_url:
+        line += f" ({release.license_url})"
+    if release.source_url:
+        line += f". Source: {release.source_url}"
+    return {"copyright": [copyright], "license": [named], "comment": [line]}
 
 
 @dataclass(frozen=True)

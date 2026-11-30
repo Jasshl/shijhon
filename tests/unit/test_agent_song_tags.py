@@ -174,7 +174,7 @@ def test_sound_tools_show_tags_beside_sound_facts(tmp_path: Path) -> None:
         async with app_at(tmp_path / "db") as (app, http):
             library, sound, lastfm = library_with_songs(), FakeSound(), LastFm(tags_of(5, 6))
             sound.data = {"s5": SongSound(energy=80), "s6": SongSound(energy=60)}
-            sound.neighbours = sound.matches = ["s5", "s6", "s7"]
+            sound.neighbors = sound.matches = ["s5", "s6", "s7"]
             sound.route = ["s5", "s7", "s6"]
             app.service.client.call, app.service.sound = library, sound
             await use_lastfm(app, lastfm)

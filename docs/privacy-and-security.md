@@ -17,9 +17,84 @@ travel in a query string, between Shijhon and Navidrome only.
   account, by its user ID, still exists and can use the configured music library, and
   installation pages also check that it is an administrator now. When Navidrome cannot
   confirm this, the page refuses; an account that was an administrator earlier gets no
-  grace period. A sign-in lasts 7 days, or 12 hours without use, and changing the
-  password does not end it. Sign-in attempts are limited to 5 a minute per address (for
-  IPv6, per /64).
+  grace period. A sign-in lasts 7 days, or 12 hours without use. After you change your
+  Navidrome password, your next sign-in here ends your other dashboard sessions (see
+  below). Sign-in attempts are limited to 5 a minute per address (for IPv6, per /64).
+- Playlists and Downloads act as you with the salted token Navidrome gives at your
+  latest sign-in to the dashboard or of a connected agent (Navidrome's own token and salt,
+  never your password), so neither page asks for your password. Shijhon saves it in its
+  private database with that sign-in's token epoch (described below), and Navidrome checks
+  it each time it is used. Downloads keep a copy of it. On the dashboard only a form saves
+  that copy: **Prepare audio** at the first use, **Connect downloads**, or **Prepare
+  audio**, **Resume** or **Retry** after Navidrome refused the copy or your password
+  changed. While songs are being prepared, such a form keeps a copy Navidrome still
+  accepts. Opening a page saves nothing. A connected agent with the Downloads permission
+  saves the copy when it prepares, resumes or retries audio preparation, and then takes up
+  the latest saved sign-in whenever it is another token than the copy, which pauses
+  unfinished preparation until **Resume**.
+- After a password change Navidrome refuses the old token, and the pages ask you to sign
+  in again. Navidrome gives the same answer while its limit on failed logins holds, so the
+  pages say to try again in a minute, or to sign in again if you changed your password,
+  however often Navidrome repeats it. That limit counts the failed logins of your username
+  from Shijhon's address (5 within 20 seconds by default), so checks of an old token can
+  make Navidrome refuse your new one for a short while. It does not stop a sign-in to the
+  dashboard or while connecting an agent, which goes to Navidrome's own sign-in and is
+  saved on that check. To spend as few failed logins as possible, Shijhon sends the checks
+  of one token to Navidrome one at a time, so that after a password change the first
+  refusal stops the others, however recently Navidrome accepted the token. It does not
+  offer a token Navidrome refused again for a minute, so each token costs at most one
+  failed login a minute. It keeps two tokens of an account, the saved sign-in and the
+  Downloads copy, and work under way may still use the token it began with. It takes up a
+  sign-in known to be from after a password change without offering the older copy first,
+  also for a song whose preparation has already begun. When Navidrome doesn't answer a
+  check, the checks waiting with the same token get that answer for a few seconds instead
+  of each asking, and no check waits more than half a minute for its turn or a minute for
+  Navidrome's answer. Shijhon keeps these pauses in memory only, so a restart forgets them.
+- Navidrome raises a number for each account, its token epoch, whenever the account's
+  password is set, also when an administrator enters the same password again, and
+  includes it in its answer to a sign-in. When a sign-in here, on the dashboard or while
+  connecting an agent, shows a higher epoch than the account's previous one, Shijhon ends
+  all the account's other dashboard sessions in the same step that saves the new sign-in.
+  A browser you no longer trust therefore never uses the new password's sign-in. A
+  request it sent just before that step takes up nothing of the new sign-in and is sent to
+  sign in, and a sign-in it made with the old password just before the change, if
+  Navidrome accepted it before the change, makes no session and saves nothing. Until that
+  next sign-in, older sessions stay signed in, although Navidrome refuses their saved
+  sign-in. A sign-in with the same password keeps your other sessions. The comparison
+  needs an earlier sign-in's epoch, so an account's first sign-in after Shijhon began
+  recording them ends no sessions, and sessions from before stay until a later password
+  change shows. With a Navidrome version that reports no epoch, a password change ends no
+  sessions. Connected agents keep their access after a password change; revoke them on
+  **Playlists**.
+- A sign-in whose epoch is lower than the account's previous one is from before a
+  password change that a later sign-in already showed, or Navidrome was restored from a
+  backup. Shijhon asks Navidrome whether it still accepts the session token of that
+  sign-in, which Navidrome does only while the token's epoch is the account's current
+  one. If it does, Navidrome was restored: the lower epoch is kept for the next
+  comparison, and no session ends. If it doesn't, the sign-in makes no session and saves
+  nothing, and the page asks you to sign in again with your current password. A restore
+  can also bring Navidrome back to the epoch Shijhon recorded last, undoing a password
+  change that no sign-in here had shown yet. The next sign-in then looks like one with the
+  same password and ends no sessions.
+- **Forget my playlist settings and history** deletes the saved sign-in and the Downloads
+  copy and disconnects Downloads, also if they were never used or Shijhon had no saved
+  sign-in for the account. **Disconnect downloads** is offered while Downloads hold a copy,
+  also one Navidrome refuses. It deletes only that copy, and only **Connect downloads**
+  connects them again. While songs are being prepared it is refused, and the page says to
+  cancel preparation and wait for the current songs first. It never waits for Navidrome.
+  While Navidrome can't confirm your account, the Downloads page says so and offers only
+  the disconnect, which works with your signed-in session alone. Signing out ends that
+  browser's session and deletes neither, and revoking an agent ends only that agent's
+  access.
+- Two things still ask you to sign in: the music-import page, after an hour without use
+  or a server restart, because it needs the temporary bearer described below, and
+  connecting an agent, which has its own sign-in page.
+- Navidrome's Last.fm key, when you choose it, is read with Shijhon's service account,
+  because it is Navidrome's own setting and the same for every account. Only the key is
+  kept from Navidrome's answer. While Navidrome can't give it, a new Last.fm username or a
+  switch to Navidrome's key is not saved, and other saves keep the key saved from
+  Navidrome. A key never moves from one source to the other: a switch to your own API key
+  keeps only a key you enter with it.
 - Apps' library reads use Shijhon's own service account. Reads made as your own account,
   such as reading your favorites into your libraries, and the music-import page use a
   temporary Navidrome bearer from your sign-in to the dashboard or Navidrome's web
@@ -41,8 +116,8 @@ needs its own permissions. Navidrome is asked fresh whether the account and its 
 access are still current, and personal work stays tied to the account it belongs to.
 Configuring the shared AI service and approving its models need a current administrator,
 whatever was granted; with the `settings` permission, an agent can only choose among the
-approved models for its own account. An agent's `admin` permission reaches the Library's
-review list and a read-only status summary, and only while its account is a Navidrome
+approved models for its own account. An agent's `admin` permission reaches the Library
+page's albums and a read-only status summary, and only while its account is a Navidrome
 administrator, which is asked of Navidrome at every call. Hashes of credentials and codes,
 and the Navidrome authorization agents act with, are kept in Shijhon's private database.
 Signing an agent in does not hand its model subscription to Shijhon.
@@ -68,18 +143,18 @@ Signing an agent in does not hand its model subscription to Shijhon.
   network; Apprise's services make their own connections (HTTP, email, MQTT and others).
   Anyone who can sign in to the dashboard as an administrator can set them.
 - Last.fm is asked for similar songs and artists when a person who set up Last.fm on the
-  Playlists page starts a radio from a song, an album or an artist that is only in the
-  catalog, or opens such an artist's page
-  ([how it works](how-it-works.md#radio-from-catalog-items)). A request holds an artist's
+  Playlists page starts a radio from a song, an album or an artist, or opens an artist's
+  page, in their library or in the catalog
+  ([how it works](how-it-works.md#radio-and-similar-artists)). A request holds an artist's
   name, or an artist's name and a song's title, and that person's Last.fm API key. It
   holds no Last.fm username and nothing about what anyone listened to. The lists made from
   the answers are saved without the person's name and are used for everyone who has set
   up Last.fm. `[search] radio = false` turns these requests off.
 - ListenBrainz is asked for songs and artists listened together, by default and for
-  everyone, without any setup: for a radio from a song, an album or an artist that is only
-  in the catalog, for a catalog artist's similar artists, for discovery mixes' candidates
-  and for agents' `find_listened_together`
-  ([how it works](how-it-works.md#radio-from-catalog-items)). Shijhon asks
+  everyone, without any setup: for a radio from a song, an album or an artist, for an
+  artist's similar artists (in the library or in the catalog), for discovery mixes'
+  candidates and for agents' `find_listened_together`
+  ([how it works](how-it-works.md#radio-and-similar-artists)). Shijhon asks
   labs.api.listenbrainz.org, and with a token also api.listenbrainz.org. A request holds
   artists' names and songs' titles, or the MusicBrainz IDs ListenBrainz gave for them, and
   nothing else: no account, no username, nothing about what anyone listened to, and no
@@ -123,7 +198,7 @@ the catalog, it holds:
 
 - the placeholders, the catalog releases they came from, which Navidrome songs they became
   and when each was last served;
-- album matches, saved artist discographies and the lists radios from catalog items are
+- album matches, saved artist discographies and the lists radios and similar artists are
   made of;
 - records of releases the cleanup took out, and the catalog releases agents were asked to
   add to their accounts' libraries, with each one's outcome;
@@ -142,6 +217,14 @@ the system's error number), until an administrator dismisses it on the dashboard
 About people, it holds:
 
 - dashboard sessions (a hash of the cookie, the immutable user ID and the canonical name);
+- the salted token and salt Navidrome gave at the account's latest dashboard or agent
+  sign-in, with that sign-in's token epoch, never the password, for Playlists, and a copy
+  for Downloads. Forgetting the playlist settings deletes both, and disconnecting
+  downloads deletes the copy;
+- the token epoch of the account's latest sign-in, a number kept by the account's ID, to
+  tell which sessions are from before a password change. It outlasts forgetting the
+  playlist settings and the account's deletion in Navidrome, and `shijhon saved` neither
+  shows nor clears it;
 - connected agents' OAuth clients, grants and tokens;
 - personal playlist connections, imported history, requests and preparation jobs, and the
   edits learned from refreshed playlists;
@@ -168,9 +251,16 @@ authorized accounts, while each account's collection records stay bound to it.
 Beside the database, `state_dir` holds a cache of catalog covers (up to 1 GB by default),
 songs from DASH links (up to 1 GB, emptied at every start) and downloads under way. It
 also holds snapshots of the database taken before upgrades (the newest of the schema last
-upgraded from and of the highest other schema) and backups made with `shijhon backup`
-until you remove them. These hold what the database holds, secrets included, and are
-readable by their owner only.
+upgraded from and of the highest other schema). These hold what the database holds,
+secrets included, and are readable by their owner only.
+
+Backup sets are made by the backup job, a process of its own, and kept where only it can
+read them: they hold Shijhon's database and a copy of Navidrome's database, with Navidrome's
+secrets and its users' encrypted passwords, and Shijhon's configuration file (never the
+service account's password file). Shijhon's own process never reads them or Navidrome's
+database: it only pauses its library writes for the job and keeps the job's outcome
+(whether it worked, when, the set's name, size and checksum)
+([in detail](reference/advanced-deployment.md#backups-in-detail)).
 
 In your library, the placeholder folder holds the silent files, with a cover for
 catalog-only albums, and audio downloaded for a download or a conversion, for a while.

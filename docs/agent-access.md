@@ -50,17 +50,31 @@ two at the root of the address:
 
 Keep query strings, authorization headers and form bodies out of its logs.
 
+When Shijhon is [under a path of your address](deployment.md#under-a-path-of-your-address),
+such as `/music`, the first two paths are under it, and the two at the root hold it after
+their beginning, where the OAuth standards put them:
+
+- `/music/shijhon/mcp`
+- `/music/shijhon/agents/*`
+- `/.well-known/oauth-protected-resource/music/shijhon/mcp`
+- `/.well-known/oauth-authorization-server/music/shijhon/agents`
+
+The agent address on the dashboard stays `https://music.example.com`, without the path.
+Agents add `https://music.example.com/music/shijhon/mcp`, as **AI agents** shows it.
+
 ## Connect an agent
 
 1. Open **Playlists** on the dashboard. **AI agents** shows the address to add, such as
-   `https://music.example.com/shijhon/mcp`.
+   `https://music.example.com/shijhon/mcp`. While agent access is off, administrators see
+   a line there that links to **Agent access**, and other accounts see nothing of it.
 2. Add that address in the agent app as an MCP server. Apps often call it a connector or a
    custom connector.
 3. The app opens Shijhon's sign-in in the browser. Sign in with a Navidrome account and
    choose what the agent may do.
 
 The agent never gets the password. Each account's connected agents are listed on
-**Playlists**, where they can be revoked. Agents that support skills can use the
+**Playlists**, where they can be revoked. The playlists an agent makes are listed under
+**Your playlists** on the same page, tagged with the agent's name. Agents that support skills can use the
 [playlist skill](../skills/shijhon-playlists/SKILL.md).
 
 ## Agent capabilities
@@ -92,9 +106,9 @@ With the right ones, an agent can:
   number of an artist's releases. They join the account's Shijhon library like an album
   the account rated or put into a playlist
   ([what brings music in](collection.md#what-brings-music-in)).
-- for a Navidrome administrator, settle the albums in the Library's review list one at a
-  time (fill an album from a release offered, keep it as it is, or match it again), and
-  read a summary of the server's status without changing anything.
+- for a Navidrome administrator, act on the albums of the Library page one at a time
+  (change a completed album's edition, leave an album with only its own songs, or check
+  one again), and read a summary of the server's status without changing anything.
 
 ## Permissions
 
@@ -109,7 +123,7 @@ Permissions are chosen at sign-in and can be changed by connecting again.
 | Downloads (`downloads`) | Prepare playlist audio on the server |
 | AI model (`settings`) | Choose the account's model for [server AI](playlists.md#server-ai) |
 | Add to the library (`add`) | Search the catalog and add albums and artists' releases to the account's library |
-| Server administration (`admin`) | For Navidrome administrators: settle the albums in the Library's review list and read the server's status |
+| Server administration (`admin`) | For Navidrome administrators: decide how partly owned albums are completed, as the Library page does, and read the server's status |
 
 Shijhon's instructions tell agents to use history or the library only when a request asks
 for it.
@@ -134,6 +148,14 @@ stays. Its published playlists can still be paused on the dashboard, where their
 can also be discarded. If you publish an agent's import or discovery mix on the dashboard,
 or ask for a new selection of it, that is your own work. It goes on after the agent is
 revoked.
+
+Changing your Navidrome password does not revoke agents. Your first sign-in with the new
+password, on the dashboard or while connecting an agent, signs out your other dashboard
+sessions, but connected agents keep their access until you revoke them. That sign-in counts
+on Navidrome's own check of the password, also while Navidrome's limit on failed logins
+refuses Shijhon's checks of your account for a short while after the change. Choosing the
+new agent's permissions uses the saved sign-in, so it may then ask you to try again in a
+minute.
 
 The [detailed rules](reference/agent-tools.md) cover each tool, its limits and how
 requests recover after a lost answer.

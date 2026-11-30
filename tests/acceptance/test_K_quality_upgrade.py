@@ -59,7 +59,7 @@ def settle(browser: Browser, job: str, state: str) -> dict[str, Any]:
         status: dict[str, Any] = browser.http.get(f"{API}/{job}?offset=0&limit=100").json()
         if status["state"] == state:
             return status
-        assert status["state"] not in ("paused", "cancelled"), status
+        assert status["state"] not in ("paused", "canceled"), status
         time.sleep(0.1)
     pytest.fail(f"the import did not reach {state}")
 

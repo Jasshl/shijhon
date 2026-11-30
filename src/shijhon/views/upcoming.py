@@ -11,7 +11,7 @@ from typing import Any
 from shijhon.catalog.base import Catalog, CatalogError
 from shijhon.catalog.model import CatalogRef
 from shijhon.delivery.download_first import catalog_track, track_of
-from shijhon.delivery.playback import Track
+from shijhon.delivery.plays import Track
 from shijhon.store import Store
 
 log = logging.getLogger(__name__)

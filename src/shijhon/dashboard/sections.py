@@ -372,13 +372,17 @@ Rows = list[tuple[Group, list[dict[str, Any]]]]
 
 @dataclass(frozen=True)
 class Fold:
-    """The settings under a page's "More settings" (``Group.more``), collapsed unless one
-    of them needs to be seen: it has a problem, was saved just now, or a notice links to
-    it."""
+    """The settings under a page's "Advanced settings" (``Group.more``), collapsed unless
+    one of them needs to be seen: it has a problem, was saved just now, or a notice or a
+    search result links to it. Inside it, the groups with ``Group.rare`` are collapsed once
+    more, under "Rarely changed", by the same rule."""
 
     groups: Rows
     open: bool
-    changed: int  # rows not at their default (a range's two ends: one row)
+    changed: int  # rows not at their default (a range's two ends: one row), "Rarely" too
+    rare: Rows = field(default_factory=list)
+    rare_open: bool = False
+    rare_changed: int = 0
 
 
 def folded(
@@ -389,20 +393,37 @@ def folded(
     also: list[dict[str, Any]] | None = None,
 ) -> tuple[Rows, Fold]:
     """The page's groups shown first, and its fold. ``problems``: by setting key, also those
-    a first step does not mark in their rows; ``linked``: row ids a notice links to;
-    ``also``: rows of another form shown in the fold (the Catalog page's wait)."""
+    a first step does not mark in their rows; ``linked``: row ids a notice or a search
+    result links to; ``also``: rows of another form shown in the fold (the Catalog page's
+    wait)."""
+
+    def seen(rows: list[dict[str, Any]]) -> bool:
+        return any(
+            part.get("problem")
+            or part.get("saved")
+            or part["name"] in (problems or {})
+            or part["id"] in linked
+            for row in rows
+            for part in (row, row.get("pair"))
+            if part
+        )
+
+    def changed(rows: list[dict[str, Any]]) -> int:
+        return sum(1 for row in rows if row.get("modified"))
+
     shown = [(group, members) for group, members in groups if members and not group.more]
-    more = [(group, members) for group, members in groups if members and group.more]
+    more = [(g, members) for g, members in groups if members and g.more and not g.rare]
+    rare = [(g, members) for g, members in groups if members and g.more and g.rare]
     rows = [row for _, members in more for row in members] + list(also or ())
-    each = [part for row in rows for part in (row, row.get("pair")) if part]
-    opened = any(
-        part.get("problem")
-        or part.get("saved")
-        or part["name"] in (problems or {})
-        or part["id"] in linked
-        for part in each
+    rare_rows = [row for _, members in rare for row in members]
+    return shown, Fold(
+        more,
+        seen(rows) or seen(rare_rows),
+        changed(rows) + changed(rare_rows),
+        rare,
+        seen(rare_rows),
+        changed(rare_rows),
     )
-    return shown, Fold(more, opened, sum(1 for row in rows if row.get("modified")))
 
 
 def _key_labels(section: str, text: str, kind: str) -> str:

@@ -17,7 +17,7 @@
 <div class="page-head">
   <div class="page-title">
     <h1>Your collection</h1>
-    <p class="page-summary">Choose the music your apps show, and bring in your own files.</p>
+    <p class="page-summary">Choose the music your apps show{% if uploads == 'on' %}, and bring in your own files{% endif %}.</p>
 {% if adding %}    <p class="collection-muted" data-daily-limit>You have added {{ adding.used }} of the {{ adding.limit }} catalog release{{ '' if adding.limit == 1 else 's' }} an account may add within 24 hours.{% if adding.left == 0 and adding.frees_at %} You can add more from {{ adding.frees_at|when }}.{% endif %}</p>
 {% endif %}  </div>
   <div class="page-actions">
@@ -26,11 +26,22 @@
       <div class="collection-menu-body">
         <form method="post" action="{{ prefix }}/collection">{{ fields() }}<button name="action" value="refresh"{% if index_state and index_state.state=='indexing' %} disabled{% endif %}>Refresh music<span>Read new and changed songs now</span></button></form>
 {% if index_state and index_state.generation %}
-        <a href="/app/">Open music<span>Listen in the browser</span></a>
+        <a href="{{ root }}/app/">Open music<span>Listen in the browser</span></a>
+{% endif %}
+        <a href="{{ prefix }}/collection/credits">Licenses and credits<span>Music with a declared open license</span></a>
+{% if uploads == 'off' %}
+        <a href="{{ source_url }}/blob/main/docs/deployment.md#music-imports" rel="noreferrer" data-uploads-off>Music uploads are off<span>How to turn them on for this server</span></a>
+{% elif uploads == 'problem' %}
+        <a href="{{ prefix }}/collection/import" data-uploads-off>Music uploads can’t start<span>See what is missing</span></a>
 {% endif %}
       </div>
     </details>
+{% if catalog_search|default(false) %}
+    <a class="btn" href="{{ prefix }}/collection/catalog">Search catalog</a>
+{% endif %}
+{% if uploads == 'on' %}
     <a class="btn btn-primary" href="{{ prefix }}/collection/import">Import music</a>
+{% endif %}
   </div>
   <details class="page-about"><summary>How libraries work</summary>
     <p>A library is the music your apps show. The library you use in your apps applies to your account on every device; other accounts keep their own.</p>
@@ -87,50 +98,50 @@
 {% endif %}
 
 <section class="collection-library" aria-label="Library">
-  <div class="collection-library-main">
-    <form method="get" action="{{ prefix }}/collection" class="collection-picker">
-      <label for="library-choice">Library</label>
-      <select id="library-choice" name="profile_id">{{ library_options(profile.selection_id, true) }}</select>
-{% for key in ['view','scope','search','origin','sort','pool'] %}<input type="hidden" name="{{ key }}" value="{{ query|attr(key) }}">{% endfor %}<input type="hidden" name="layout" value="{{ preferred_layout }}">
-      <button>Open</button>
-    </form>
-    <div class="collection-library-state">
-{% if profile.selection_id != active.selection_id %}
-      <form method="post" action="{{ prefix }}/collection">{{ fields() }}<button name="action" value="activate">Use in my apps</button></form>
-      <p class="collection-active">Your apps use <strong>{{ active.name }}</strong></p>
-{% else %}
-      <p class="collection-active"><span class="tag tag-set">Used in my apps</span></p>
+  <details class="collection-switch" data-smooth{% if profile.selection_id != active.selection_id or create %} open{% endif %}>
+    <summary><span class="collection-switch-line">Your apps show <strong>{{ active.name }}</strong>.{% if profile.selection_id != active.selection_id %} <span class="collection-switch-browsing">You are looking at {{ profile.name }}.</span>{% endif %}</span><span class="btn btn-small collection-switch-toggle"><span class="collection-when-closed">Change</span><span class="collection-when-open">Done</span></span></summary>
+    <div class="collection-switch-body">
+      <p class="collection-muted">Choose a library to look at it here, and <strong>Use in my apps</strong> to show it in your apps on every device.</p>
+      <ul class="collection-libraries">
+{% for id, name, about in libraries %}
+        <li{% if id == profile.selection_id %} class="is-browsed"{% endif %}><a href="{{ library_links[id] }}"{% if id == profile.selection_id %} aria-current="true"{% endif %}><span class="collection-library-name">{{ name }}</span><span class="collection-muted">{{ about }}</span></a>{% if id == active.selection_id %}<span class="tag tag-set">Used in my apps</span>{% else %}<form method="post" action="{{ prefix }}/collection">{{ fields(id) }}<button class="btn-small" name="action" value="activate" aria-label="Use {{ name }} in my apps">Use in my apps</button></form>{% endif %}</li>
+{% endfor %}
+      </ul>
+      <div class="collection-custom">
+{% if not profile.builtin %}
+        <details{% if not create %} data-smooth{% endif %}><summary>Rename or archive {{ profile.name }}</summary>
+          <form method="post" action="{{ prefix }}/collection">{{ fields() }}<label>Library name <input name="name" value="{{ profile.name }}" maxlength="80" required></label><button name="action" value="rename">Rename</button> <button name="action" value="archive"{% if profile.id==active.id %} disabled{% endif %}>Archive</button><p class="collection-muted">You can restore an archived library later.{% if profile.id==active.id %} To archive this library, use a different one in your apps first.{% endif %}</p></form>
+        </details>
 {% endif %}
+        <details id="collection-create" data-smooth{% if create %} open{% endif %}><summary>Create custom library</summary>
+          <form method="post" action="{{ prefix }}/collection" data-create-profile>{{ fields() }}<label>New library name <input id="new-library-name" name="name" maxlength="80" placeholder="e.g. Workout" required{% if create %} autofocus{% endif %}></label><label>Start with <select name="start"><option value="original">Original imported library</option><option value="empty">An empty selection</option><option value="copy">Copy a library</option></select></label><label data-copy-source>Library to copy <select name="source">{{ library_options(profile.selection_id) }}</select></label><button name="action" value="create_profile">Create library</button><p class="collection-muted">A new library is not used in your apps until you choose Use in my apps.</p></form>
+        </details>
+{% for p in custom_profiles if p.archived %}
+        <form method="post" action="{{ prefix }}/collection" class="collection-archived">{{ fields(p.id) }}<span>{{ p.name }} · Archived</span> <button class="btn-small" name="action" value="restore">Restore</button></form>
+{% endfor %}
+      </div>
     </div>
-    <a class="btn collection-create" href="{{ create_url }}">Create custom library</a>
-  </div>
+  </details>
 {% if listing_ready %}
   <p class="collection-count-context">{{ '{:,}'.format(listing.counts.get('saved_count',0)) }} song{{ '' if listing.counts.get('saved_count',0)==1 else 's' }} in {{ profile.name }}{% if query.pool=='personal' %} · {% if show=='saved' %}<a href="{{ links['unsaved'] }}">{% endif %}{{ '{:,}'.format(listing.counts.get('unsaved_count',0)) }} more you collected{% if show=='saved' %}</a>{% endif %}{% else %} · {{ '{:,}'.format(listing.counts.get('all_count',0)) }} on the server{% endif %}</p>
 {% endif %}
-{% if not profile.builtin or custom_profiles or create %}
-  <details id="collection-custom" class="collection-custom"{% if create %} open{% endif %}><summary>{{ 'Create custom library' if create else 'Manage custom libraries' }}</summary>
-{% if not profile.builtin %}
-    <form method="post" action="{{ prefix }}/collection">{{ fields() }}<label>Library name <input name="name" value="{{ profile.name }}" maxlength="80" required></label><button name="action" value="rename">Rename</button> <button name="action" value="archive"{% if profile.id==active.id %} disabled{% endif %}>Archive</button><p class="collection-muted">You can restore an archived library later.{% if profile.id==active.id %} To archive this library, use a different one in apps first.{% endif %}</p></form>
-{% endif %}
-    <form method="post" action="{{ prefix }}/collection" data-create-profile>{{ fields() }}<label>New library name <input id="new-library-name" name="name" maxlength="80" placeholder="e.g. Workout" required{% if create %} autofocus{% endif %}></label><label>Start with <select name="start"><option value="original">Original imported library</option><option value="empty">An empty selection</option><option value="copy">Copy a library</option></select></label><label data-copy-source>Library to copy <select name="source">{{ library_options(profile.selection_id) }}</select></label><button name="action" value="create_profile">Create library</button><p class="collection-muted">A new library is not used in your apps until you choose Use in my apps.</p></form>
-{% for p in custom_profiles if p.archived %}
-    <form method="post" action="{{ prefix }}/collection">{{ fields(p.id) }}<span>{{ p.name }} · Archived</span> <button name="action" value="restore">Restore</button></form>
-{% endfor %}
-  </details>
-{% endif %}
 </section>
 
-<form class="collection-filters" method="get" action="{{ prefix }}/collection" role="search" aria-label="Find music">
+<form class="collection-filters" method="get" action="{{ prefix }}/collection" role="search" aria-label="Find music" data-auto-filters>
   <input type="hidden" name="previous_pool" value="{{ query.pool }}">
   <input type="hidden" name="profile_id" value="{{ profile.selection_id }}"><input type="hidden" name="layout" value="{{ preferred_layout }}"><input type="hidden" name="album_id" value="{{ query.album_id }}"><input type="hidden" name="artist_id" value="{{ query.artist_id }}">
-  <div class="collection-search"><label for="collection-search">Search</label><input id="collection-search" type="search" name="search" value="{{ query.search }}" placeholder="Artist, album or song"></div>
+  <div class="collection-search"><label for="collection-search">Search</label><input id="collection-search" type="search" name="search" value="{{ query.search }}" placeholder="Artist, album or song" enterkeyhint="search"></div>
   <div class="collection-scope"><label for="collection-scope">Browse</label><select id="collection-scope" name="scope">{% for value,label in [('album','Albums'),('artist','Artists'),('song','Songs')] %}<option value="{{ value }}"{% if query.scope==value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
   <div class="collection-view"><label for="collection-show">Show</label><select id="collection-show" name="show" data-music-pool>{% for value,label in shows.items() %}<option value="{{ value }}"{% if show==value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
-  <div class="collection-origin"><label for="collection-origin">Source</label><select id="collection-origin" name="origin">{% for value,label in origins.items() %}<option value="{{ value }}"{% if query.origin==value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
-  <div class="collection-sort"><label for="collection-sort">Sort</label><select id="collection-sort" name="sort">{% for value,label in [('artist','Artist A–Z'),('title','Title A–Z')] %}<option value="{{ value }}"{% if query.sort==value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
-  <button class="collection-search-button">Apply</button>
+  <details class="collection-more-filters" data-smooth{% if query.origin!='all' or query.sort!='artist' %} open{% endif %}><summary>More filters</summary>
+    <div class="collection-more-body">
+      <div class="collection-origin"><label for="collection-origin">Source</label><select id="collection-origin" name="origin">{% for value,label in origins.items() %}<option value="{{ value }}"{% if query.origin==value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
+      <div class="collection-sort"><label for="collection-sort">Sort</label><select id="collection-sort" name="sort">{% for value,label in [('artist','Artist A–Z'),('title','Title A–Z')] %}<option value="{{ value }}"{% if query.sort==value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
+    </div>
+  </details>
+  <button class="collection-search-button" data-apply-filters>Apply</button>
 </form>
-{% if show=='server' %}<p class="notice notice-info">Everything on the server, also music other accounts added. Add music to {{ profile.name }} to collect it; playing it leaves your libraries unchanged.</p>{% endif %}
+{% if show=='server' %}<p class="notice notice-info">Everything on the server, also music other accounts added. Add what you want to {{ profile.name }}. A catalog song's album joins your Shijhon library when your app reports the song as playing, or when you favorite it or add it to a playlist. A favorite always works, also in apps that report no plays. Playing music other accounts imported changes nothing.</p>{% endif %}
 {% if filter_summary or query.view=='unsaved' or page_adjusted|default(false) %}
 <div class="collection-notes">
 {% if filter_summary %}<p class="collection-filter-summary"><span class="visually-hidden">Filters: </span>{{ filter_summary }} · <a href="{{ reset_url }}">Reset filters</a></p>{% endif %}
@@ -160,7 +171,7 @@
 {% if editable %}
       <label><input type="checkbox" data-page-select> Select this page ({{ editable }})</label>
 {% endif %}
-      <button type="button" class="btn-quiet btn-small" data-select-matching hidden>Select every match ({{ '{:,}'.format(listing.total) }})</button>
+      <label><input type="checkbox" name="selection" value="matching" data-select-matching> Select every match ({{ '{:,}'.format(listing.total) }})</label>
       <span class="collection-select-status" data-selection-count aria-live="polite"></span>
     </div>
 {% endif %}
@@ -168,16 +179,12 @@
       {% set row_label=row.title ~ (' by ' ~ row.artist if query.scope!='artist' else '') ~ (' from ' ~ row.album if query.scope=='song' and row.album else '') %}
       <article class="collection-row" aria-labelledby="collection-item-{{ loop.index }}">{% if row.editable %}<label class="collection-check"><input type="checkbox" name="pick_{{ row.item_key }}" value="1" data-row-select="{{ row.item_key }}" aria-label="Select {{ row_label }}"></label>{% endif %}<div class="collection-cover" aria-hidden="true"><span>{{ row.title[:1] }}</span>{% if row.artwork_id %}<img src="{{ prefix }}/collection/artwork/{{ row.artwork_id|urlencode }}"{% if query.scope=='artist' and row.cover_art %} data-cover-fallback="{{ prefix }}/collection/artwork/{{ row.cover_art|urlencode }}"{% endif %} alt="" loading="lazy" decoding="async" data-cover-image>{% endif %}</div><div class="collection-item"><h3 id="collection-item-{{ loop.index }}">{{ row.title }}</h3>{% if query.scope!='artist' %}<p>{{ row.artist }}</p>{% endif %}{% if query.scope=='song' %}<p class="collection-album">{{ row.album }}</p>{% endif %}<p class="collection-muted">{{ row.tracks }} {{ 'matching ' if row.tracks<row.all_tracks else '' }}song{{ '' if row.tracks==1 else 's' }}{% if row.tracks<row.all_tracks %} · {{ row.all_tracks }} in {{ query.scope }}{% endif %} · {% if row.all_imported %}Imported: {{ row.all_imported }}{% endif %}{% if row.all_tracks>row.all_imported %}{{ ' · ' if row.all_imported else '' }}From the catalog: {{ row.all_tracks-row.all_imported }}{% endif %}</p></div><div class="collection-row-state">{% if row.unavailable_tracks %}<span class="collection-badge collection-unavailable">{{ row.unavailable_tracks }} {{ 'song needs' if row.unavailable_tracks==1 else 'songs need' }} preparation</span>{% endif %}{% set whole = row.full_saved==row.all_tracks %}<span class="collection-badge{{ ' is-in' if whole and row.all_tracks else ' is-partly' if row.full_saved else '' }}">{% if whole %}In {{ profile.name }}{% elif row.full_saved==0 %}Not in {{ profile.name }}{% else %}{{ row.full_saved }} of {{ row.all_tracks }} in {{ profile.name }}{% endif %}</span>{% if query.scope!='song' %}<a href="{{ song_links[row.item_key] }}" aria-label="Choose songs in {{ row_label }}">Choose songs</a>{% endif %}</div>
 {% if row.all_tracks %}{% set removing=row.full_saved==row.all_tracks %}{% set row_action='Remove' if removing else 'Prepare and add' if row.full_restorable else 'Add available music' if row.unavailable_tracks else 'Add' %}<div class="collection-row-action"><button class="btn-small{{ ' collection-remove' if removing else '' }}" name="{{ 'single_remove' if removing else 'single_save' }}" value="{{ row.item_key }}" aria-label="{{ row_action }} {{ 'song' if query.scope=='song' else 'whole '+query.scope }} {{ 'from' if removing else 'to' }} {{ profile.name }}: {{ row_label }}"{% if not removing and query.scope=='song' and row.unavailable_tracks and not row.full_restorable %} disabled{% endif %}>{{ row_action }}{% if row_action!='Add available music' %} {{ 'song' if query.scope=='song' else 'whole '+query.scope }}{% endif %}</button>{% if row.unavailable_tracks %}<span class="collection-muted">Songs needing preparation stay out of apps until ready. Reimport missing original files.</span>{% endif %}</div>{% endif %}
-      </article>{% else %}<div class="collection-empty"><h3>{{ 'Library view unavailable' if not listing_ready and error else 'Waiting for your library' if not listing_ready else 'This page has changed' if listing.total else 'Nothing more to add' if query.view=='unsaved' and not query.search and not query.album_id and not query.artist_id and query.origin=='all' else 'Bring your music' if query.view=='saved' and not query.search and query.origin=='all' and not listing.counts.get('all_count',0) else 'Choose music for this library' if query.view=='saved' and not query.search and query.origin=='all' else 'No matching music' }}</h3><p>{% if not listing_ready and error %}Try loading this view again. <a href="{{ browse_url }}" data-retry-library>Try again</a>.{% elif not listing_ready %}Your music will appear once your library is prepared.{% elif listing.total %}Matching music remains on an earlier page. <a href="{{ first }}">Go to the first matching page</a>.{% elif query.view=='unsaved' %}{% if query.search or query.album_id or query.artist_id or query.origin!='all' %}No matching music outside {{ profile.name }}. Try changing or resetting the filters.{% else %}Everything you collected is in {{ profile.name }}.{% endif %}{% elif query.search or query.origin!='all' %}Try a shorter search or Source Any.{% elif query.view=='saved' and listing.counts.get('all_count',0) %}Choose Show Not in this library to add music you collected to {{ profile.name }}.{% elif query.pool=='personal' %}Import your files, or add music from everything on the server.{% else %}Import your files or refresh music to find choices.{% endif %}</p>{% if query.view=='saved' and not query.search and query.origin=='all' and not listing.counts.get('saved_count',0) %}<p class="actions"><a class="btn btn-primary" href="{{ prefix }}/collection/import">Import music</a> <a class="btn" href="{{ server_url }}">Browse everything on the server</a></p>{% endif %}{% if show!='saved' %}<p class="collection-empty-links"><a href="{{ reset_url }}">Show what is in {{ profile.name }}</a></p>{% endif %}</div>{% endfor %}</div>
+      </article>{% else %}<div class="collection-empty"><h3>{{ 'Library view unavailable' if not listing_ready and error else 'Waiting for your library' if not listing_ready else 'This page has changed' if listing.total else 'Nothing more to add' if query.view=='unsaved' and not query.search and not query.album_id and not query.artist_id and query.origin=='all' else 'Bring your music' if query.view=='saved' and not query.search and query.origin=='all' and not listing.counts.get('all_count',0) else 'Choose music for this library' if query.view=='saved' and not query.search and query.origin=='all' else 'No matching music' }}</h3><p>{% if not listing_ready and error %}Try loading this view again. <a href="{{ browse_url }}" data-retry-library>Try again</a>.{% elif not listing_ready %}Your music will appear once your library is prepared.{% elif listing.total %}Matching music remains on an earlier page. <a href="{{ first }}">Go to the first matching page</a>.{% elif query.view=='unsaved' %}{% if query.search or query.album_id or query.artist_id or query.origin!='all' %}No matching music outside {{ profile.name }}. Try changing or resetting the filters.{% else %}Everything you collected is in {{ profile.name }}.{% endif %}{% elif query.search or query.origin!='all' %}Try a shorter search or Source Any.{% elif query.view=='saved' and listing.counts.get('all_count',0) %}Choose Show Not in this library to add music you collected to {{ profile.name }}.{% elif query.pool=='personal' %}{% if uploads == 'on' %}Import your files, or add music from everything on the server.{% else %}Add music from everything on the server.{% endif %}{% else %}{{ 'Import your files or refresh music' if uploads == 'on' else 'Refresh music' }} to find choices.{% endif %}</p>{% if query.view=='saved' and not query.search and query.origin=='all' and not listing.counts.get('saved_count',0) %}<p class="actions">{% if uploads == 'on' %}<a class="btn btn-primary" href="{{ prefix }}/collection/import">Import music</a> {% endif %}<a class="btn{{ '' if uploads == 'on' else ' btn-primary' }}" href="{{ server_url }}">Browse everything on the server</a></p>{% endif %}{% if show!='saved' %}<p class="collection-empty-links"><a href="{{ reset_url }}">Show what is in {{ profile.name }}</a></p>{% endif %}</div>{% endfor %}</div>
 {% if bulk %}
     <div class="collection-bulk" data-bulk-bar>
       <p class="collection-bulk-count"><span data-selection-summary>Select {{ query.scope }}s above, or every match</span> <button type="button" class="btn-quiet btn-small" data-clear-selection hidden>Clear</button></p>
-      <fieldset class="collection-actions"><legend class="visually-hidden">Apply to</legend>
-        <label><input type="radio" name="selection" value="selected" checked> Selected <span data-selected-label>(0)</span></label>
-        <label><input type="radio" name="selection" value="matching"> Every match ({{ '{:,}'.format(listing.total) }} {{ query.scope }}{{ '' if listing.total==1 else 's' }})</label>
-        <div class="collection-bulk-buttons"><button class="btn-primary" name="action" value="save" data-bulk-action>Add to {{ profile.name }}…</button>{% if query.view!='unsaved' %} <button name="action" value="remove" data-bulk-action>Remove from {{ profile.name }}…</button>{% endif %}</div>
-      </fieldset>
-      <p class="collection-selection-note" data-selection-note role="status">Selections stay across pages; changing the music, library or filters clears them. Every match includes all pages. You review each change before it applies.</p>
+      <div class="collection-bulk-buttons"><button class="btn-primary" name="action" value="save" data-bulk-action>Add to {{ profile.name }}…</button>{% if query.view!='unsaved' %} <button name="action" value="remove" data-bulk-action>Remove from {{ profile.name }}…</button>{% endif %}</div>
+      <p class="collection-selection-note" data-selection-note role="status">Selections stay across pages; changing the music, library or filters clears them. Select every match takes all pages. You review each change before it applies.</p>
     </div>
 {% endif %}
   </form>

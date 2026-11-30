@@ -60,13 +60,32 @@ def _named(item: Any) -> Named:
     return str(item["name"]), artist_from_data(artist) if artist else None
 
 
+# The kind of every key of a radio's or an artist's similar artists' list (views/radio.py),
+# right after its catalog scope ("<scope>:radio:..."): those are refreshed after their own
+# age.
+RADIO_KIND = "radio"
+
+
 class Discographies:
     def __init__(
-        self, store: Store, *, max_age_seconds: float, clock: Callable[[], float] = time.time
+        self,
+        store: Store,
+        *,
+        max_age_seconds: float,
+        radio_max_age_seconds: float | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self.store = store
-        self.max_age = max_age_seconds
+        self.max_age = max_age_seconds  # discographies and top songs
+        # ... and the lists of radios and similar artists (None: the same).
+        self.radio_max_age = radio_max_age_seconds
         self.clock = clock
+
+    def _max_age(self, key: str) -> float:
+        parts = key.split(":", 2)  # (a scope holds no colon: "<key>.<region>")
+        if len(parts) > 2 and parts[1] == RADIO_KIND and self.radio_max_age is not None:
+            return self.radio_max_age
+        return self.max_age
 
     async def get(self, key: str) -> Saved | None:
         found = await self._read(key, release_from_data, "release")
@@ -105,7 +124,8 @@ class Discographies:
         if data and not items:
             return None  # nothing readable: as if not saved
         # One that lost items is refreshed (in the background) like an old one.
-        fresh = len(items) == len(data) and self.clock() - float(row["fetched_at"]) < self.max_age
+        age = self.clock() - float(row["fetched_at"])
+        fresh = len(items) == len(data) and age < self._max_age(key)
         return tuple(items), fresh
 
     async def fetched_at(self, key: str) -> float | None:

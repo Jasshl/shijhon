@@ -21,7 +21,9 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Mount
 
+from shijhon.access import Principal
 from shijhon.dashboard import app as dashboard_app
+from shijhon.dashboard import times
 from shijhon.dashboard.auth import Session
 from shijhon.dashboard.playlist_requests import Pages, curation, edits_view
 from shijhon.dashboard.playlists import Pages as MixPages
@@ -30,10 +32,14 @@ from shijhon.playlists.model import Definition, PlaylistError, Track
 from shijhon.playlists.requests import PlaylistRequest
 from shijhon.playlists.service import POSTPONED, Playlists
 from tests.harness.dashboard import forms
+from tests.unit.test_collection_workspace import signed_in
 from tests.unit.test_playlist_edits import PUBLISHED, Model, publish, refresh, refreshing, titles
 from tests.unit.test_playlist_requests import connected, service_at
 
-SESSION = Session("hash", "owner", "csrf", 0, "owner")
+# An administrator: the test accounts' private AI connection serves them (``service_at``).
+SESSION = Session(
+    "hash", "owner", "csrf", 0, "owner", Principal("owner", "owner", True, frozenset({1}))
+)
 HOSTILE = '<script>alert("x")</script>'
 
 
@@ -46,9 +52,7 @@ def dashboard(service: Playlists) -> SimpleNamespace:
         trim_blocks=True,
         lstrip_blocks=True,
     )
-    env.filters.update(
-        hm=dashboard_app.hm, day=dashboard_app.day, when=dashboard_app.when, count=str
-    )
+    env.filters.update(hm=times.hm, day=times.day, when=times.when, count=str)
 
     async def render(template: str, *, session: Session, current: str, **context: Any) -> Response:
         return HTMLResponse(
@@ -76,6 +80,7 @@ def dashboard(service: Playlists) -> SimpleNamespace:
         _render=render,
         _see=lambda where: RedirectResponse(f"/shijhon{where}", 303),
         agent_access=lambda: ("", False),  # no agent address
+        still_signed_in=lambda session: signed_in,
     )
 
 
@@ -547,12 +552,12 @@ def test_edits_in_display_words() -> None:
 def test_the_owner_forgets_learned_edits_with_the_page_button_only(tmp_path: Path) -> None:
     async def run() -> None:
         async with service_at(tmp_path / "db") as service:
-            neighbour = connected(
-                "neighbour", backend="api", endpoint="https://model.invalid/v1", model="m"
+            neighbor = connected(
+                "neighbor", backend="api", endpoint="https://model.invalid/v1", model="m"
             )
-            await service.repo.connect(neighbour)
+            await service.repo.connect(neighbor)
             mine, _ = await service.requests.create("owner", "forget-mine-1", REFRESHING)
-            theirs, _ = await service.requests.create("neighbour", "forget-theirs", REFRESHING)
+            theirs, _ = await service.requests.create("neighbor", "forget-theirs", REFRESHING)
             for ident in (mine, theirs):
                 await owner_edits.remember(
                     service.repo.store, ident, "run-1", invented("old", 2), invented("new", 1)
@@ -574,7 +579,7 @@ def test_the_owner_forgets_learned_edits_with_the_page_button_only(tmp_path: Pat
                 assert (await remembered_count(service, mine))["n"] == 3
                 # Another account's session cannot forget this request's edits.
                 form = {"action": "forget_edits", "csrf": "csrf"}
-                refused = await client.post(url, data=form, headers={"x-account": "neighbour"})
+                refused = await client.post(url, data=form, headers={"x-account": "neighbor"})
                 assert refused.status_code == 200 and "unavailable" in refused.text
                 assert (await remembered_count(service, mine))["n"] == 3
                 done = await client.post(url, data=form)
@@ -593,13 +598,13 @@ def test_the_owner_forgets_learned_edits_with_the_page_button_only(tmp_path: Pat
 def test_the_mix_page_shows_and_forgets_a_discovery_mixs_edits(tmp_path: Path) -> None:
     async def run() -> None:
         async with service_at(tmp_path / "db") as service:
-            neighbour = connected(
-                "neighbour", backend="api", endpoint="https://model.invalid/v1", model="m"
+            neighbor = connected(
+                "neighbor", backend="api", endpoint="https://model.invalid/v1", model="m"
             )
-            await service.repo.connect(neighbour)
+            await service.repo.connect(neighbor)
             store = service.repo.store
             mixes = Definition(name="Evening discovery", count=3, brief="Bright songs", ai=True)
-            for mix, owner in (("mine", "owner"), ("theirs", "neighbour"), ("plain", "owner")):
+            for mix, owner in (("mine", "owner"), ("theirs", "neighbor"), ("plain", "owner")):
                 await store.execute(
                     "INSERT INTO playlist_mixes(id,owner,definition) VALUES (?,?,?)",
                     [mix, owner, mixes.model_dump_json()],
@@ -643,7 +648,7 @@ def test_the_mix_page_shows_and_forgets_a_discovery_mixs_edits(tmp_path: Path) -
                     await client.post(action, data={"action": "forget_edits"})
                 ).status_code == 403
                 form = {"action": "forget_edits", "csrf": "csrf"}
-                refused = await client.post(action, data=form, headers={"x-account": "neighbour"})
+                refused = await client.post(action, data=form, headers={"x-account": "neighbor"})
                 assert "unavailable" in refused.text
                 assert (await remembered_count(service, "mine"))["n"] == 2
                 done = await client.post(action, data=form)

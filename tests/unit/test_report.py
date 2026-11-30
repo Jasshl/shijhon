@@ -1,4 +1,4 @@
-"""``shijhon matches``: the dry run's plans and the review list, read without writing."""
+"""``shijhon matches``: the albums that need a look and the rest, read without writing."""
 
 from __future__ import annotations
 
@@ -21,20 +21,21 @@ def _database(tmp_path: Path) -> Path:
         "links": {"x:1": "s1", "x:2": "s2"},
     }
     rows = [
-        ("a1", "x.us", "filled", 1, "x:9", "", "", json.dumps(plan), "Harbor Lights", "Mara"),
-        ("a2", "x.us", "review", 0, None, "several plausible editions", "x:3,x:4", None, "Tides",
-         "Mara"),
-        ("a3", "x.us", "none", 1, None, "no release has every owned track", "", None, "B", "C"),
-        ("a4", "x.us", "complete", 0, "x:5", "every track is owned", "", None, "", ""),
+        ("a1", "x.us", "deferred", "x:9", "", "", json.dumps(plan), "Harbor Lights", "Mara"),
+        ("a2", "x.us", "review", "x:3", "the release is in the library as another album",
+         "x:3,x:4", None, "Tides", "Mara"),
+        ("a3", "x.us", "none", None, "no release has every owned track", "", None, "B", "C"),
+        ("a4", "x.us", "complete", "x:5", "every track is owned", "", None, "", ""),
+        ("a5", "x.us", "kept", None, "an administrator chose not to complete it", "x:6", None,
+         "Left", "Mara"),
+        ("a6", "x.us", "review", "x:3", "part of Mara - Tides (album a2): shown complete there",
+         "x:3", None, "Tides (Remastered)", "Mara"),
     ]  # fmt: skip
     conn = sqlite3.connect(path)
     conn.executemany(
-        "INSERT INTO album_matches (album_id, scope, outcome, planned, release_ref, reason,"
-        " candidates, plan, title, artist, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+        "INSERT INTO album_matches (album_id, scope, outcome, release_ref, reason,"
+        " candidates, plan, title, artist, checked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
         rows,
-    )
-    conn.execute(  # the dry run's plan: 3 owned songs, as the fill policy allows
-        "UPDATE album_matches SET owned_songs = 3, release_tracks = 12 WHERE album_id = 'a1'"
     )
     conn.commit()
     conn.close()
@@ -46,16 +47,23 @@ def test_the_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     before = path.stat().st_mtime_ns
     main(["matches", "--database", str(path)])
     out = capsys.readouterr().out
-    assert out.startswith("x.us: 4 album(s) checked\n")
-    assert "  complete 1, for review 1\n" in out
-    assert "  dry run, not acted on yet: filled 1, without a match 1; 10 placeholder(s)" in out
-    assert "Would fill (dry run):\n  Mara - Harbor Lights: 10 of 12 tracks to add from x:9" in out
-    assert "For review:\n  Mara - Tides: several plausible editions [candidates: x:3, x:4]" in out
-    assert "Without a match" not in out  # only counted
+    assert out.startswith("x.us: 6 album(s) checked\n")
+    assert (
+        "  completed, nothing added yet 1, complete already 1, needing a look 2, not completed 1,"
+        " not completed by an administrator's choice 1\n"
+    ) in out
+    look = out.split("Needing a look:\n")[1].split("\n\n")[0]
+    assert look == (
+        "  Mara - Tides: the release is in the library as another album [candidates: x:3, x:4]"
+    )  # (a part is shown with its album, not as needing a look)
+    assert "Not completed by an administrator's choice:\n  Mara - Left:" in out
+    assert "Completed" not in out.split("\n", 2)[2]  # only counted
     main(["matches", "--database", str(path), "--all"])
     everything = capsys.readouterr().out
-    assert "Without a match:\n  C - B: no release has every owned track" in everything
-    assert "Complete:\n  album a4: every track is owned" in everything
+    assert "Not completed:\n  C - B: no release has every owned track" in everything
+    assert "Complete already:\n  album a4: every track is owned" in everything
+    assert "Completed, nothing added yet:\n  Mara - Harbor Lights: from x:9" in everything
+    assert "Parts of another album:\n  Mara - Tides (Remastered): part of" in everything
     assert path.stat().st_mtime_ns == before  # read only
 
 
@@ -75,26 +83,24 @@ def test_databases_it_cannot_read(tmp_path: Path, capsys: pytest.CaptureFixture[
         assert message in capsys.readouterr().err
 
 
-def test_what_would_be_filled_is_what_the_fill_policy_allows_now(
+def test_albums_with_songs_added_and_picks(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """As the Library page counts it: albums kept to fill on first use that the policy
-    allows now would be filled too (not one whose fill the cleanup took out), and a plan it
-    no longer allows would not."""
+    """An album with a release in the library has songs added, also under another catalog
+    and whatever its match says; an edition Shijhon chose among several is marked."""
     path = _database(tmp_path)
     conn = sqlite3.connect(path)
-    conn.executemany(
-        "INSERT INTO album_matches (album_id, scope, outcome, planned, release_ref, title,"
-        " artist, owned_songs, release_tracks, cleaned_at, checked_at)"
-        " VALUES (?, 'x.us', 'deferred', 0, 'x:7', ?, 'Mara', ?, 12, ?, 1)",
-        [
-            ("a5", "Allowed Now", 4, None),
-            ("a6", "Below", 1, None),
-            ("a7", "Cleaned", 5, 1.0),
-            ("a8", "Filled Elsewhere", 6, None),
-        ],
+    conn.execute(
+        "INSERT INTO album_matches (album_id, scope, outcome, release_ref, reason, title,"
+        " artist, owned_songs, release_tracks, picked, checked_at) VALUES ('a9', 'x.us',"
+        " 'filled', 'x:8', 'picked automatically', 'Picked', 'Mara', 2, 12,"
+        " 'several plausible editions', 1)"
     )
-    conn.execute(  # a8 was filled under another catalog: filled, whatever its match
+    conn.execute(
+        "INSERT INTO album_matches (album_id, scope, outcome, title, artist, checked_at)"
+        " VALUES ('a8', 'x.us', 'none', 'Filled Elsewhere', 'Mara', 1)"
+    )
+    conn.execute(  # a8 was filled under another catalog
         "INSERT INTO releases (ref, folder, album_id, owned_album_id, title, artist, album_tags,"
         " data, created_at) VALUES ('y:1', 'f', 'a8', 'a8', 'T', 'A', '{}', '{}', 0)"
     )
@@ -102,35 +108,7 @@ def test_what_would_be_filled_is_what_the_fill_policy_allows_now(
     conn.close()
     main(["matches", "--database", str(path), "--all"])
     out = capsys.readouterr().out
-    assert "an automatic fill would fill 2 album(s) now (the fill policy: 3 songs or 25 %)" in out
-    earlier = out.split("Would fill (matched earlier; the fill policy allows it now):\n")[1]
-    assert [line.split(":")[0] for line in earlier.split("\n\n")[0].splitlines()] == [
-        "  Mara - Allowed Now"
-    ]
-    first_use = out.split("To fill on first use:\n")[1].split("\n\n")[0]
-    assert "Below" in first_use and "Cleaned" in first_use and "Allowed Now" not in first_use
-    filled = out.split("Filled:\n")[1].split("\n\n")[0]
-    assert "Filled Elsewhere" in filled and "Filled Elsewhere" not in first_use
-    config = tmp_path / "strict.toml"
-    config.write_text("[fill]\nauto_min_songs = 5\nauto_min_share = 0.5\n")
-    main(["--config", str(config), "matches", "--database", str(path), "--all"])
-    strict = capsys.readouterr().out
-    assert "Would fill (dry run)" not in strict and "matched earlier" not in strict
-    assert "Harbor Lights" in strict.split("To fill on first use:\n")[1]
-
-
-def test_automatic_picks_are_marked(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    path = _database(tmp_path)
-    conn = sqlite3.connect(path)
-    conn.execute(
-        "INSERT INTO album_matches (album_id, scope, outcome, planned, release_ref, reason,"
-        " title, artist, owned_songs, release_tracks, picked, checked_at)"
-        " VALUES ('a9', 'x.us', 'filled', 0, 'x:8', 'picked automatically', 'Picked', 'Mara',"
-        " 2, 12, 'several plausible editions', 1)"
-    )
-    conn.commit()
-    conn.close()
-    main(["matches", "--database", str(path), "--all"])
-    out = capsys.readouterr().out
-    assert "  Mara - Picked: from x:8 (picked automatically)\n" in out
-    assert "Mara - Tides: several plausible editions [candidates: x:3, x:4]\n" in out
+    added = out.split("Completed with songs added:\n")[1].split("\n\n")[0]
+    assert "  Mara - Picked: from x:8 (picked among several)" in added
+    assert "Mara - Filled Elsewhere" in added
+    assert "Filled Elsewhere" not in out.split("Not completed:\n")[1]

@@ -1,8 +1,8 @@
 """One process writes at a time.
 
 The running service holds an advisory lock on a file beside Shijhon's database for as long
-as it runs; a command that writes the library (``shijhon fills-undo --apply``) takes the
-same lock, and refuses while it is held. Two writers would not see each other's locks or
+as it runs; a command that writes the library takes the same lock, and refuses while it
+is held. Two writers would not see each other's locks or
 pending records (the engine keeps them in memory), so a removal by one could run under a
 stream, a download or a fill of the other. ``flock`` is released by the kernel when its
 process ends, however it ends, and it holds between processes on one machine, and

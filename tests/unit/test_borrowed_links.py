@@ -10,8 +10,10 @@ from typing import Any, cast
 import anyio
 import pytest
 
-from shijhon.delivery import playback
-from shijhon.delivery.playback import Deliverer, Trace, Track
+from shijhon.delivery import play_state, signals
+from shijhon.delivery.playback import Deliverer
+from shijhon.delivery.plays import Track
+from shijhon.delivery.traces import Trace
 
 
 def link(source_id: int) -> Any:
@@ -106,9 +108,9 @@ async def test_a_request_that_took_a_link_over_at_a_commit_gets_that_routings_ne
     # A routing that ended without audio is the song's answer under both names.
     assert deliverer._names(native) == (native, ref) and deliverer._names(ref) == (ref, native)
     since = time.monotonic()
-    deliverer._routing_failed(track(ref), None, "play", playback.NoSource(["nothing had it"]))
+    deliverer._routing_failed(track(ref), None, "play", signals.NoSource(["nothing had it"]))
     for name in (ref, native):
-        with pytest.raises(playback._Shared):
+        with pytest.raises(signals._Shared):
             deliverer._shared_failure(name, since)
     # A song nobody uses under its catalog track has one name.
     deliverer.adopt("demo:2", "native-2")
@@ -148,7 +150,7 @@ async def test_a_request_by_the_native_id_stays_under_it_once_the_names_are_one(
 def test_names_in_use_are_never_parted(monkeypatch: pytest.MonkeyPatch) -> None:
     """Past the limit the oldest pairs of names go - never one with a link (or a routing,
     or a waiter): apart, its two names would have a lock and a link each."""
-    monkeypatch.setattr(playback, "MAX_TWINS", 1)
+    monkeypatch.setattr(play_state, "MAX_TWINS", 1)
     deliverer = Deliverer(cast(Any, None))
     for n in (1, 2, 3):
         deliverer._remember(f"demo:{n}", link(n))

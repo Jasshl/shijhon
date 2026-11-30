@@ -15,7 +15,11 @@ manifest on the add-on's origin, whose segments are on the CDN origin (or anothe
 said by the stream answer's ``manifest``, by the link's ``.mpd`` path alone, or by the
 answer's content type alone; the manifest and the init segment can be edited, a
 segment's first answers scripted, one segment made slow, and the segments' ETags, ranges
-and lengths taken away or given.
+and lengths taken away or given. A track with ``hls`` (a folder from
+``tests.harness.hls_fixtures``) links to an HLS playlist the same way - said by the
+stream answer's ``manifest``, the ``.m3u8`` path, the playlist content type, or by its
+first bytes alone (a generic content type) -, its segments and keys on the CDN origin, the
+same faults and delays scriptable.
 
 With a catalog (``catalog``: ``tests.harness.addon_catalog.FakeCatalog``) it
 also answers the catalog requests - ``/search?q=``, ``/album/{id}``, ``/artist/{id}`` -
@@ -43,6 +47,7 @@ from starlette.responses import JSONResponse, RedirectResponse, Response, Stream
 from starlette.routing import Route
 
 from tests.harness.addon_catalog import FakeCatalog
+from tests.harness.hls_fixtures import absolute, ranged
 from tests.harness.library import cover_image
 from tests.harness.running import RunningServer
 
@@ -71,16 +76,36 @@ class FakeTrack:
     lookup_gate: threading.Event | None = None  # hold its answer until explicitly released
     first_byte_delay: float = 0.0
     body_delay: float = 0.0  # the answer's headers come at once, its first bytes this late
+    body_delay_from: int = 0  # ... for the answers whose range starts at or after this offset
     # After that delay the audio answers this status instead (a link that fails late).
     first_byte_status: int | None = None
     chunk_delay: float = 0.0  # delay between 16 KiB body chunks
     truncate_after: int | None = None  # stop sending the body after this many bytes
+    # Drop the connection after sending this many bytes of the body: a broken answer, never
+    # a clean end (a chunked answer without its last chunk, or short of its length).
+    break_after: int | None = None
     # A range from an offset answered from this many bytes before it (its Content-Range
     # says so): not the range asked for.
     range_shift: int = 0
     # A partial answer's Content-Length this many bytes more than its Content-Range covers.
     range_length_extra: int = 0
     untold_size: bool = False  # no Content-Length: the body framed by chunks alone
+    # A range's answer holds at most so many bytes, and says so (a 206 for less than was
+    # asked for: an origin that sends a file in parts of its own size).
+    range_cap: int | None = None
+    # Each link's own path (``/audio/<isrc>/<n>``): another file as far as a link tells.
+    # By default a link is signed in its query, as most are: one path for the track's file.
+    path_per_link: bool = False
+    # The answers whose range starts at or after this offset carry the strong ETag; those
+    # before it (the file's first part) none. None: all of them, when ``etag`` says so.
+    etag_from: int | None = None
+    # What is sent for such later ranges instead of ``audio`` (another version of the
+    # file, of the same size), under the ETag given - the add-on does not look at If-Match.
+    later_audio: Path | None = None
+    later_etag: str | None = None
+    # The strong ETag its audio is sent with, whatever its bytes (None: one made of its
+    # ISRC and size): quoted text, its characters sent as one byte each.
+    etag_value: str | None = None
     chunk_size: int = 16384  # the body's chunks (a small first one: its first bytes alone)
     rate_limit_streams: int = 0  # first N /stream calls answer 429
     rate_limit_audio: int = 0  # first N audio requests answer 429
@@ -103,7 +128,8 @@ class FakeTrack:
     dash_edit: Callable[[str], str] | None = None  # the manifest as served
     dash_init_edit: Callable[[bytes], bytes] | None = None  # every init segment as served
     # A segment's (file name's) first answers: these statuses, in order - and its first
-    # answers to a probe of its size (one byte: "bytes=0-0").
+    # answers to a probe of its size or first bytes (a range of a segment file, or several
+    # ranges of a representation's one file at once).
     segment_faults: dict[str, list[int]] = field(default_factory=dict)
     probe_faults: dict[str, list[int]] = field(default_factory=dict)
     segment_delay: float = 0.0  # (not for probes)
@@ -112,6 +138,17 @@ class FakeTrack:
     segment_etag: bool = False  # segments answer with a strong ETag of their bytes
     segment_ranges: bool = True  # False: a range is not answered (the whole segment, 200)
     segment_length: bool = True  # False: a whole segment's answer says no length
+    # Several ranges of one file at once: "multipart" (multipart/byteranges), "whole" (the
+    # whole file, 200), "first" (the first range alone) or "broken" (a multipart answer cut
+    # short).
+    multirange: str = "multipart"
+    # A range of a segment file from its start is answered up to the segment's audio and
+    # no further (its boxes: what an add-on that decrypts the audio as it comes has early).
+    segment_heads: bool = False
+    # An HLS link: the folder of its playlists and segments (``hls_fixtures.hls_audio``).
+    hls: Path | None = None
+    hls_link: str = "field"  # "field" (manifest: hls), "path" (.m3u8), "type", or "sniff"
+    hls_edit: Callable[[str, str], str] | None = None  # (a playlist's name, its text) as served
 
     def key(self) -> str:
         return str(self.track_id or self.isrc)
@@ -365,8 +402,10 @@ class FakeAddon:
             host = track.url_host or (ADDON_HOST if track.redirect else CDN_HOST)
             port = self.main.port if host == ADDON_HOST else self.cdn.port
             prefix = "r" if track.redirect else "audio"
+            where = f"{track.isrc}/{generation}" if track.path_per_link else track.isrc
+            signed_as = "" if track.path_per_link else f"?g={generation}"
             body: dict[str, Any] = {
-                "url": f"http://{host}:{port}/{prefix}/{track.isrc}/{generation}",
+                "url": f"http://{host}:{port}/{prefix}/{where}{signed_as}",
                 **track.stream_extra,
             }
             if track.dash is not None:
@@ -382,6 +421,15 @@ class FakeAddon:
                         encrypted=False,
                     )  # fmt: skip
                 body.update(track.stream_extra)
+            if track.hls is not None:
+                name = "out.m3u8" if track.hls_link in ("field", "path") else "play"
+                signed = f"sig=made-up-{next(self._signatures)}"
+                body["url"] = (
+                    f"http://{ADDON_HOST}:{self.main.port}/hls/{track.isrc}/{generation}/{name}?{signed}"
+                )
+                if track.hls_link == "field":
+                    body.update(manifest="hls", format="hls")
+                body.update(track.stream_extra)
             if track.link_seconds is not None:
                 expires = self.expiry[(track.isrc, generation)] = time.time() + track.link_seconds
                 body["expiresAt"] = round(expires)
@@ -393,14 +441,17 @@ class FakeAddon:
 
         async def redirect(request: Request) -> Response:
             self._record(request, "redirect")
-            isrc, generation = request.path_params["isrc"], request.path_params["gen"]
+            isrc = request.path_params["isrc"]
+            generation = request.path_params.get("gen") or request.query_params["g"]
             host = self.tracks[isrc].redirect_host or CDN_HOST
-            return RedirectResponse(
-                f"http://{host}:{self.cdn.port}/audio/{isrc}/{generation}", status_code=307
+            where = (
+                f"{isrc}/{generation}" if "gen" in request.path_params else f"{isrc}?g={generation}"
             )
+            return RedirectResponse(f"http://{host}:{self.cdn.port}/audio/{where}", status_code=307)
 
         async def audio(request: Request) -> Response:
-            isrc, generation = request.path_params["isrc"], int(request.path_params["gen"])
+            isrc = request.path_params["isrc"]
+            generation = int(request.path_params.get("gen") or request.query_params["g"])
             track = self.tracks[isrc]
             self._record(request, "audio", isrc=isrc, origin=origin, generation=generation)
             with self.lock:
@@ -415,14 +466,24 @@ class FakeAddon:
             ):
                 return Response(status_code=track.expire_status)
             data = track.audio.read_bytes()
-            etag = f'"fake-{isrc}-{len(data)}"'
-            if track.etag and request.headers.get("if-match") not in (None, etag):
+            etag = track.etag_value or f'"fake-{isrc}-{len(data)}"'
+            wanted = request.headers.get("range")
+            begins = 0
+            if wanted and wanted.startswith("bytes=") and wanted[6:].split("-")[0].isdigit():
+                begins = int(wanted[6:].split("-")[0])
+            later = track.etag_from is not None and begins >= track.etag_from
+            if later and track.later_audio is not None:
+                data = track.later_audio.read_bytes()
+            if later and track.later_etag is not None:
+                etag = track.later_etag
+            tagged = track.etag and (track.etag_from is None or later)
+            lenient = track.etag_from is not None  # (it does not look at If-Match)
+            if tagged and not lenient and request.headers.get("if-match") not in (None, etag):
                 return Response(status_code=412)
             headers = {"content-type": track.content_type}
-            if track.etag:
+            if tagged:
                 headers["etag"] = etag
             start, end, status = 0, len(data) - 1, 200
-            wanted = request.headers.get("range")
             if track.ranges:
                 headers["accept-ranges"] = "bytes"
                 if wanted and wanted.startswith("bytes="):
@@ -437,6 +498,8 @@ class FakeAddon:
                             status_code=416, headers={"content-range": f"bytes */{len(data)}"}
                         )
                     status = 206
+                    if track.range_cap is not None:
+                        end = min(end, start + track.range_cap - 1)
                     if start > 0 and track.range_shift:
                         start = max(0, start - track.range_shift)
                     headers["content-range"] = f"bytes {start}-{end}/{len(data)}"
@@ -460,7 +523,12 @@ class FakeAddon:
                 payload_sent = payload
             return StreamingResponse(
                 self._chunks(
-                    isrc, payload_sent, track.chunk_delay, track.body_delay, track.chunk_size
+                    isrc,
+                    payload_sent,
+                    track.chunk_delay,
+                    track.body_delay if begins >= track.body_delay_from else 0.0,
+                    track.chunk_size,
+                    track.break_after,
                 ),
                 status_code=status,
                 headers=headers,
@@ -486,11 +554,39 @@ class FakeAddon:
                 text = track.dash_edit(text)
             return Response(text, media_type="application/dash+xml")
 
+        async def hls_playlist(request: Request) -> Response:
+            isrc, generation = request.path_params["isrc"], int(request.path_params["gen"])
+            name = request.path_params["name"]
+            track = self.tracks[isrc]
+            self._record(request, "m3u8", isrc=isrc, origin=origin, generation=generation,
+                         name=name)  # fmt: skip
+            if generation != self.generation.get(isrc):
+                return Response(status_code=track.expire_status)
+            assert track.hls is not None
+            text = (track.hls / ("out.m3u8" if name == "play" else name)).read_text()
+            if "#EXT-X-STREAM-INF" not in text:  # (a master's variants: beside it)
+                text = absolute(text, f"http://{CDN_HOST}:{self.cdn.port}/seg/{isrc}/{generation}/")
+            if track.hls_edit is not None:
+                text = track.hls_edit(name, text)
+            kind = (
+                "application/octet-stream"
+                if track.hls_link == "sniff"
+                else ("application/vnd.apple.mpegurl")
+            )
+            # (A range-honoring origin: a HEAD's one byte, a seek past the playlist's end.)
+            status, body, told = ranged(text.encode(), request.headers.get("range"))
+            return Response(body, status_code=status, headers=told, media_type=kind)
+
         async def dash_segment(request: Request) -> Response:
             isrc, generation = request.path_params["isrc"], int(request.path_params["gen"])
             name = request.path_params["name"]
             track = self.tracks[isrc]
-            probe = request.headers.get("range") == "bytes=0-0"  # (a size asked for)
+            folder = track.dash or track.hls
+            assert folder is not None
+            wanted = request.headers.get("range")
+            # (A size or first bytes asked for: a range of a segment file - a whole one is
+            # asked for without - or several ranges of a representation's one file.)
+            probe = wanted is not None and (not name.endswith(".mp4") or "," in wanted)
             entry = self._record(
                 request, "segment", isrc=isrc, origin=origin, generation=generation, name=name,
                 probe=probe, method=request.method,
@@ -517,7 +613,7 @@ class FakeAddon:
                 if fault == 429:
                     return self._limited()
                 if fault == 0:  # an answer that breaks off: its length promised, half sent
-                    data = (track.dash / name).read_bytes()
+                    data = (folder / name).read_bytes()
                     return StreamingResponse(
                         iter([data[: len(data) // 2]]),
                         headers={"content-length": str(len(data))},
@@ -528,17 +624,19 @@ class FakeAddon:
                 if generation != self.generation.get(isrc):
                     entry["expired"] = True  # (answered, after its delay: a newer link came)
                     return Response(status_code=track.expire_status)
-                assert track.dash is not None
-                data = (track.dash / name).read_bytes()
+                data = (folder / name).read_bytes()
                 if name.startswith("init") and track.dash_init_edit is not None:
                     data = track.dash_init_edit(data)
                 headers = {}
                 if track.segment_etag:
                     headers["etag"] = f'"seg-{hashlib.sha256(data).hexdigest()[:16]}"'
-                wanted = request.headers.get("range")
+                if wanted and "," in wanted and track.segment_ranges:
+                    return _byteranges(data, wanted, headers, track.multirange, request.method)
                 if wanted and wanted.startswith("bytes=") and track.segment_ranges:
                     first, _, last = wanted[6:].partition("-")
                     start, end = int(first), min(int(last), len(data) - 1)
+                    if track.segment_heads and start == 0 and not name.startswith("init"):
+                        end = min(end, _audio_at(data) - 1)
                     headers["content-range"] = f"bytes {start}-{end}/{len(data)}"
                     payload = b"" if request.method == "HEAD" else data[start : end + 1]
                     return Response(
@@ -584,8 +682,11 @@ class FakeAddon:
             Route("/artist/{id:path}", api(catalog)),
             Route("/img/{rest:path}", image),
             Route("/r/{isrc}/{gen}", redirect, methods=["GET", "HEAD"]),
+            Route("/r/{isrc}", redirect, methods=["GET", "HEAD"]),
             Route("/audio/{isrc}/{gen}", audio, methods=["GET", "HEAD"]),
+            Route("/audio/{isrc}", audio, methods=["GET", "HEAD"]),
             Route("/dash/{isrc}/{gen}/{name}", dash_manifest),
+            Route("/hls/{isrc}/{gen}/{name}", hls_playlist),
             Route("/seg/{isrc}/{gen}/{name}", dash_segment, methods=["GET", "HEAD"]),
         ]
         return Starlette(routes=routes)
@@ -596,12 +697,22 @@ class FakeAddon:
         return JSONResponse({"error": "RateLimited"}, status_code=429, headers=headers)
 
     async def _chunks(  # type: ignore[no-untyped-def]
-        self, isrc: str, payload: bytes, delay: float, first: float = 0.0, size: int = 16384
+        self,
+        isrc: str,
+        payload: bytes,
+        delay: float,
+        first: float = 0.0,
+        size: int = 16384,
+        broken: int | None = None,
     ):
         if first:
             await asyncio.sleep(first)
         for offset in range(0, len(payload), size):
+            if broken is not None and offset >= broken:
+                raise ConnectionError("the fake add-on's answer breaks off")
             chunk = payload[offset : offset + size]
+            if broken is not None:
+                chunk = chunk[: broken - offset]
             with self.lock:
                 self.bytes_sent[isrc] = self.bytes_sent.get(isrc, 0) + len(chunk)
             yield chunk
@@ -622,3 +733,50 @@ def fake_resolver(mapping: dict[str, str]) -> Callable[[str, int], Awaitable[lis
         raise OSError("unknown test host")
 
     return resolve
+
+
+def _byteranges(
+    data: bytes, wanted: str, headers: dict[str, str], how: str, method: str
+) -> Response:
+    """Several ranges of one file asked for at once: a multipart/byteranges answer, the
+    whole file ("whole") or the first range alone ("first")."""
+    spans = []
+    for one in wanted.removeprefix("bytes=").split(","):
+        first, _, last = one.strip().partition("-")
+        spans.append((int(first), min(int(last), len(data) - 1)))
+    if how == "whole":
+        return Response(data, headers=headers, media_type="video/mp4")
+    if how == "first":
+        start, end = spans[0]
+        headers["content-range"] = f"bytes {start}-{end}/{len(data)}"
+        return Response(data[start : end + 1], status_code=206, headers=headers)
+    boundary = "shijhon-fake-boundary-7d1c"
+    body = (
+        b"".join(
+            f"\r\n--{boundary}\r\nContent-Type: video/mp4\r\n"
+            f"Content-Range: bytes {start}-{end}/{len(data)}\r\n\r\n".encode()
+            + data[start : end + 1]
+            for start, end in spans
+        )
+        + f"\r\n--{boundary}--\r\n".encode()
+    )
+    if how == "broken":
+        body = body[: len(body) // 2]
+    return Response(
+        b"" if method == "HEAD" else body,
+        status_code=206,
+        headers={**headers, "content-type": f"multipart/byteranges; boundary={boundary}"},
+    )
+
+
+def _audio_at(segment: bytes) -> int:
+    """Where a media segment's audio begins: after its first ``mdat`` box's header."""
+    at = 0
+    while at + 8 <= len(segment):
+        size = int.from_bytes(segment[at : at + 4], "big")
+        if segment[at + 4 : at + 8] == b"mdat":
+            return at + (16 if size == 1 else 8)
+        if size == 1:
+            size = int.from_bytes(segment[at + 8 : at + 16], "big")
+        at += max(8, size)
+    return len(segment)

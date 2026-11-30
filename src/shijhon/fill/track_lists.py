@@ -1,8 +1,8 @@
 """The track lists of added releases, read again from time to time.
 
 A release in the library - a catalog album someone added, or the release that filled an
-owned album - keeps the track list the catalog had when it was added. The library pass,
-after its albums, reads the lists of the current catalog's releases again
+owned album - keeps the track list the catalog had when it was added. The background
+check, after its albums, reads the lists of the current catalog's releases again
 (``fill.refresh``), a few a run:
 
 - each release about once a month, and once a week while it is new (its release date
@@ -10,7 +10,7 @@ after its albums, reads the lists of the current catalog's releases again
   month for that); first that long after it was added;
 - at most a share of them a run (``per_run``), the longest due first, so that a library
   whose releases all come due together - a first run, or after a long stop - asks the
-  catalog over many runs instead of at once; each request takes its turn in the pass's
+  catalog over many runs instead of at once; each request takes its turn in the check's
   pace, one release at a time, only while no opened or shown album waits and the catalog
   does not rest;
 - only two things change (the refresh's narrow mode): tracks the catalog added become
@@ -22,9 +22,11 @@ after its albums, reads the lists of the current catalog's releases again
   track that is, or may be, a recording the album already has under another ID;
 - the owner's recordings on other albums are looked for again, for the release's
   placeholders without one, only when a track was added or corrected;
-- the pass's **dry run** writes nothing: it records what it would add and correct
-  (``pending``), and the first run switched on reads those releases again and applies
-  them;
+- an owned album whose own files no longer fit the songs added to it (a song of its own
+  they were matched with is gone from it) is not read: it needs a look on the Library
+  page, its added songs staying as they are, until its files fit them again; looked at
+  again once the catalog answered, under the release's lock: one that changed meanwhile
+  gets nothing written, and needs a look too;
 - a catalog that fails is left alone (it rests, as after a failed match) and the run
   ends there: nothing changes, the release it failed for is asked again a day later, the
   others at the next run. A release the catalog no longer has stays as it is. One whose
@@ -49,7 +51,7 @@ import anyio
 
 from shijhon.catalog.base import CatalogError
 from shijhon.delivery.addon import NEEDS_SIGN_IN
-from shijhon.fill.fills import Fills
+from shijhon.fill.fills import FILES_CHANGED, Fills
 from shijhon.fill.refresh import Refresh, Refreshed
 from shijhon.navidrome.client import NavidromeError
 from shijhon.store import Store
@@ -76,6 +78,7 @@ class Entry:
     release_date: str | None
     checked_at: float | None = None
     outcome: str | None = None
+    owned: bool = False  # it completes an owned album (``album_id``)
 
 
 def is_new(release_date: str | None, now: float) -> bool:
@@ -94,17 +97,14 @@ def is_new(release_date: str | None, now: float) -> bool:
     return (today - day).days <= NEW_DAYS
 
 
-def due_at(entry: Entry, now: float, *, apply: bool) -> float:
-    """When the release's list is to be read next. ``apply``: the pass is switched on - what
-    a dry run found is read again and applied at once."""
+def due_at(entry: Entry, now: float) -> float:
+    """When the release's list is to be read next."""
     if entry.checked_at is None:
         return entry.added_at + (NEW_SECONDS if is_new(entry.release_date, now) else OLD_SECONDS)
     if entry.outcome == "failed":
         return entry.checked_at + RETRY_SECONDS
     if entry.outcome == "unwritten":
         return entry.checked_at + UNWRITTEN_SECONDS
-    if entry.outcome == "pending" and apply:
-        return entry.checked_at
     return entry.checked_at + (NEW_SECONDS if is_new(entry.release_date, now) else OLD_SECONDS)
 
 
@@ -116,12 +116,10 @@ def per_run(entries: list[Entry], now: float, run_seconds: float) -> int:
     return max(MIN_PER_RUN, math.ceil(HEADROOM * share))
 
 
-def due(
-    entries: list[Entry], now: float, *, apply: bool, run_seconds: float
-) -> tuple[list[Entry], int]:
+def due(entries: list[Entry], now: float, *, run_seconds: float) -> tuple[list[Entry], int]:
     """(The releases this run reads - the longest due first -, how many more are due.)"""
     waiting = sorted(
-        ((due_at(e, now, apply=apply), e.ref, e) for e in entries),
+        ((due_at(e, now), e.ref, e) for e in entries),
         key=lambda item: item[:2],
     )
     ready = [e for at, _, e in waiting if at <= now]
@@ -133,7 +131,7 @@ class TrackLists:
     def __init__(
         self,
         store: Store,
-        refresh: Refresh,  # on the catalog as it is now, at the pass's pace
+        refresh: Refresh,  # on the catalog as it is now, at the background check's pace
         fills: Fills,
         *,
         enabled: bool = True,
@@ -153,6 +151,7 @@ class TrackLists:
             self.store.snapshot() as conn,
             conn.execute(
                 "SELECT r.ref, COALESCE(r.owned_album_id, r.album_id) AS album_id,"
+                " r.owned_album_id IS NOT NULL AS owned,"
                 " r.created_at, json_extract(r.data, '$.release_date') AS release_date,"
                 " f.checked_at, f.outcome FROM releases r"
                 " LEFT JOIN release_refreshes f ON f.ref = r.ref"
@@ -169,39 +168,49 @@ class TrackLists:
                 str(row["release_date"]) if row["release_date"] else None,
                 float(row["checked_at"]) if row["checked_at"] is not None else None,
                 str(row["outcome"]) if row["outcome"] else None,
+                bool(row["owned"]),
             )
             for row in rows
         ]
 
-    async def run(
-        self, *, dry_run: bool, run_seconds: float, pause_seconds: float = 0.0
-    ) -> dict[str, int] | None:
+    async def run(self, *, run_seconds: float, pause_seconds: float = 0.0) -> dict[str, int] | None:
         """Read the lists that are due, one release at a time; the run's counts, or None
-        when Navidrome stopped it. ``run_seconds``: how often runs come (the pass's
-        interval); ``pause_seconds``: after each release written."""
+        when Navidrome stopped it. ``run_seconds``: how often runs come (the background
+        check's interval); ``pause_seconds``: after each release written."""
         if not self.enabled:
             return {}
-        name = "track lists (dry run)" if dry_run else "track lists"
-        todo, more = due(
-            await self.entries(), self.clock(), apply=not dry_run, run_seconds=run_seconds
-        )
+        name = "track lists"
+        todo, more = due(await self.entries(), self.clock(), run_seconds=run_seconds)
         if not todo:
             return {}
-        if not dry_run:
-            try:
-                why = await self.refresh.engine.refused()
-            except NavidromeError as exc:
-                log.warning("%s: Navidrome unavailable (%s); trying again later", name, exc)
-                return None
-            if why:  # nothing is asked for what could not be written
-                log.info("%s: not read again now (%s)", name, why)
-                return {}
+        try:
+            why = await self.refresh.engine.refused()
+        except NavidromeError as exc:
+            log.warning("%s: Navidrome unavailable (%s); trying again later", name, exc)
+            return None
+        if why:  # nothing is asked for what could not be written
+            log.info("%s: not read again now (%s)", name, why)
+            return {}
         counts: Counter[str] = Counter()
         left = 0  # differences left as they are (logged; kept by release)
         for index, entry in enumerate(todo):
             await self.fills.wait_idle()  # opened and shown albums first; a rest waited out
             if not self.enabled:  # switched off meanwhile
                 break
+            if entry.owned:
+                # An owned album whose own files no longer fit the songs added to it needs
+                # a look: nothing is read or written for it (nor is it held as a failure).
+                try:
+                    changed = await self.fills.files_changed(entry.album_id, entry.ref)
+                    looked = await self.fills.note_files(entry.album_id, entry.ref, changed)
+                except NavidromeError as exc:
+                    log.warning("%s stopped: Navidrome unavailable (%s)", name, exc)
+                    return None
+                if looked:
+                    await self._note(entry.ref, "refused", reason=FILES_CHANGED)
+                    counts["read"] += 1
+                    counts["refused"] += 1
+                    continue
             try:
                 fresh = await self.refresh.read(entry.ref)
             except CatalogError as exc:
@@ -223,7 +232,6 @@ class TrackLists:
                     entry.ref,
                     fresh,
                     narrow=True,  # tracks added, lengths corrected, nothing else
-                    write=not dry_run,
                     back_unchanged=False,  # (no searches of Navidrome for nothing)
                 )
             except NavidromeError as exc:
@@ -234,6 +242,19 @@ class TrackLists:
                 await self._note(entry.ref, "failed", reason=type(exc).__name__)
                 counts["failed"] += 1
                 continue
+            if result.own_song_gone:
+                # A song of its own went while the catalog was asked (looked at again
+                # under the release's lock): nothing was written, and it needs a look -
+                # recorded under the album's locks, the release's let go.
+                try:
+                    await self.fills.note_files(entry.album_id, entry.ref, True)
+                except NavidromeError as exc:
+                    log.warning("%s stopped: Navidrome unavailable (%s)", name, exc)
+                    return None
+                await self._note(entry.ref, "refused", reason=FILES_CHANGED)
+                counts["read"] += 1
+                counts["refused"] += 1
+                continue
             outcome = _outcome(result)
             left += max(0, len(result.skipped) - result.failed)
             await self._note(entry.ref, outcome, result)
@@ -242,28 +263,18 @@ class TrackLists:
             if result.added or result.updated:
                 counts["added"] += result.added
                 counts["updated"] += result.updated
-                log.info(
-                    "%s: %s",
-                    name,
-                    f"{entry.ref}: would add {result.added} track(s), would correct"
-                    f" {result.updated} length(s)"
-                    if dry_run
-                    else result,
-                )
-                if not dry_run:
-                    await anyio.sleep(pause_seconds)
+                log.info("%s: %s", name, result)
+                await anyio.sleep(pause_seconds)
             elif result.refused:
                 log.debug("%s: %s", name, result)
         self.last = dict(counts)
         log.info(
-            "%s: %d release(s) read again: %s %d track(s), %s %d length(s), %d difference(s)"
-            " left as they are; %d the catalog no longer has, %d not usable, %d not all"
-            " written, %d failed; %d more due",
+            "%s: %d release(s) read again: added %d track(s), corrected %d length(s), %d"
+            " difference(s) left as they are; %d the catalog no longer has, %d not usable,"
+            " %d not all written, %d failed; %d more due",
             name,
             counts["read"],
-            "would add" if dry_run else "added",
             counts["added"],
-            "would correct" if dry_run else "corrected",
             counts["updated"],
             left,
             counts["gone"],
@@ -307,5 +318,5 @@ def _outcome(result: Refreshed) -> str:
     if result.failed:
         return "unwritten"
     if result.added or result.updated:
-        return "pending" if result.planned else "changed"
+        return "changed"
     return "same"

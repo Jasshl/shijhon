@@ -100,7 +100,7 @@ permission (`features.library_additions` in `get_capabilities`):
   Tell the user how many were added and how many were not, and do not retry at once.
 
 Adding writes whole albums as placeholders that play from the add-ons; it downloads no
-audio. The review list and the server status tools are for Navidrome administrators with
+audio. The album completion and server status tools are for Navidrome administrators with
 their own permission and are outside this skill; [the API reference](references/api.md)
 lists them.
 
@@ -112,7 +112,7 @@ have none. Your own knowledge of the music comes first, and a song is never reje
 because facts are missing.
 
 `find_similar_songs`, `search_by_sound` and `find_sound_path` help find library songs
-and check a direction such as "more energetic"; your judgement decides what goes in the
+and check a direction such as "more energetic"; your judgment decides what goes in the
 list. They need sound analysis (see `get_capabilities`); if it is not set up or is
 unreachable, carry on without it, and tell the user that a Navidrome administrator can
 connect AudioMuse-AI on the Sound analysis page of Shijhon's settings. Tell the user how

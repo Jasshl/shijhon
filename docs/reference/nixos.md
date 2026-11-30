@@ -49,8 +49,10 @@ database. A value in `settings` applies until the same setting is saved on the d
   changed in `services.navidrome.settings`, except the ones Shijhon needs: `Address`,
   `UnixSocketPerm`, `ExtAuth.TrustedSources`, an `ExtAuth.UserHeader` that Shijhon removes
   from apps' requests (`Remote-User`, or the name in
-  `settings.server.reverse_proxy_user_header`), no `BaseUrl`, and `Scanner.PurgeMissing` at
-  `"never"`. The build fails if one of these is set differently.
+  `settings.server.reverse_proxy_user_header`), `BaseUrl`, which the module sets to
+  `settings.server.path_prefix`
+  ([under a path of your address](../deployment.md#under-a-path-of-your-address)), and
+  `Scanner.PurgeMissing` at `"never"`. The build fails if one of these is set differently.
 - **`shijhon-prepare`** runs as root before the others. It checks that the library exists
   and creates or fixes the `_shijhon` folder, owned by `shijhon` and Navidrome's group, mode
   2755. If the library is missing, it stops with a message instead of creating it.
@@ -360,7 +362,7 @@ your service's user, Navidrome's group, your placeholder folder and your usage f
 ## The package alone
 
 ```sh
-nix build github:Jasshl/shijhon/v0.10.0
+nix build github:Jasshl/shijhon/v0.11.0
 ./result/bin/shijhon version
 ```
 

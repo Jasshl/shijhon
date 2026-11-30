@@ -11,6 +11,7 @@ const elements = JSON.parse(process.argv[3]).map(([datetime, style, text]) => ({
 }));
 const document = {
   readyState: 'interactive',
+  addEventListener: () => {},  // (pages that update themselves: not run here)
   querySelectorAll: selector => {
     if (selector !== 'time[data-time][datetime]') throw new Error(`unexpected ${selector}`);
     return elements;

@@ -98,7 +98,7 @@ def test_a_song_streamed_in_full_replaces_its_placeholder(
     client = world.client()
     client.ok("star", {"id": song})
     answer = stream(world, song)
-    assert answer.status_code == 200 and answer.content == audio.read_bytes()
+    assert answer.status_code == 200 and answer.content == world.final_form(song, audio)
     path = kept(world, song)
     assert path.suffix == ".flac"
     info = client.ok("getSong", {"id": song})["song"]
@@ -133,7 +133,7 @@ def test_a_seek_at_an_add_on_that_ignores_ranges_brings_the_whole_file(
     song, _, audio = world.placeholder_track(
         "kept-no-ranges", [a], ranges=False, seconds=60, chunk_delay=0.01
     )
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     assert len(data) > PEEK_BYTES
     first = stream(world, song, {"range": "bytes=0-99"})
     assert first.status_code == 206 and first.content == data[:100]
@@ -147,7 +147,7 @@ def test_without_an_etag_the_answers_of_one_link_are_kept_together(
     world: DeliveryWorld, a: FakeAddon
 ) -> None:
     song, _, audio = world.placeholder_track("kept-no-etag", [a], etag=False)
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     assert stream(world, song, {"range": "bytes=0-4999"}).content == data[:5000]
     assert stream(world, song, {"range": "bytes=5000-"}).content == data[5000:]
     kept(world, song)
@@ -189,7 +189,7 @@ def test_nothing_is_kept_while_the_setting_is_off(world: DeliveryWorld, a: FakeA
     assert retention is not None
     retention.enabled = False  # (as the dashboard sets it)
     song, _, audio = world.placeholder_track("kept-off", [a])
-    assert stream(world, song).content == audio.read_bytes()
+    assert stream(world, song).content == world.final_form(song, audio)
     not_kept(world, song)
 
 
@@ -210,7 +210,7 @@ def dash(world: DeliveryWorld) -> Iterator[Dash]:
     world.services.deliverer.settings.dash_start = "at_once"
 
 
-def dash_song(world: DeliveryWorld, key: str, a: FakeAddon) -> str:
+def dash_song(world: DeliveryWorld, key: str, a: FakeAddon, mix: str = "flac") -> str:
     song, _, _ = world.placeholder_track(key, [], seconds=SECONDS)
     found = world.server.call(
         lambda: world.services.store.fetchone(
@@ -218,21 +218,184 @@ def dash_song(world: DeliveryWorld, key: str, a: FakeAddon) -> str:
         )
     )
     assert found is not None
-    folder = dash_audio(key, SECONDS, "timeline", 1)
+    folder = dash_audio(key, SECONDS, "timeline", 1, mix)
     a.add(FakeTrack(isrc=str(found["isrc"]), audio=folder / "out.mpd", dash=folder))
     return song
+
+
+@pytest.mark.parametrize(
+    ("kind", "mix", "quality", "suffix"),
+    [
+        ("flac", "flac", ("lossless", "lossless"), "flac"),
+        ("mp3", "mp3", ("192", "192"), "mp3"),
+        ("aac", "flac", ("320", "320"), "m4a"),
+        ("alac", "alac", ("lossless", "lossless"), "m4a"),
+    ],
+)
+def test_a_dash_song_served_at_once_is_sent_and_kept_as_the_same_bytes(
+    world: DeliveryWorld,
+    a: FakeAddon,
+    dash: Dash,
+    kind: str,
+    mix: str,
+    quality: tuple[str, str],
+    suffix: str,
+) -> None:
+    """Served at once, a DASH song is its audio as a native file - FLAC, MP3, or a
+    fast-start M4A of AAC or ALAC - with its tags, assembled while its segments arrive:
+    the app is sent the song's library file, which the keep puts in place as it is (not a
+    byte changed), and Navidrome reads its length and format as from any file."""
+    settings = world.services.deliverer.settings
+    settings.dash_quality_from, settings.dash_quality_to = quality
+    try:
+        key = f"kept-dash-{kind}"
+        song = dash_song(world, key, a, mix)
+        answer = stream(world, song)
+        assert answer.status_code == 200 and answer.headers["etag"].startswith('"sf-')
+        folder = dash_audio(key, SECONDS, "timeline", 1, mix)
+        assert answer.content == world.dash_form(song, folder, quality)
+        path = kept(world, song)
+        assert path.suffix == f".{suffix}" and path.read_bytes() == answer.content
+        info = world.client().ok("getSong", {"id": song})["song"]
+        assert info["suffix"] == suffix and info["duration"] == SECONDS
+        assert info["size"] == len(answer.content)
+        a.clear()
+        again = stream(world, song, {"range": "bytes=100-"})  # Navidrome's: the same file
+        assert again.content == answer.content[100:] and a.requests() == []
+    finally:
+        settings.dash_quality_from, settings.dash_quality_to = "any", "lossless"
+
+
+def test_a_dash_song_converted_as_it_streams_is_kept_as_its_native_file(
+    world: DeliveryWorld, a: FakeAddon, dash: Dash
+) -> None:
+    """A conversion of a DASH song served at once is fed its native file as the segments
+    arrive (a FLAC: read as it comes), and that file - never the converted output - is
+    what goes into the library."""
+    key = "kept-dash-converted"
+    song = dash_song(world, key, a)
+    converted = stream(world, song, format="mp3", maxBitRate=96)
+    assert converted.status_code == 200 and converted.headers["content-type"] == "audio/mpeg"
+    assert converted.headers.get("accept-ranges") == "none"  # (a fresh conversion's answer)
+    folder = dash_audio(key, SECONDS, "timeline", 1, "flac")
+    path = kept(world, song)
+    assert path.suffix == ".flac" and path.read_bytes() == world.dash_form(song, folder)
+
+
+def test_a_dash_song_of_several_fragments_a_segment_keeps_today_s_path(
+    world: DeliveryWorld, a: FakeAddon, dash: Dash
+) -> None:
+    """Segments of several movie fragments each would need a range for each fragment
+    before the first byte: such a song is served at once as before - one MP4 of its
+    segments - and its library copy is copied out of it (another file; the play goes on
+    with the file it began with, which Shijhon holds)."""
+    song = dash_song(world, "kept-dash-fragments", a, "frag")
+    answer = stream(world, song)
+    assert answer.status_code == 200 and answer.headers["content-type"] == "audio/mp4"
+    assert not answer.headers["etag"].startswith('"sf-')
+    path = kept(world, song)
+    assert path.suffix == ".flac" and path.read_bytes() != answer.content
+    assert world.client().ok("getSong", {"id": song})["song"]["duration"] == SECONDS
+
+
+def test_a_dash_song_paused_long_then_sought_continues_with_its_own_file(
+    world: DeliveryWorld, a: FakeAddon, dash: Dash
+) -> None:
+    """A play paused for longer than its link lasts, its file pushed out of the files
+    Shijhon keeps, and the song kept in the library meanwhile: its seek gets the bytes it
+    was playing, at their offsets - the library's file is that file."""
+    song = dash_song(world, "kept-dash-pause", a)
+    first = stream(world, song, {"range": "bytes=0-9999"})
+    assert first.status_code == 206
+    total = int(first.headers["content-range"].rsplit("/", 1)[1])
+    path = kept(world, song)
+    data = path.read_bytes()
+    assert data[:10000] == first.content and len(data) == total
+
+    async def forget() -> None:  # (pushed out, its link expired)
+        for served in list(dash._served.values()):
+            dash._drop(served)
+        world.services.deliverer._pins.clear()
+
+    world.server.call(forget)
+    a.clear()
+    seek = stream(world, song, {"range": f"bytes={total // 2}-"})
+    assert seek.status_code == 206 and seek.content == data[total // 2 :]
+    assert seek.headers["content-range"] == f"bytes {total // 2}-{total - 1}/{total}"
+    assert a.requests() == []
 
 
 def test_a_dash_song_served_at_once_is_kept_once_its_segments_are_there(
     world: DeliveryWorld, a: FakeAddon, dash: Dash
 ) -> None:
     """The app read only its start; the file Shijhon fetched for it has every segment
-    (no request is made for keeping it): copied out as a FLAC."""
+    (no request is made for keeping it): the native FLAC that was served, as it is."""
     song = dash_song(world, "kept-dash", a)
-    assert stream(world, song, {"range": "bytes=0-1"}).status_code == 206
+    start = stream(world, song, {"range": "bytes=0-1"})
+    assert start.status_code == 206
     path = kept(world, song)
     assert path.suffix == ".flac"
+    assert path.stat().st_size == int(start.headers["content-range"].rsplit("/", 1)[1])
     assert world.client().ok("getSong", {"id": song})["song"]["id"] == song
+
+
+@pytest.mark.parametrize("start", ["at_once", "complete"])
+def test_a_dash_song_s_start_asked_again_is_the_file_it_was_read_from(
+    world: DeliveryWorld, a: FakeAddon, dash: Dash, start: str
+) -> None:
+    """An app played a DASH song (served at once as a native file of its segments, or the
+    file joined first), and the song went into the library as the very file that was
+    served (its final form). The app asks for its start again with no condition (a web
+    player joins it to what it kept): the library's file is that file, and Navidrome
+    answers for it as for any library song - no request to the add-on."""
+    world.services.deliverer.settings.dash_start = start
+    song = dash_song(world, f"kept-dash-again-{start}", a)
+    first = stream(world, song, {"range": "bytes=0-"})
+    assert first.status_code == 206 and first.headers.get("etag")
+    data, tag = first.content, first.headers["etag"]
+    library = kept(world, song).read_bytes()
+    assert library == data
+    asked = len(a.requests())
+    again = stream(world, song, {"range": "bytes=0-"})
+    assert again.status_code == 206 and again.content == data
+    assert again.headers.get("etag") is None  # (Navidrome's files have none)
+    assert again.headers["content-range"] == f"bytes 0-{len(data) - 1}/{len(data)}"
+    middle = len(data) // 2
+    assert stream(world, song, {"range": f"bytes={middle}-"}).content == data[middle:]
+    assert len(a.requests()) == asked  # from the file Shijhon keeps
+    other = world.client(client="other-app")
+    assert other.request("stream", {"id": song}, headers={"range": "bytes=0-"}).content == library
+    # A start naming the DASH file (a browser's cache that kept part of it, after a request
+    # for the whole file in between): unchanged, then the rest of that file.
+    assert other.request("stream", {"id": song}).content == library
+    unchanged = other.request(
+        "stream", {"id": song}, headers={"range": "bytes=0-99", "if-none-match": tag}
+    )
+    rest = other.request("stream", {"id": song}, headers={"range": "bytes=100-", "if-range": tag})
+    # The library's file is the file that was served: Navidrome's to answer, whose files
+    # have no tag - the bytes asked for, and the whole file for an If-Range.
+    assert tag.startswith('"sf-')
+    assert unchanged.status_code == 206 and unchanged.content == data[:100]
+    assert rest.status_code == 200 and rest.content == data
+    assert len(a.requests()) == asked
+
+
+def test_a_start_naming_another_song_s_dash_file_is_not_served_from_it(
+    world: DeliveryWorld, a: FakeAddon, dash: Dash
+) -> None:
+    """Shijhon keeps the DASH files of every song: a start that names another song's file
+    by its tag gets this song's library copy, never that file."""
+    first, second = dash_song(world, "kept-dash-mine", a), dash_song(world, "kept-dash-other", a)
+    stream(world, first, {"range": "bytes=0-"})
+    theirs = stream(world, second, {"range": "bytes=0-"})
+    library = kept(world, first).read_bytes()
+    kept(world, second)
+    other = world.client(client="other-app")
+    answer = other.request(
+        "stream", {"id": first},
+        headers={"range": "bytes=0-", "if-none-match": theirs.headers["etag"]},
+    )  # fmt: skip
+    assert answer.status_code == 206 and answer.content == library
 
 
 def test_a_joined_dash_song_is_kept(world: DeliveryWorld, a: FakeAddon, dash: Dash) -> None:
@@ -255,7 +418,7 @@ def test_audio_a_download_put_in_place_meanwhile_is_never_replaced(
         assert world.client(client="other-app").request("download", {"id": song}).status_code == 200
         path = kept(world, song)
         downloaded = path.read_bytes()
-        assert playing.result() == audio.read_bytes()
+        assert playing.result() == world.final_form(song, audio)
         deadline = time.monotonic() + 10
         while not any("its audio is in place already" in line for line in lines):
             assert time.monotonic() < deadline, lines
@@ -306,7 +469,7 @@ def test_a_song_in_another_container_is_kept_in_it(
     sample = import_tone(tmp_path, formats[key], tagged=False)
     a.add(FakeTrack(isrc=isrc_of(world, song), audio=sample,
                     content_type="application/octet-stream"))  # fmt: skip
-    assert stream(world, song).content == sample.read_bytes()
+    assert stream(world, song).content == world.final_form(song, sample)
     path = kept(world, song)
     assert path.suffix == suffix
     assert world.client().ok("getSong", {"id": song})["song"]["id"] == song

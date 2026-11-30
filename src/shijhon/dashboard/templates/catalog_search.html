@@ -1,0 +1,130 @@
+{% extends "base.html" %}
+{% set title = "Search catalog" %}
+{% block main %}
+<div class="page-head">
+  <div class="page-title">
+    <h1>Search catalog</h1>
+    <p class="page-summary">Find an album in the catalog and add it to your library, also when your app can't search the catalog itself.</p>
+  </div>
+  <p><a href="{{ prefix }}/collection">Back to your collection</a></p>
+</div>
+{% if error %}<div class="notice notice-error" role="alert"><p>{{ error }}</p></div>{% endif %}
+{% if result %}
+<div class="notice {{ 'notice-info' if result.running else 'notice-ok' if result.added else 'notice-warn' }}" id="catalog-added" data-live{% if live %} data-running{% endif %}>
+{% for release in result.releases %}
+  <p role="status">{% if release.title %}<strong>{{ release.title }}</strong>{% if release.artist %} by {{ release.artist }}{% endif %}: {% endif %}{{ release.words }}</p>
+{% endfor %}
+{% if result.stopped %}
+  <p>{{ result.stopped }}</p>
+{% endif %}
+{% if result.running %}
+  <p class="small" data-reload-hint><a href="">Reload progress</a></p>
+{% elif result.added %}
+  <p>Your app shows it after its next sync with the server. In an app that syncs rarely, refresh its library.</p>
+{% endif %}
+</div>
+{% endif %}
+{% if ready %}
+<section class="group" aria-labelledby="search-title">
+  <div class="group-head">
+    <h2 id="search-title" class="visually-hidden">Search</h2>
+  </div>
+  <form class="rows row" method="get" action="{{ prefix }}/collection/catalog" role="search">
+    <div class="field">
+      <label for="catalog-q">Album or artist</label>
+      <div class="inline-form">
+        <input id="catalog-q" name="q" type="search" autocomplete="off" spellcheck="false" maxlength="200" value="{{ term }}" required>
+        <button class="btn-primary">Search catalog</button>
+      </div>
+    </div>
+  </form>
+</section>
+{% if standing and standing.left == 0 %}
+<div class="notice notice-info" role="status"><p>You have added {{ standing.used }} of the {{ standing.limit }} catalog releases an account may add within 24 hours.{% if standing.frees_at %} You can add more from {{ standing.frees_at|when }}.{% endif %}</p></div>
+{% endif %}
+{% if album %}
+<section class="group" aria-labelledby="album-title">
+  <div class="group-head">
+    <h2 id="album-title">{{ album.title }}</h2>
+    <p class="group-meta">{{ album.artist }} · {{ album.kind }}{% if album.date %} · {{ album.date[:4] }}{% endif %} · {{ album.tracks|length }} song{{ "s" if album.tracks|length != 1 }} · {{ album.length }}</p>
+{% if album.license %}
+    <p class="group-help">Declared license (by its uploader, not verified): {% if album.license_url %}<a href="{{ album.license_url }}" rel="license noreferrer noopener">{{ album.license }}</a>{% else %}{{ album.license }}{% endif %}{% if album.source_url %} · <a href="{{ album.source_url }}" rel="noreferrer noopener">Release page</a>{% endif %}. Credit: {{ album.credit }}</p>
+{% endif %}
+    <div class="list-tools">
+{% if in_library and not (result and result.added) %}
+      <p class="collection-muted">This album is in the server's library. Adding it puts it into yours.</p>
+{% endif %}
+{% if not (result and (result.added or result.running)) %}
+      <form method="post" action="{{ prefix }}/collection/catalog/add">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="q" value="{{ term }}">
+        <input type="hidden" name="album_id" value="{{ album.id }}">
+        <input type="hidden" name="key" value="{{ request_key }}">
+        <button class="btn-primary">Add to my library</button>
+      </form>
+{% endif %}
+{% if term %}
+      <a href="{{ back }}">Back to the results</a>
+{% endif %}
+    </div>
+  </div>
+{% if album.incomplete %}
+  <p class="collection-muted">The catalog could not list every song of this album.</p>
+{% endif %}
+  <div class="table-wrap">
+  <table class="table">
+    <thead><tr><th scope="col" class="num">#</th><th scope="col">Song</th><th scope="col" class="num">Length</th></tr></thead>
+    <tbody>
+{% for track in album.tracks %}
+      <tr>
+        <td class="num">{% if album.discs > 1 %}{{ track.disc }}-{% endif %}{{ track.number }}</td>
+        <th scope="row">{{ track.title }}{% if track.artist %}<span class="cell-sub">{{ track.artist }}</span>{% endif %}</th>
+        <td class="num">{{ track.length }}</td>
+      </tr>
+{% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% elif found is not none %}
+<section class="group" aria-labelledby="results-title">
+  <div class="group-head">
+    <h2 id="results-title">Albums</h2>
+    <p class="group-meta">{{ found.albums|length }} found{% if found.albums|length == 12 %}, the first 12{% endif %}</p>
+  </div>
+{% if found.albums %}
+  <div class="table-wrap">
+  <table class="table">
+    <thead><tr><th scope="col">Album</th><th scope="col">Artist</th><th scope="col">Type</th><th scope="col">Year</th><th scope="col"><span class="visually-hidden">Open</span></th></tr></thead>
+    <tbody>
+{% for item in found.albums %}
+      <tr>
+        <th scope="row"><a href="{{ links[item.album_id] }}">{{ item.title }}</a></th>
+        <td>{{ item.artist }}</td>
+        <td>{{ item.type|capitalize if item.type != "ep" else "EP" }}</td>
+        <td>{{ item.release_date[:4] }}</td>
+        <td><a href="{{ links[item.album_id] }}">Songs<span class="visually-hidden"> of {{ item.title }}</span></a></td>
+      </tr>
+{% endfor %}
+    </tbody>
+  </table>
+  </div>
+{% else %}
+  <div class="empty">
+    <p class="empty-title">No album found for “{{ term }}”</p>
+    <p>Try the album's title, or the artist's name alone.</p>
+  </div>
+{% endif %}
+{% if found.artists %}
+  <p class="page-note">Artists: {% for artist in found.artists %}<a href="{{ artist_links[artist.artist_id] }}">{{ artist.name }}</a>{{ ", " if not loop.last }}{% endfor %}</p>
+{% endif %}
+</section>
+{% else %}
+<div class="empty">
+  <p class="empty-title">Search for an album or an artist</p>
+  <p>Open an album to see its songs, then add it. Added albums join your Shijhon library, and your apps show them after their next sync.</p>
+</div>
+{% endif %}
+{% endif %}
+{% if live %}<script src="{{ prefix }}/static/progress.js" defer></script>{% endif %}
+{% endblock %}

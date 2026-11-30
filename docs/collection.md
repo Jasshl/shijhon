@@ -21,10 +21,11 @@ your changes to them, and you can also add to All or remove from it directly. Fo
 selection that changes only when you change it, make a
 [custom library](#optional-custom-libraries).
 
-Beside the library picker, **Used in my apps** marks the library your music apps and the
-native website use. Choosing another library only lets you browse it. To switch your apps
-to it, choose **Use in my apps** there. The switch applies to your whole account on every
-device, and other accounts keep their own choices.
+The page opens with one line that says which library your music apps and the native
+website show. **Change** opens your libraries. Choosing one there lets you look at it on
+this page without changing your apps, and **Use in my apps** beside it switches your apps
+to it. The switch applies to your whole account on every device, and other accounts keep
+their own choices.
 
 Right after installation or an upgrade, apps can say for a few minutes that the library
 is being prepared. Music added to your folder later shows up by itself, and **More → Refresh
@@ -56,9 +57,9 @@ Navidrome accepts it:
 | ask a connected agent to add an album or an artist's releases ([agent access](agent-access.md)) | - | the albums |
 
 When an administrator has set a
-[daily cap on adding](how-it-works.md#the-daily-cap-on-adding), the Collection page says
-how many catalog releases you have added within 24 hours and, at the cap, from when you
-can add more.
+[daily cap on adding](how-it-works.md#the-daily-cap-on-adding) and you are close to it,
+the Collection page says how many catalog releases you have added within 24 hours. At the
+cap, it also says from when you can add more.
 
 A favorite counts in both libraries, even one made in Navidrome directly or before
 Shijhon recorded favorites. Shijhon picks those up when it reads your favorites, at most
@@ -81,13 +82,19 @@ supported formats and what happens to music the library already has are in
 [Import music files](music-imports.md). Importing never changes the library your apps
 use, and music the library already has is linked to your import instead of added again.
 
+Music uploads are off until the server's administrator
+[turns them on](deployment.md#music-imports), and until then the page does not offer
+**Import music**. Administrators find a link to how to turn them on under **More**.
+
 Music-file imports are separate from **Import a playlist**, which takes a playlist as text
 or as a playlist file such as M3U or CSV ([details](playlist-imports.md)).
 
 ## Find and choose music
 
 Albums and artists start in a grid with their artwork, and List gives a compact view.
-Search across artist, album and song names, then filter and sort the results.
+Search across artist, album and song names, then filter and sort the results. A filter
+applies as soon as you change it, and a search when you press Enter or leave the field.
+**Source** and **Sort** are under **More filters**.
 
 - **Show → In this library**, the default, lists the music in the library you picked.
 - **Show → Not in this library** lists the music you collected that the picked library
@@ -96,7 +103,10 @@ Search across artist, album and song names, then filter and sort the results.
   its songs is outside the library, and its count includes only those songs.
 - **Show → Everything on the server** lists all music in the library, also what other
   accounts imported or collected, so you can add it to your libraries. It is for browsing
-  only, not a library your apps can use.
+  only, not a library your apps can use. A catalog song still brings its album into your
+  Shijhon library when your app reports it as playing, or when you favorite it or add it
+  to a playlist. The favorite is the reliable one, because some apps report plays late or
+  not at all. Playing music other accounts imported brings nothing in.
 - **Source → Imported** shows only imported files and the songs your imports were linked
   to. **Source → From the catalog** shows every other song.
 
@@ -106,10 +116,10 @@ restores them when you approve the change. Music that cannot be restored stays o
 and is counted as skipped, and missing original files need importing again. Everything on
 the server shows only music that is there now.
 
-In **Not in this library**, select rows or **Every match** to choose the matching songs,
-or use a row's button to choose its whole album or artist. Adding a song brings its whole
-album, except songs you removed from that library. Added songs leave this view, and
-**Undo** brings them back where nothing has changed them since.
+In **Not in this library**, select rows or **Select every match** to choose the matching
+songs, or use a row's button to choose its whole album or artist. Adding a song brings
+its whole album, except songs you removed from that library. Added songs leave this view,
+and **Undo** brings them back where nothing has changed them since.
 
 A partly included album shows how many of its songs are in the library, and how many are
 imported and from the catalog. **Choose songs** opens an album's or artist's songs to
@@ -124,6 +134,23 @@ chose for them. Shuffle can play songs whose audio is not downloaded yet, as alb
 A search also shows a catalog song or album when its copy in the server's library is
 outside the library you chose. It appears once, and playing or opening it uses that copy.
 
+## Search the catalog
+
+**Search catalog**, at the top of the Collection page, finds catalog albums without an
+app. It is for every account, and it is the way to get catalog albums when your app can't
+search the catalog itself, because it searches on the device or browses by folders. Type
+an album or an artist, open an album to see its songs, and press **Add to my library**.
+The page says how it went. Your app shows the album after its next sync with the server,
+so refresh the app's library if it syncs rarely.
+
+An album added this way joins your Shijhon library like an album you favorited, and it
+counts toward the [daily cap on adding](how-it-works.md#the-daily-cap-on-adding) when an
+administrator set one. A form sent twice adds once. An album that is already in the
+server's library, because someone else added it, joins yours without being written
+again. Nothing plays on this page: play the album in your app. Music with a declared open
+license shows that license and its credit with the album, and **Licenses and credits**,
+under **More**, lists all such albums in the library with the credit for each.
+
 ## Bulk changes
 
 Every library can be changed, Original imported library and your own imports included. A
@@ -135,12 +162,11 @@ changes**. A change to a whole artist covers only the music it has at that time,
 future releases need a choice of their own.
 
 **Select this page** selects the rows shown, and a selection stays across pages, up to
-1,000 rows. **Select every match** (or **Every match** in the bar) takes all matching
-pages instead, or the whole collection when no filter is set. Ticking a row or **Select
-this page** switches back to **Selected**. Changing the library, Show, view or filters
-clears the selection and says so. Once something is selected, a bar at the bottom names
-the mode and its album, artist or song count, and offers **Add to …** and **Remove
-from …**.
+1,000 rows. **Select every match** takes all matching pages instead, or the whole
+collection when no filter is set. Ticking a row or **Select this page** turns it off again.
+Changing the library, Show, view or filters clears the selection and says so. Once
+something is selected, a bar at the bottom says what is selected and how many albums,
+artists or songs, and offers **Add to …** and **Remove from …**.
 
 The review shows exactly which songs match, how many groups they form and how many will
 change visibility. Confirm to start the change in the background. Its progress stays
@@ -151,7 +177,7 @@ work.
 
 ## Optional custom libraries
 
-Choose **Create custom library** beside the library picker, and start from a copy of
+Choose **Change**, then **Create custom library**, and start from a copy of
 Original imported library, an empty selection or a copy of another library. Rename it,
 choose its songs, and switch apps to it with **Use in my apps** when it is ready. A
 library started empty opens on **Not in this library**, ready for choosing its music,

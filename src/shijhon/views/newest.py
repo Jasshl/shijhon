@@ -1,6 +1,7 @@
 """New releases of the artists an account follows, at the top of its newest albums.
 
-``getAlbumList2`` with ``type=newest`` (JSON and XML), for an account that turned new
+``getAlbumList2`` and the folder-based ``getAlbumList`` with ``type=newest`` (JSON and
+XML; the same list, each in its form), for an account that turned new
 releases on (``new_releases.py``): the releases saved for it come first, the newest
 release first, as catalog albums exactly like those a search adds (``views/entries.py``:
 the same IDs and fields, so opening, playing, favoriting or adding one behaves as there).
@@ -19,8 +20,8 @@ hides keeps its entry, and stands for that album.
 
 Nothing is added for an account that did not turn it on (no work: one lookup by its
 name), to another ``type``, to a list of another music folder, to JSONP or ``HEAD``
-requests, or to the folder-based ``getAlbumList``: those stay Navidrome's, as for search
-additions. A failure here leaves Navidrome's own list.
+requests: those stay Navidrome's, as for search additions. A failure here leaves
+Navidrome's own list.
 """
 
 from __future__ import annotations
@@ -39,11 +40,11 @@ from shijhon.proxy.params import RestCall
 from shijhon.proxy.upstream import Upstream
 from shijhon.views.additions import CatalogAdditions, _count
 from shijhon.views.answers import Shown, accepts_gzip, library_answer
-from shijhon.views.entries import album_entry, each
+from shijhon.views.entries import album_child, album_entry, each
 
 log = logging.getLogger(__name__)
-METHOD = "getAlbumList2"
-KEY = "albumList2"
+# The newest lists (method -> its answer's element): the ID3 one and its folder twin.
+METHODS = {"getAlbumList2": "albumList2", "getAlbumList": "albumList"}
 MAX_SIZE = 500  # Navidrome's largest page
 # An account's selection, by its name (``collection.visibility.Visibility.selection``).
 Selection = Callable[[str], Awaitable[Shown | None]]
@@ -62,8 +63,8 @@ class NewestReleases:
         self.selection: Selection | None = None
 
     def wrap(self, inner: Handler | None) -> Handler:
-        """``getAlbumList2``: the newest list with the account's new releases, anything
-        else as ``inner`` answers it, or Navidrome."""
+        """``getAlbumList2`` or ``getAlbumList``: the newest list with the account's new
+        releases, anything else as ``inner`` answers it, or Navidrome."""
 
         async def handle(call: RestCall, ctx: RequestContext) -> HandlerResult:
             try:
@@ -102,7 +103,8 @@ class NewestReleases:
         if not shown:
             return None
         library = await self.additions.library_ids()
-        entries = each(shown, lambda r: album_entry(r, library=library), "album")
+        build = album_child if call.name == "getAlbumList" else album_entry
+        entries = each(shown, lambda r: build(r, library=library), "album")
         mine = entries[offset : offset + size]
         room = size - len(mine)
         # Navidrome's part of the page (one album at least: its envelope and its count).
@@ -110,7 +112,7 @@ class NewestReleases:
             call, {"size": str(max(room, 1)), "offset": str(max(0, offset - len(entries)))}
         )
         answer = await library_answer(self.upstream, asked, caller=caller)
-        found = await answer.parsed(KEY) if answer is not None else None
+        found = await answer.parsed(METHODS[call.name]) if answer is not None else None
         if answer is None or found is None:
             return None  # an error, or Navidrome unreachable: its answer to the request
         document, listed = found

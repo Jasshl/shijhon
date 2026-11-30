@@ -19,6 +19,7 @@ from shijhon.collection.contracts import BrowseView, CollectionError, Query
 from shijhon.collection.profiles import BUILTINS
 from shijhon.collection.service import Collection
 from shijhon.dashboard.auth import Session
+from shijhon.dashboard.core import HEADERS, Refused
 
 Pool = Literal["personal", "server"]
 
@@ -27,8 +28,6 @@ if TYPE_CHECKING:
 
 
 async def read_form(request: Request) -> dict[str, str]:
-    from shijhon.dashboard.app import HEADERS, Refused
-
     if (
         request.headers.get("content-type", "").split(";", 1)[0]
         != "application/x-www-form-urlencoded"
@@ -71,6 +70,17 @@ SHOW_LABELS = {
     "server": "Everything on the server",
 }
 ORIGIN_LABELS = {"all": "Any", "imported": "Imported", "catalog": "From the catalog"}
+LIBRARY_ABOUT = {
+    "all": "Everything you collected",
+    "original": "Your imports, imported playlists and favorites",
+    "shijhon": "Catalog albums added for what you play or save",
+}
+
+
+def near_cap(used: int, limit: int) -> bool:
+    """Whether the daily cap on adding is worth mentioning: at it, or within a fifth of it
+    (at least one release) with something added."""
+    return used > 0 and limit - used <= max(1, limit // 5)
 
 
 def show_of(query: Query) -> str:
@@ -175,8 +185,6 @@ class Pages:
         error: str = "",
         create: bool = False,
     ) -> Response:
-        from shijhon.dashboard.app import PATH
-
         listing: dict[str, Any] = {"rows": [], "total": 0, "counts": {}}
         listing_ready = False
         state, profiles, recent = None, [], []
@@ -259,19 +267,51 @@ class Pages:
             filters.append(SHOW_LABELS[show_of(query)])
         if query.origin != "all":
             filters.append(ORIGIN_LABELS[query.origin])
-        # Where the account stands with the daily cap on adding (nothing while none is set).
+        # Where the account stands with the daily cap on adding: said only near or at the
+        # cap (nothing while none is set, or while there is room).
         cap = getattr(self.dashboard.services, "daily_cap", None)
         adding = (
             await cap.standing(session.user_id, admin=session.is_admin)
             if cap is not None and session.user_id
             else None
         )
+        if adding is not None and not near_cap(adding.used, adding.limit):
+            adding = None
+        # Music uploads (off by default): offered when on; administrators, who can turn
+        # them on, get a quiet link instead.
+        if getattr(self.dashboard.services, "music_imports", None) is not None:
+            uploads = "on"
+        elif not session.is_admin:
+            uploads = ""
+        elif getattr(self.dashboard.services, "music_imports_problem", ""):
+            uploads = "problem"
+        else:
+            uploads = "off"
+        libraries = [(key, name, LIBRARY_ABOUT[key]) for key, name in BUILTINS.items()] + [
+            (p["id"], p["name"], "Your own selection") for p in profiles if not p["archived"]
+        ]
         return await self.dashboard._render(
             "collection.html",
             session=session,
             current="collection",
             title="Your collection",
             adding=adding,
+            uploads=uploads,
+            # "Search catalog": for every account, while the installation has a catalog.
+            catalog_search=getattr(self.dashboard.services, "catalog", None) is not None,
+            libraries=libraries,
+            library_links={
+                key: href(
+                    self.dashboard.path,
+                    query,
+                    profile_id=key,
+                    layout=preferred_layout,
+                    album_id="",
+                    artist_id="",
+                    offset=0,
+                )
+                for key, _name, _about in libraries
+            },
             query=query,
             listing=listing,
             listing_ready=listing_ready,
@@ -299,19 +339,20 @@ class Pages:
             shows=SHOW_LABELS,
             origins=ORIGIN_LABELS,
             page_adjusted=page_adjusted,
-            first=href(PATH, query, offset=0, **options),
+            first=href(self.dashboard.path, query, offset=0, **options),
             filter_summary=" · ".join(filters),
             reset_url=href(
-                PATH, Query(view="saved", scope=query.scope, pool="personal"), **options
+                self.dashboard.path,
+                Query(view="saved", scope=query.scope, pool="personal"),
+                **options,
             ),
             server_url=href(
-                PATH,
+                self.dashboard.path,
                 Query(view="all", scope=query.scope, pool="server"),
                 **options,
             ),
-            create_url=href(PATH, query, **options) + "&create=1#new-library-name",
             scope_back=href(
-                PATH,
+                self.dashboard.path,
                 query,
                 scope="album" if query.album_id else "artist",
                 album_id="",
@@ -319,15 +360,18 @@ class Pages:
                 offset=0,
                 **options,
             ),
-            all_songs=href(PATH, query, album_id="", artist_id="", offset=0, **options),
+            all_songs=href(
+                self.dashboard.path, query, album_id="", artist_id="", offset=0, **options
+            ),
             operation_scope=operation_scope,
             operation_target=operation_target,
             history_links={
-                row["id"]: href(PATH, query, operation=row["id"], **options) for row in recent
+                row["id"]: href(self.dashboard.path, query, operation=row["id"], **options)
+                for row in recent
             },
             song_links={
                 row["item_key"]: href(
-                    PATH,
+                    self.dashboard.path,
                     query,
                     scope="song",
                     album_id=row["item_key"] if query.scope == "album" else "",
@@ -342,7 +386,7 @@ class Pages:
             request_key=secrets.token_hex(16),
             links={
                 show: href(
-                    PATH,
+                    self.dashboard.path,
                     query,
                     view=SHOWS[show][0],
                     pool=SHOWS[show][1],
@@ -354,12 +398,18 @@ class Pages:
                 for show in SHOWS
             },
             layouts={
-                kind: href(PATH, query, profile_id=profile["selection_id"], layout=kind)
+                kind: href(
+                    self.dashboard.path, query, profile_id=profile["selection_id"], layout=kind
+                )
                 for kind in ("grid", "list")
             },
-            previous=href(PATH, query, offset=max(0, query.offset - query.limit), **options),
-            following=href(PATH, query, offset=query.offset + query.limit, **options),
-            browse_url=href(PATH, query, **options),
+            previous=href(
+                self.dashboard.path, query, offset=max(0, query.offset - query.limit), **options
+            ),
+            following=href(
+                self.dashboard.path, query, offset=query.offset + query.limit, **options
+            ),
+            browse_url=href(self.dashboard.path, query, **options),
         )
 
     def see(self, query: Query, profile: str, layout: str = "grid") -> Response:
@@ -420,12 +470,15 @@ class Pages:
                         return self.see(query, profile or "all", layout)
                     token = await refresher.reader.token_for(session.principal)
                     if token is None:
-                        from shijhon.dashboard.app import PATH
-
                         return self.dashboard._see(
                             "/sign-in?reauth=1&next="
                             + quote(
-                                href(PATH, query, profile_id=profile or "all", layout=layout),
+                                href(
+                                    self.dashboard.path,
+                                    query,
+                                    profile_id=profile or "all",
+                                    layout=layout,
+                                ),
                                 safe="/",
                             )
                         )

@@ -189,7 +189,7 @@ def digest(data: bytes) -> str:
 
 def asked(addon: FakeAddon, isrc: str) -> int:
     """The add-on's audio requests for the recording so far."""
-    return sum(1 for r in addon.requests("audio") if f"/{isrc}/" in r["path"])
+    return sum(1 for r in addon.requests("audio") if r["isrc"] == isrc)
 
 
 def decide(client: SubsonicClient, song: str, info: dict[str, Any], fmt: str = "json") -> Any:
@@ -599,13 +599,14 @@ def test_a_catalog_song_whose_downloaded_audio_is_below_the_minimum(gated: Gated
     assert direct
     streamed = transcoded(client, gated.late, token)
     assert streamed.status_code == 200
-    assert digest(streamed.content) == digest(flac.read_bytes())
+    assert digest(streamed.content) == digest(gated.world.final_form(gated.late, flac))
 
 
 def test_a_file_below_the_minimum_does_not_stand_in_for_a_catalog_song(gated: Gated) -> None:
     # The administrator (192): the add-ons' audio of the catalog song, not "Low Ember".
     answer = gated.world.client().request("stream", {"id": gated.placeholder})
-    assert digest(answer.content) == digest(gated.placeholder_audio)
+    served = gated.world.final_form(gated.placeholder, gated.placeholder_audio)
+    assert digest(answer.content) == digest(served)
     # The listener (any quality): the owned file plays for it, as before.
     listener = SubsonicClient(gated.world.server.base_url, *LISTENER)
     try:
@@ -672,3 +673,28 @@ def test_downloads_of_catalog_songs_take_the_addons_audio_over_a_low_file(gated:
         gated.fetched: "delivered",
         gated.unfound: "delivered",
     }
+
+
+def test_an_owned_song_played_from_the_add_ons_stays_navidrome_s_in_now_playing(
+    gated: Gated,
+) -> None:
+    """A song whose own file is below the listener's minimum plays from the add-ons (in
+    FLAC here): its "now playing" entry stays Navidrome's, the owned file's (the MP3)."""
+    world, song = gated.world, gated.songs["Low Ember"]
+    client = world.client(client="now-quality")
+    answer = client.request("stream", {"id": song})
+    assert answer.content == gated.better  # (the add-ons' FLAC)
+    client.ok("scrobble", {"id": song, "submission": "false"})
+
+    def entry(of: SubsonicClient) -> dict[str, Any]:
+        deadline = time.monotonic() + 10
+        while True:
+            entries = of.ok("getNowPlaying").get("nowPlaying", {}).get("entry", [])
+            found = [e for e in entries if e["id"] == song]
+            if found:
+                return {k: v for k, v in found[0].items() if k not in ("positionMs", "minutesAgo")}
+            assert time.monotonic() < deadline, "not listed as playing"
+            time.sleep(0.1)
+
+    ours = entry(client)
+    assert ours["suffix"] == "mp3" and ours == entry(world.nd.client())

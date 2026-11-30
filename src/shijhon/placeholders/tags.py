@@ -15,17 +15,19 @@ the scan (the album did not split) remains the final authority.
 
 from __future__ import annotations
 
+import json
 import subprocess
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 import mutagen
 from mutagen.aiff import AIFF
 from mutagen.dsf import DSF
 from mutagen.flac import FLAC
-from mutagen.id3 import ID3, TXXX, Frames
+from mutagen.id3 import COMM, ID3, TXXX, WCOP, Frames
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4FreeForm
 from mutagen.oggflac import OggFLAC
@@ -35,7 +37,14 @@ from mutagen.oggvorbis import OggVorbis
 from mutagen.trueaudio import TrueAudio
 from mutagen.wave import WAVE
 
-from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack, ReleaseKind
+from shijhon.catalog.model import (
+    CatalogRef,
+    CatalogRelease,
+    CatalogTrack,
+    ReleaseKind,
+    license_tags,
+    link,
+)
 from shijhon.matching.normalize import credit_names, credited_names, features_in_title
 
 Tags = dict[str, list[str]]
@@ -103,6 +112,15 @@ ALBUM_TAGS: dict[str, tuple[str, ...]] = {
     "grouping": ("grp1", "grouping", "©grp", "wm/contentgroupdescription"),
 }  # fmt: skip
 
+# A recording's credit under a declared open license (``catalog.model.license_tags``): each
+# Vorbis key and the aliases Navidrome 0.64.2 reads it by in the other formats (ID3:
+# TCOP, TXXX:LICENSE, COMM; MP4: cprt, the iTunes LICENSE atom, ©cmt).
+CREDIT_TAGS: dict[str, tuple[str, ...]] = {
+    "copyright": ("tcop", "copyright", "cprt", "icop"),
+    "license": ("txxx:license", "license", "----:com.apple.itunes:license", "wcop"),
+    "comment": ("comm", "comment", "\xa9cmt", "icmt"),
+}
+
 # Track artists: the artist tag (one display text, or several values) and the multi-valued
 # artists tag, Navidrome 0.64.2's aliases in order.
 ARTIST_ALIASES = ("tpe1", "artist", "\xa9art", "author", "iart")
@@ -119,6 +137,10 @@ VORBIS_KEY = {name: name for name in ALBUM_TAGS} | {
 MARKER_TRACK = "shijhon_ref"
 MARKER_RELEASE = "shijhon_release"
 MARKER_SILENCE = "shijhon_silence"
+# A licensed release's license and source, as data (JSON: ``license``, ``license_url``,
+# ``source_url``): what a rebuild of Shijhon's records from the files (``recover``) puts
+# back into the release's record, so that its credit is listed again.
+MARKER_CREDIT = "shijhon_credit"
 
 
 class UnsupportedFormat(ValueError):
@@ -300,6 +322,13 @@ def placeholder_tags(
         comments["itunesadvisory"] = ["1"]
     elif track.clean or release.clean:  # a clean track or edition
         comments["itunesadvisory"] = ["2"]
+    # A release with a declared open license: its credit, in the fields players and
+    # tagging tools read for it (``license_tags``; ``CREDIT_TAGS`` for other formats).
+    comments.update(license_tags(track, release))
+    if release.license:
+        credit = {"license": release.license, "license_url": release.license_url,
+                  "source_url": release.source_url}  # fmt: skip
+        comments[MARKER_CREDIT] = [json.dumps(credit, separators=(",", ":"))]
     comments[MARKER_TRACK] = [str(track.ref)]
     comments[MARKER_RELEASE] = [str(release.ref)]
     comments[MARKER_SILENCE] = ["1"]
@@ -394,7 +423,10 @@ def placeholder_comments_from(raw: Tags, song: Mapping[str, object]) -> dict[str
     isrc = mapped(raw, ("tsrc", "isrc", "----:com.apple.itunes:isrc"))
     if isrc:
         comments["isrc"] = isrc
-    for marker in (MARKER_TRACK, MARKER_RELEASE):
+    for name, aliases in CREDIT_TAGS.items():  # (a credit the file carried stays)
+        if values := mapped(raw, aliases):
+            comments[name] = values
+    for marker in (MARKER_TRACK, MARKER_RELEASE, MARKER_CREDIT):
         if raw.get(marker):
             comments[marker] = raw[marker][:1]
     comments[MARKER_SILENCE] = ["1"]
@@ -413,6 +445,8 @@ _MP4_ATOMS = {
     "albumsort": "soal",
     "albumartistsort": "soaa",
     "grouping": "\xa9grp",
+    "copyright": "cprt",
+    "comment": "\xa9cmt",
 }
 _MP4_FREEFORM = {
     "musicbrainz_albumid": "MusicBrainz Album Id",
@@ -445,12 +479,16 @@ def write_delivered(
     *,
     not_size: int | None = None,
     fileobj: Any = None,
+    padding: Any = None,
 ) -> None:
     """Replace a delivered file's own tags with the placeholder's (same logical values).
     ``not_size``: as for :func:`write_flac` (a FLAC file that replaces the placeholder at
     its path). ``fileobj``: the file, open for reading and writing, instead of ``path``
-    (a music import's file, never opened by name)."""
+    (a music import's file, never opened by name). ``padding``: how much padding follows
+    the tags, stated by the caller (Mutagen's callback: ``delivery/finalform.py``; None:
+    Mutagen's own choice) - for the formats served in final form."""
     comments = {k: v for k, v in comments.items() if k != MARKER_SILENCE}
+    stated = {} if padding is None else {"padding": padding}
     if fileobj is None and path.suffix.lower() == ".mka":
         _write_matroska(path, comments)
         return
@@ -464,15 +502,15 @@ def write_delivered(
         audio.tags.clear()
         for key, values in comments.items():
             audio[key] = list(values)
-        _save(audio, fileobj)
+        _save(audio, fileobj, **stated)
         if isinstance(audio, FLAC) and fileobj is None:
             _another_size(path, not_size)
         return
     if isinstance(audio, MP4):
-        _write_mp4(audio, comments, fileobj)
+        _write_mp4(audio, comments, fileobj, **stated)
         return
     if isinstance(audio, _ID3_FILES):
-        _write_id3(audio, comments, fileobj)
+        _write_id3(audio, comments, fileobj, **stated)
         return
     from shijhon.music_imports import tagmap  # (it reads this module)
 
@@ -512,7 +550,9 @@ def _save(audio: Any, fileobj: Any, **options: Any) -> None:
         audio.save(fileobj, **options)
 
 
-def _write_mp4(audio: MP4, comments: Mapping[str, list[str]], fileobj: Any = None) -> None:
+def _write_mp4(
+    audio: Any, comments: Mapping[str, list[str]], fileobj: Any = None, **options: Any
+) -> None:
     if audio.tags is None:
         audio.add_tags()
     tags = audio.tags
@@ -539,7 +579,7 @@ def _write_mp4(audio: MP4, comments: Mapping[str, list[str]], fileobj: Any = Non
     tags["disk"] = [(disc, discs)]
     if comments.get("compilation", ["0"])[0] not in ("", "0"):
         tags["cpil"] = True
-    _save(audio, fileobj)
+    _save(audio, fileobj, **options)
 
 
 def write_mp4_dates(tags: Any, comments: Mapping[str, Sequence[str]]) -> None:
@@ -575,6 +615,7 @@ _ID3_FRAMES = {
     "label": "TPUB",
     "media": "TMED",
     "grouping": "GRP1",
+    "copyright": "TCOP",
 }
 _ID3_TXXX = {
     "musicbrainz_albumid": "MusicBrainz Album Id",
@@ -586,7 +627,22 @@ _ID3_TXXX = {
 }
 
 
-def _write_id3(audio: Any, comments: Mapping[str, list[str]], fileobj: Any = None) -> None:
+def _ascii_url(text: str) -> str | None:
+    """An http(s) address in ASCII form (its host IDNA-encoded, its path and query
+    percent-encoded, as httpx writes it); None for anything else."""
+    try:
+        url = httpx.URL(text)
+    except (httpx.InvalidURL, ValueError, TypeError, UnicodeError):
+        return None
+    written = str(url)
+    if url.scheme not in ("http", "https") or not url.host or not written.isascii():
+        return None
+    return written
+
+
+def _write_id3(
+    audio: Any, comments: Mapping[str, list[str]], fileobj: Any = None, **options: Any
+) -> None:
     if audio.tags is None:
         audio.add_tags()
     tags = audio.tags
@@ -598,7 +654,15 @@ def _write_id3(audio: Any, comments: Mapping[str, list[str]], fileobj: Any = Non
         frame_id = _ID3_FRAMES.get(key)
         if frame_id is not None:
             tags.add(Frames[frame_id](encoding=3, text=list(values)))
+        elif key == "comment":
+            tags.add(COMM(encoding=3, lang="eng", desc="", text=list(values)))
         else:
+            if key == "license" and (address := _ascii_url(values[0])) is not None:
+                # (Where ID3 keeps a copyright notice's address: what Creative Commons
+                # and tagging tools write a license's address to. An ID3 address is
+                # ASCII: the international one written as its encoded form there, and
+                # as it is in the text fields.)
+                tags.add(WCOP(url=address))
             desc = _ID3_TXXX.get(key, key.upper())
             tags.add(TXXX(encoding=3, desc=desc, text=list(values)))
     for key, total_key, frame_id in (
@@ -610,4 +674,23 @@ def _write_id3(audio: Any, comments: Mapping[str, list[str]], fileobj: Any = Non
                 f"/{comments[total_key][0]}" if comments.get(total_key) else ""
             )
             tags.add(Frames[frame_id](encoding=3, text=[text]))
-    _save(audio, fileobj, v2_version=4)
+    _save(audio, fileobj, v2_version=4, **options)
+
+
+def credit_of(raw: Tags) -> dict[str, str]:
+    """A licensed release's license and source as a file's marker carries them
+    (``MARKER_CREDIT``); empty for a file without one or one that cannot be read."""
+    try:
+        found = json.loads((raw.get(MARKER_CREDIT) or ["{}"])[0])
+    except ValueError:
+        return {}
+    license = found.get("license") if isinstance(found, dict) else None
+    if not isinstance(license, str) or not license.strip():
+        return {}
+    # (Checked as a catalog's answer is: the addresses become links on the dashboard. One
+    # that is no proper address is left out; the license's name is kept.)
+    credit = {"license": license.strip()[:80]}
+    for name in ("license_url", "source_url"):
+        if (address := link(found.get(name))) is not None:
+            credit[name] = address
+    return credit

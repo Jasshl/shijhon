@@ -19,6 +19,7 @@ import pytest
 from shijhon.app import create_app
 from shijhon.catalog import plugin
 from shijhon.config import load_settings
+from shijhon.playlists import client as owner_client
 from shijhon.playlists.listenbrainz import ListenBrainz
 from tests.harness.fake_listenbrainz import FakeListenBrainz
 from tests.harness.navidrome import (
@@ -128,6 +129,14 @@ def shijhon_factory(
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def owner_answers_apart() -> None:
+    """What Navidrome answered about saved tokens is kept per process and Navidrome address
+    (``playlists.client.shared``); fakes reuse addresses and tokens, so each test starts
+    without the earlier tests' answers. Clients made before keep theirs."""
+    owner_client._trackers.clear()
 
 
 @pytest.fixture(scope="session", autouse=True)

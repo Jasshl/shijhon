@@ -345,14 +345,25 @@ def owned_album_song(
     return entry
 
 
-def album_child(release: CatalogRelease, *, library: Library = _NONE) -> dict[str, Any]:
-    """A catalog album as a directory entry (``getMusicDirectory`` of an artist), shaped
-    like Navidrome's entries built from an album."""
+def artist_child(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """An artist as the folder methods list one (``getIndexes``, ``search2``,
+    ``getStarred``), from its ID3 entry - a catalog artist's, or Navidrome's own of a
+    library artist: the keys Navidrome's folder form has, as that entry gives them."""
+    keys = ("id", "name", "starred", "userRating", "averageRating", "coverArt", "artistImageUrl")
+    return {key: entry[key] for key in keys if key in entry}
+
+
+def album_child(
+    release: CatalogRelease, *, library: Library = _NONE, parent: str | None = None
+) -> dict[str, Any]:
+    """A catalog album as a directory entry (``getMusicDirectory`` of an artist, and the
+    folder methods' album lists and searches), shaped like Navidrome's entries built from
+    an album. ``parent``: the directory it is listed in, else its first artist."""
     album = album_entry(release, library=library)
     artists = album["artists"]
     child: dict[str, Any] = {
         "id": album["id"],
-        "parent": album.get("artistId", ""),
+        "parent": parent if parent is not None else album.get("artistId", ""),
         "isDir": True,
         "title": album["name"],
         "name": album["name"],

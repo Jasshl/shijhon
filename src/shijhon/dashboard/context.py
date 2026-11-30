@@ -5,7 +5,7 @@ from shijhon.delivery.netpolicy import PROJECT_URL
 
 
 def legal_context() -> dict[str, str]:
-    """The licence and source attribution shown in every page's footer."""
+    """The license and source attribution shown in every page's footer."""
     return {
         "version": __version__,
         "copyright": __copyright__,

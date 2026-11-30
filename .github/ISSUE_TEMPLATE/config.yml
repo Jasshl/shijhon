@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Known issues
+    url: https://github.com/Jasshl/shijhon/blob/main/docs/known-issues.md
+    about: What is known not to work yet, and what to check before you install.
+  - name: Documentation
+    url: https://github.com/Jasshl/shijhon#readme
+    about: Installing, connecting apps, add-ons and catalogs.

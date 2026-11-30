@@ -16,11 +16,17 @@ many artist pages without saved discographies in a short time (a sync) gets the 
 pages alone.
 
 De-duplication against the library: catalog items that are in the library (committed or
-filled), albums that are editions of a library album in the answer (the edition rules of
-``catalog/editions.py``) - unless no release completes that album (in review, without a
-match, kept as it is: the catalog's editions show beside it) -, songs with an owned song's
-ISRC or with its title, artist and length, and artists with an owned artist's name. A
-search lists the caller's selected songs and albums only (``collection/visibility.py``):
+filled), the release an owned album is shown complete from (its match as it is now, also
+right after Change edition), albums that are editions of a library album in the answer (the
+edition rules of ``catalog/editions.py``) - unless no release completes that album (it needs
+a look, or has no match: the catalog's editions show beside it) -, every catalog album of
+the name and artist of a library album an administrator chose not to complete (whatever its
+edition: apps never show two albums of one name), songs with an owned song's ISRC or with
+its title, artist and length, the songs of the catalog albums an owned album of the answer
+hides - but those of the release it is shown complete from, its own missing songs - (and in
+top songs, those of the albums not completed by choice), and artists with an owned artist's
+name. A search lists the caller's selected songs and albums only
+(``collection/visibility.py``):
 a catalog song or album in the library whose library copy that selection hides (a
 placeholder not enabled) is kept, and stands for that copy as the copy would - opening
 or playing it uses the library's song or album; the catalog's other versions and
@@ -53,6 +59,17 @@ saved ones waits for the catalog (the same budget), nothing is asked while the c
 walks artist pages or trips the search guard, and a catalog that fails or is too slow
 leaves Navidrome's answer (its empty one).
 
+The folder methods get the same, in their own form (Navidrome 0.64.2 answers them from
+the same artists and albums, with the same IDs): ``search2`` as ``search3`` - artists as
+``{id, name}``, albums as directory entries -, and ``getMusicDirectory`` of a library
+artist as ``getArtist``, its catalog releases as directory entries of that directory. An
+artist's directory lists the caller's selected library (``collection/visibility.py``), so
+a release in the library whose album the selection hides keeps its entry there, as in a
+selected search. The directory entries of Navidrome's own albums do not say what the
+edition rules read of an album (its release type, a compilation, its version): those are
+read from Navidrome's ID3 answer for the same albums, beside the catalog's lookup, and
+an album it does not tell of counts as one of unknown type.
+
 Credentials are checked before any catalog call.
 """
 
@@ -78,7 +95,12 @@ from shijhon.catalog.base import (
     client_artwork_template,
 )
 from shijhon.catalog.base import scope as catalog_scope
-from shijhon.catalog.editions import LibraryAlbum, dedupe_editions, merge_twins
+from shijhon.catalog.editions import (
+    LibraryAlbum,
+    dedupe_editions,
+    held_by_library,
+    merge_twins,
+)
 from shijhon.catalog.model import (
     CatalogArtist,
     CatalogRef,
@@ -87,6 +109,7 @@ from shijhon.catalog.model import (
     ReleaseKind,
     Twins,
 )
+from shijhon.collection.visibility import changed
 from shijhon.locks import KeyedLocks
 from shijhon.matching.normalize import (
     artist_names,
@@ -101,11 +124,25 @@ from shijhon.proxy.params import RestCall, folders_read
 from shijhon.proxy.responses import subsonic_ok
 from shijhon.proxy.upstream import Upstream
 from shijhon.store import Store
-from shijhon.views.answers import LibraryAnswer, Shown, accepts_gzip, library_answer
+from shijhon.views.answers import (
+    KEPT_DIRECTORY,
+    LibraryAnswer,
+    Shown,
+    accepts_gzip,
+    library_answer,
+    raw_library_answer,
+)
 from shijhon.views.bursts import Burst, Bursts, Client
 from shijhon.views.covers import CoverPrefetch
 from shijhon.views.discographies import Discographies
-from shijhon.views.entries import album_entry, artist_entry, each, song_entry
+from shijhon.views.entries import (
+    album_child,
+    album_entry,
+    artist_child,
+    artist_entry,
+    each,
+    song_entry,
+)
 from shijhon.views.ids import CatalogId, artist_id
 from shijhon.views.library_artists import LibraryArtists
 from shijhon.views.library_songs import LibrarySongs, Unknown
@@ -138,14 +175,32 @@ _TYPES = (
 _SPACES = re.compile(r"\s+")
 # Artist names that stand for no one artist: their pages get no additions.
 _NOBODY = {"variousartists", "various", "va", "unknownartist", "unknown", "soundtrack"}
+# The folder methods (each answers as its ID3 twin does, in the folder form).
+FOLDER_SEARCH = "search2"
+DIRECTORY = "getMusicDirectory"
+# What the edition rules read of a library album that its directory entry does not say.
+_ALBUM_FACTS = ("releaseTypes", "isCompilation", "version")
+# The albums asked of Navidrome's ID3 search for those facts: enough for a selected
+# search's page, whose albums need not be Navidrome's first ones.
+FACT_ROWS = 100
+# How long those facts of an album are kept (its tags seldom change), and of how many.
+FACT_SECONDS = 600.0
+FACTS_KEPT = 20_000
+# The longest an answer waits for them (they are optional: without them, the albums not
+# known yet are of unknown type), within what is left of the request's budget.
+FACT_WAIT = 1.0
+# An album's ID3 entries by ID, for the albums a folder answer shows (``_album_facts``;
+# None: they could not be read).
+Facts = Callable[[], Awaitable[Mapping[str, Mapping[str, Any]] | None]]
 
 
 class SearchReport:
-    """One ``search3`` for the instance log: never its text, only its length, the requested
-    counts and offsets, what the catalog did, and what was added."""
+    """One ``search3`` or ``search2`` for the instance log: never its text, only its length,
+    the requested counts and offsets, what the catalog did, and what was added."""
 
     def __init__(self, call: RestCall) -> None:
         self.client = _printable(call.client) or "?"
+        self.method = FOLDER_SEARCH if call.name == FOLDER_SEARCH else "search3"
         self.length = 0
         self.counts = ", ".join(
             f"{kind} {_number(call.get(count), 20)}@{_number(call.get(offset), 0)}"
@@ -164,7 +219,7 @@ class SearchReport:
         query = f"{self.length} characters" if self.length else "empty query"
         added = "/".join(str(self.added.get(kind, 0)) for kind, _, _ in _TYPES)
         return (
-            f"search3 c={self.client}: {query}; {self.counts}; catalog {self.catalog};"
+            f"{self.method} c={self.client}: {query}; {self.counts}; catalog {self.catalog};"
             f" added {added} (artists/albums/songs); {time.perf_counter() - self.started:.2f}s"
         )
 
@@ -261,8 +316,20 @@ class CatalogAdditions:
         # background, when set.
         self.exposed: Callable[[Client, Iterable[str]], None] | None = None
         # Of the owned albums an answer shows, those no release completes (in review,
-        # without a match, kept as they are): the catalog's editions show beside them.
+        # without a match): the catalog's editions show beside them.
         self.unsettled: Callable[[Iterable[str]], Awaitable[set[str]]] | None = None
+        # ... and those an administrator chose not to complete: no catalog album of their
+        # name is shown beside them, whatever its edition (``excluding``).
+        self.excluded: Callable[[Iterable[str]], Awaitable[set[str]]] | None = None
+        # The owned albums shown complete among these album IDs, or completed from one of
+        # these releases, with the release each is completed from now: its card is hidden
+        # as a written release's is.
+        self.completing: (
+            Callable[[Iterable[str], Iterable[str]], Awaitable[dict[str, str]]] | None
+        ) = None
+        # The name and artist of every album an administrator chose not to complete (top
+        # songs, which have no album entries to ask by).
+        self.not_completed: Callable[[], Awaitable[list[tuple[str, str]]]] | None = None
         self.clock = clock
         # After the catalog failed (unavailable, rate limited), additions pause until then.
         self.resting_until = 0.0
@@ -279,17 +346,24 @@ class CatalogAdditions:
         # Each client's latest search of each kind (song-only or not): its term, and an
         # event that ends its wait.
         self._latest: dict[tuple[Client, bool], tuple[str, anyio.Event]] = {}
+        # What the edition rules read of library albums that folder answers showed, by
+        # album ID, each until a time (``_described``).
+        self._facts: dict[str, tuple[dict[str, Any], float]] = {}
         self.catalog_searches = 0  # observable in tests: searches that reached the catalog
         # The covers of the first catalog items of an answer, fetched ahead.
         self.prefetch: CoverPrefetch | None = None
 
     def handlers(
-        self, get_artist: Handler | None = None, ids: Handler | None = None
+        self,
+        get_artist: Handler | None = None,
+        ids: Handler | None = None,
+        get_directory: Handler | None = None,
     ) -> dict[str, Handler]:
-        """``search3``, and ``getArtist``: library artists get the additions; a catalog
-        artist opens as the library artist of that name if there is one, else as
-        ``get_artist`` (the virtual view). ``getTopSongs``; a request it leaves alone goes
-        to ``ids`` (catalog IDs in any method)."""
+        """``search3`` and ``search2``, and ``getArtist``: library artists get the
+        additions; a catalog artist opens as the library artist of that name if there is
+        one, else as ``get_artist`` (the virtual view). ``getMusicDirectory`` the same,
+        for an artist's directory (``get_directory``: the virtual view). ``getTopSongs``;
+        a request it leaves alone goes to ``ids`` (catalog IDs in any method)."""
         top_songs = _unbroken(self.top_songs)
 
         async def top(call: RestCall, ctx: RequestContext) -> HandlerResult:
@@ -298,28 +372,37 @@ class CatalogAdditions:
                 return await ids(call, ctx)
             return found
 
-        views: dict[str, Handler] = {"search3": _unbroken(self.search3), "getTopSongs": top}
+        views: dict[str, Handler] = {
+            "search3": _unbroken(self.search3),
+            FOLDER_SEARCH: _unbroken(self.search3),
+            "getTopSongs": top,
+        }
         if self.artist_pages:
             library_page = _unbroken(self.artist_page)
 
-            async def artist(call: RestCall, ctx: RequestContext) -> HandlerResult:
-                if CatalogId.parse(call.get("id")) is None:
-                    return await library_page(call, ctx)
-                try:
-                    found = await self.catalog_artist_page(call, ctx)
-                except Exception as exc:
-                    log.warning("catalog artist page failed: %s", type(exc).__name__)
-                    found = None
-                if found is not None:
-                    return found
-                return await get_artist(call, ctx) if get_artist is not None else None
+            def page(virtual: Handler | None) -> Handler:
+                async def artist(call: RestCall, ctx: RequestContext) -> HandlerResult:
+                    if CatalogId.parse(call.get("id")) is None:
+                        return await library_page(call, ctx)
+                    try:
+                        found = await self.catalog_artist_page(call, ctx)
+                    except Exception as exc:
+                        log.warning("catalog artist page failed: %s", type(exc).__name__)
+                        found = None
+                    if found is not None:
+                        return found
+                    return await virtual(call, ctx) if virtual is not None else None
 
-            views["getArtist"] = artist
+                return artist
+
+            views["getArtist"] = page(get_artist)
+            views[DIRECTORY] = page(get_directory)
         return views
 
     # --- search3 ---------------------------------------------------------------------------
 
     async def search3(self, call: RestCall, ctx: RequestContext) -> HandlerResult:
+        """``search3``, and ``search2`` in its form."""
         catalog = self.catalog
         if catalog is None:
             return None
@@ -354,13 +437,15 @@ class CatalogAdditions:
         if caller is None:
             return report.skipped("credentials")  # Navidrome's refusal, or its own answer
         client = (caller.username, call.client)
+        folders = call.name == FOLDER_SEARCH
+        container = "searchResult2" if folders else "searchResult3"
         results: list[SearchResults] = []
         answers: list[LibraryAnswer | None] = []
 
         async def library(stop: anyio.CancelScope) -> None:
             answer = await self._navidrome(call, caller=caller)
             answers.append(answer)
-            found = await answer.parsed("searchResult3") if answer is not None else None
+            found = await answer.parsed(container) if answer is not None else None
             if found is None or not _room(found[1], wanted):
                 if report.catalog == "not asked":
                     report.catalog = "not needed"
@@ -399,15 +484,22 @@ class CatalogAdditions:
         if answer is None:
             return None
         compress = accepts_gzip(call)  # as Navidrome compresses its answers
-        found = await answer.parsed("searchResult3")
+        found = await answer.parsed(container)
         if found is not None and not songs_only:  # a track lookup shows the listener nothing
             await self._expose_search(call, ctx, found[1])
         if found is None or not results:
             return answer.reply(compress=compress)
         document, library_results = found
         try:
+            facts: Facts | None = None
+            if folders:
+                rows = min(MAX_COUNT, max(FACT_ROWS, wanted.get("album", 0) * 3))
+                counts = {"albumCount": str(rows), "albumOffset": "0",
+                          "artistCount": "0", "songCount": "0"}  # fmt: skip
+                facts = lambda: self._album_facts(call, "search3", counts)  # noqa: E731
+            left = self.budget - (time.perf_counter() - report.started)
             additions = await self._search_additions(
-                term, wanted, library_results, results[0], answer.shown
+                term, wanted, library_results, results[0], answer.shown, facts, max(0.0, left)
             )
         except Exception as exc:  # Navidrome's answer, rather than asking it again
             log.warning("search additions failed: %s", type(exc).__name__)
@@ -497,9 +589,15 @@ class CatalogAdditions:
         library: dict[str, Any],
         found: SearchResults,
         shown: Shown | None = None,
+        facts: Facts | None = None,
+        fact_wait: float = FACT_WAIT,
     ) -> dict[str, list[dict[str, Any]]]:
         """``shown``: what the caller's selection shows, when ``library`` is a selected
-        search (``LibraryAnswer.shown``)."""
+        search (``LibraryAnswer.shown``). ``facts``: the search is ``search2`` - its
+        additions in the folder form, and what the edition rules read of its library
+        albums asked for (once, and only when a catalog album or song could be hidden by
+        one)."""
+        folders = facts is not None
         query = fold(term)
         library_artists = await self._library_entries()
         artists_index = {name: str(entry["id"]) for name, entry in library_artists.items()}
@@ -547,26 +645,44 @@ class CatalogAdditions:
                     for entry, artist in pictures:
                         tasks.start_soon(checked, entry, artist)
             additions["artist"] = kept
-        if (room := wanted.get("album", 0) - len(owned_albums)) > 0:
-            listed = {a.get("id") for a in owned_albums}
-            of_songs = [s for s in owned_songs if s.get("albumId") not in listed]
-            open_ = await self._unsettled([*listed, *(s.get("albumId") for s in of_songs)])
-            known = [library_album(a) for a in owned_albums if a.get("id") not in open_]
-            # The albums of owned songs, unless listed (and typed) among the albums above.
-            known += [album_of_song(s) for s in of_songs if s.get("albumId") not in open_]
-            albums = await self._missing_releases(found.albums, known, shown)
+        album_room = wanted.get("album", 0) - len(owned_albums)
+        song_room = wanted.get("song", 0) - len(owned_songs)
+        listed = {a.get("id") for a in owned_albums}
+        if (
+            facts is not None
+            and owned_albums
+            and ((album_room > 0 and found.albums) or (song_room > 0 and found.songs))
+        ):
+            owned_albums = await self._described(owned_albums, facts, whole=False, wait=fact_wait)
+        of_songs = [s for s in owned_songs if s.get("albumId") not in listed]
+        # The albums the answer shows: its albums, then those of its songs, unless listed
+        # (and typed) among the albums.
+        showing = [(a.get("id"), library_album(a)) for a in owned_albums]
+        showing += [(s.get("albumId"), album_of_song(s)) for s in of_songs]
+        left: set[str] = set()
+        if album_room > 0 or (song_room > 0 and found.songs):
+            left = await self._excluded(ident for ident, _ in showing)
+        if (room := album_room) > 0:
+            open_ = await self._unsettled(ident for ident, _ in showing)
+            known = [album for ident, album in showing if ident not in open_]
+            excluded = [album for ident, album in showing if ident in left]
+            albums = await self._missing_releases(found.albums, known, shown, excluded=excluded)
             albums.sort(key=lambda r: _album_rank(r, query))
             shown_albums = albums[:room]
-        if (room := wanted.get("song", 0) - len(owned_songs)) > 0:
-            songs = await self._missing_songs(found.songs, owned_songs, shown)
+        if (room := song_room) > 0:
+            hidden = await self._hidden_albums(found, showing, left) if found.songs else set()
+            songs = await self._missing_songs(found.songs, owned_songs, shown, hidden_albums=hidden)
             songs.sort(key=lambda t: query not in artist_names(t.artist))
             shown_songs = songs[:room]
         shown_albums, shown_songs = await self._with_artist_refs(
             found.artists, shown_albums, shown_songs
         )
+        if folders and "artist" in additions:
+            additions["artist"] = [artist_child(entry) for entry in additions["artist"]]
         if "album" in wanted:
+            build = album_child if folders else album_entry
             additions["album"] = each(
-                shown_albums, lambda r: album_entry(r, library=artists_index), "album"
+                shown_albums, lambda r: build(r, library=artists_index), "album"
             )
         if "song" in wanted:
             additions["song"] = each(
@@ -681,8 +797,9 @@ class CatalogAdditions:
     # --- artist pages ------------------------------------------------------------------------
 
     async def artist_page(self, call: RestCall, ctx: RequestContext) -> HandlerResult:
-        """A library artist's page, with the catalog releases of the artist of that name
-        that the library lacks."""
+        """A library artist's page (``getArtist``) or directory (``getMusicDirectory``),
+        with the catalog releases of the artist of that name that the library lacks. Any
+        other directory (an album's) is Navidrome's answer as it came."""
         catalog = self.catalog
         if catalog is None or call.fmt == "jsonp" or call.http_method == "HEAD":
             return None
@@ -691,15 +808,19 @@ class CatalogAdditions:
         caller = await ctx.caller()
         if caller is None:
             return None
-        answer = await self._navidrome(call, caller=caller)
+        # (A directory's answer may have been read for this caller already: its kind.)
+        kept = ctx.kept.get(KEPT_DIRECTORY) if call.name == DIRECTORY else None
+        answer = kept if isinstance(kept, LibraryAnswer) else None
+        if answer is None:
+            answer = await self._navidrome(call, caller=caller)
         if answer is None:
             return None
 
-        def releases(owned: list[dict[str, Any]], name: str) -> Awaitable[Any]:
-            return self._discography(catalog, name, owned)
+        def releases(owned: list[dict[str, Any]], name: str, page: Page) -> Awaitable[Any]:
+            return self._discography(catalog, name, owned, page)
 
         return await self._with_releases(
-            answer, releases, "name:{}", (caller.username, call.client), accepts_gzip(call)
+            call, answer, releases, "name:{}", (caller.username, call.client), accepts_gzip(call)
         )
 
     async def catalog_artist_page(self, call: RestCall, ctx: RequestContext) -> HandlerResult:
@@ -720,17 +841,16 @@ class CatalogAdditions:
         native = await self._library_artist(artist.name) if artist is not None else None
         if native is None:
             return None
-        answer = await self._navidrome(
-            call.rewritten(lambda k, v: native if k == "id" and v == text else None),
-            caller=caller,
-        )
-        if answer is None or await answer.parsed("artist") is None:
+        asked = call.rewritten(lambda k, v: native if k == "id" and v == text else None)
+        answer = await self._navidrome(asked, caller=caller)
+        if answer is None or await answer.parsed(_page(call)[0]) is None:
             return None
 
-        def releases(owned: list[dict[str, Any]], name: str) -> Awaitable[Any]:
+        def releases(owned: list[dict[str, Any]], name: str, page: Page) -> Awaitable[Any]:
             return catalog.artist_releases(cid.ref.id)
 
         return await self._with_releases(
+            asked,
             answer,
             releases,
             f"artist:{cid.ref}",
@@ -741,21 +861,24 @@ class CatalogAdditions:
 
     async def _with_releases(
         self,
+        call: RestCall,
         answer: LibraryAnswer,
-        releases: Callable[[list[dict[str, Any]], str], Awaitable[Any]],
+        releases: Callable[[list[dict[str, Any]], str, Page], Awaitable[Any]],
         key: str,
         client: Client,
         compress: bool,
         *,
         budget: float | None = None,
     ) -> HandlerResult:
-        """``budget``: what is left of the request's one wait for the catalog (None: all
-        of it)."""
-        found = await answer.parsed("artist")
-        if found is None:
+        """``call``: the request ``answer`` is Navidrome's answer to. ``budget``: what is
+        left of the request's one wait for the catalog (None: all of it)."""
+        container, field = _page(call)
+        folders = call.name == DIRECTORY
+        found = await answer.parsed(container)
+        if found is None or (folders and not _artist_directory(found[1])):
             return answer.reply(compress=compress)
         document, artist = found
-        owned = _entries(artist, "album")
+        owned = _entries(artist, field)
         name = str(artist.get("name") or "")
         if fold(name) not in _NOBODY:
             self._expose(client, owned)
@@ -764,14 +887,52 @@ class CatalogAdditions:
             return answer.reply(compress=compress)
         # Saved per catalog and region: another one has other releases and IDs.
         scope = catalog_scope(catalog)
-        discography = await self._discography_for(
-            f"{scope}:{key.format(fold(name))}", lambda: releases(owned, name), client, budget
+        described = owned
+        discography: tuple[CatalogRelease, ...] | None = None
+        # The artist's whole page, as Shijhon's service account reads it - the same for
+        # every account: read at most once for this request, and only within what is left
+        # of its budget, for both what the edition rules read of the folder's albums and
+        # which same-name catalog artist it is.
+        deadline = self.clock() + (self.budget if budget is None else budget)
+        page = _Once(
+            lambda: self._service_page(str(artist.get("id") or "")),
+            lambda: max(0.0, deadline - self.clock()),
         )
-        self._stands_for(name, discography)
+
+        async def lookup() -> None:
+            nonlocal discography
+            discography = await self._discography_for(
+                f"{scope}:{key.format(fold(name))}",
+                lambda: releases(owned, name, page.albums),
+                client,
+                budget,
+            )
+
+        async def describe() -> None:
+            nonlocal described
+            # (The artist's page lists all of the artist's albums: one missing there has
+            # no facts to know.)
+            described = await self._described(
+                owned, page.get, whole=True, wait=max(0.0, deadline - self.clock())
+            )
+
+        if folders and owned and not self._facts_known(owned):
+            # A directory's albums as the edition rules read them: asked beside the catalog.
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(lookup)
+                tasks.start_soon(describe)
+        else:
+            await lookup()
+            if folders and owned:
+                await describe()  # (kept from an earlier answer: nothing asked)
+        if not isinstance(discography, PartialReleases):
+            # (A list decided without its evidence, or not read whole: not everyone's.)
+            self._stands_for(name, discography)
         try:
-            open_ = await self._unsettled([a.get("id") for a in owned])
+            known, excluded = await self._library_albums(described)
+            # (A directory lists the selected library: ``shown``, as a selected search.)
             additions = await self._missing_releases(
-                discography or (), [library_album(a) for a in owned if a.get("id") not in open_]
+                discography or (), known, answer.shown, excluded=excluded
             )
         except Exception as exc:  # Navidrome's answer, rather than asking it again
             log.warning("artist page additions failed: %s", type(exc).__name__)
@@ -779,8 +940,14 @@ class CatalogAdditions:
         if not additions:
             return answer.reply(compress=compress)
         library = await self._library()
-        added = each(additions, lambda r: album_entry(r, library=library), "album")
-        artist["album"] = [*owned, *added]
+        if folders:
+            parent = str(artist.get("id") or "")
+            added = each(
+                additions, lambda r: album_child(r, library=library, parent=parent), "album"
+            )
+        else:
+            added = each(additions, lambda r: album_entry(r, library=library), "album")
+        artist[field] = [*owned, *added]
         syncing = self.artist_sync is not None and self.artist_sync.bursting(client)
         if self.prefetch is not None and not syncing:  # a sync looks at no page
             self.prefetch.page(client, added)
@@ -1132,6 +1299,7 @@ class CatalogAdditions:
         added: list[dict[str, Any]] = []
         natives = 0
         chosen: list[tuple[CatalogTrack, str | None]] = []
+        not_completed: list[LibraryAlbum] | None = None  # asked at the first catalog song
         try:
             with anyio.fail_after(left()):  # within the request's one budget
                 waiting = merge_twins(songs, self.twins)  # clean/explicit twins
@@ -1144,6 +1312,14 @@ class CatalogAdditions:
                     backing = await self.library_songs.backing(songs_of.values())
                     for track in batch:
                         song = songs_of.get(track.ref)
+                        if song is None and (album := album_of_track(track)) is not None:
+                            # A song of a catalog album hidden beside an owned album an
+                            # administrator chose not to complete (apps never show two
+                            # albums of one name): not shown either.
+                            if not_completed is None:
+                                not_completed = await self._not_completed()
+                            if not_completed and not excluding([album], not_completed):
+                                continue
                         same = {s for s in (song, backing.get(song or "")) if s}
                         isrc = track.isrc.upper() if track.isrc else None
                         if (
@@ -1198,9 +1374,8 @@ class CatalogAdditions:
         page adds them to ``owned``, the library's albums it shows (Navidrome's entries).
         ``shown``: the caller's selection, as for a selected search - a release in the
         library whose album it hides keeps its card."""
-        open_ = await self._unsettled([a.get("id") for a in owned])
-        known = [library_album(a) for a in owned if a.get("id") not in open_]
-        return await self._missing_releases(releases, known, shown)
+        known, excluded = await self._library_albums(owned)
+        return await self._missing_releases(releases, known, shown, excluded=excluded)
 
     async def in_library(self, refs: list[str]) -> set[str]:
         """The releases among these the library has (committed, or filled into an album)."""
@@ -1220,11 +1395,18 @@ class CatalogAdditions:
         return any(g is not None and g.bursting(client) for g in guards)
 
     async def _discography(
-        self, catalog: Catalog, name: str, owned: list[dict[str, Any]]
+        self,
+        catalog: Catalog,
+        name: str,
+        owned: list[dict[str, Any]],
+        everything: Page | None = None,
     ) -> tuple[CatalogRelease, ...]:
         """The releases of the catalog artist with this name. Several artists of that name:
         of the first three, the one whose releases share the most titles with the library
-        (none shared: none)."""
+        (none shared: none). ``everything``: all the artist's albums as Shijhon's service
+        account reads them, which decide instead of ``owned`` (the albums one account's
+        answer shows) - the saved discography is everyone's, so it must not depend on who
+        asked first. When they cannot be read in time, the result is not saved."""
         if not _term(name) or fold(name) in _NOBODY:
             return ()
         wanted = fold(name)
@@ -1234,12 +1416,18 @@ class CatalogAdditions:
             if fold(a.name) == wanted
         ]
         artists = _unique(artists)
+        if not artists:
+            return ()
         if len(artists) == 1:
             return await catalog.artist_releases(artists[0].ref.id)
+        partial = False
+        if everything is not None:
+            full = await everything()
+            partial = full is None  # (decided by a selection: not kept for others)
+            owned = owned if full is None else full
         titles = {title_key(a.get("name")) for a in owned}
         best: tuple[CatalogRelease, ...] = ()
         shared = 0
-        partial = False
         for candidate in artists[:3]:
             releases = await catalog.artist_releases(candidate.ref.id)
             partial |= isinstance(releases, PartialReleases)
@@ -1340,30 +1528,59 @@ class CatalogAdditions:
             return set()
         return await self.unsettled(str(a) for a in album_ids if a)
 
+    async def _excluded(self, album_ids: Iterable[Any]) -> set[str]:
+        """The owned albums among these that an administrator chose not to complete."""
+        if self.excluded is None:
+            return set()
+        return await self.excluded(str(a) for a in album_ids if a)
+
+    async def _library_albums(
+        self, owned: list[dict[str, Any]]
+    ) -> tuple[list[LibraryAlbum], list[LibraryAlbum]]:
+        """(The library albums an answer's owned albums stand for in edition
+        de-duplication - those no release completes aside -, those an administrator chose
+        not to complete.)"""
+        ids = [a.get("id") for a in owned]
+        open_ = await self._unsettled(ids)
+        left = await self._excluded(ids)
+        known = [library_album(a) for a in owned if a.get("id") not in open_]
+        return known, [library_album(a) for a in owned if a.get("id") in left]
+
     async def _missing_releases(
         self,
         releases: Iterable[CatalogRelease],
         library: list[LibraryAlbum],
         shown: Shown | None = None,
+        *,
+        excluded: list[LibraryAlbum] | None = None,
     ) -> list[CatalogRelease]:
         """One card per album the library does not have (edition rules). A release in the
         library whose album the caller's selection hides (``shown``: a selected search)
         keeps its card: it stands for that album - unless the answer shows an edition of
-        it - and the catalog's other editions of it stay out, as for an album shown."""
-        candidates = list(releases)
-        committed = await self._committed([str(r.ref) for r in candidates])
-        known = [*library, *(as_library(r) for r in candidates if str(r.ref) in committed)]
+        it - and the catalog's other editions of it stay out, as for an album shown.
+        ``excluded``: albums an administrator chose not to complete - every catalog release
+        of the same name and artist goes first, whatever its edition (``excluding``). The
+        release an owned album is shown complete from (its match as it is now, also right
+        after Change edition) is the library's, as a written one is."""
+        candidates = excluding(releases, excluded or ())
+        refs = [str(r.ref) for r in candidates]
+        committed = await self._committed(refs)
+        completing = await self._completing((), [ref for ref in refs if ref not in committed])
+        # (Not written: it stays among the editions, so that the others keep their cards.)
+        matched = {ref: (album,) for album, ref in completing.items() if ref not in committed}
+        copies = {**committed, **matched}
+        known = [*library, *(as_library(r) for r in candidates if str(r.ref) in copies)]
         kept = dedupe_editions(
             [r for r in candidates if str(r.ref) not in committed], known, twins=self.twins
         )
-        hidden = await self._hidden(shown, "album", committed)
+        hidden = await self._hidden(shown, "album", copies)
         if not hidden:
             return kept
         standing: list[CatalogRelease] = []
         stood: set[str] = set()  # one card per library album
         for release in candidates:
-            if str(release.ref) in hidden and not stood & set(committed[str(release.ref)]):
-                stood |= set(committed[str(release.ref)])
+            if str(release.ref) in hidden and not stood & set(copies[str(release.ref)]):
+                stood |= set(copies[str(release.ref)])
                 standing.append(release)
         return _placed(candidates, dedupe_editions(standing, library, twins=self.twins), kept)
 
@@ -1372,15 +1589,24 @@ class CatalogAdditions:
         tracks: Iterable[CatalogTrack],
         owned: list[dict[str, Any]],
         shown: Shown | None = None,
+        *,
+        hidden_albums: set[str] | None = None,
     ) -> list[CatalogTrack]:
         """The songs the library does not have: not linked to a library song, without an
         owned song's ISRC or its title, artist and length; one version of a recording,
         clean/explicit twins merged. A song linked to a library song the caller's
         selection hides (``shown``: a selected search) is kept: it stands for that song -
         unless the answer shows another copy of it - and the catalog's other versions of
-        it stay out, as for a song shown."""
+        it stay out, as for a song shown. ``hidden_albums``: catalog albums an owned album of
+        the answer hides (``_hidden_albums``) - their songs not linked to a library song go."""
         candidates = list(tracks)
         linked = await self._linked([str(t.ref) for t in candidates])
+        if hidden_albums:
+            candidates = [
+                t
+                for t in candidates
+                if t.album is None or str(t.album) not in hidden_albums or str(t.ref) in linked
+            ]
         hidden = await self._hidden(shown, "song", linked)
         standing = [t for t in candidates if str(t.ref) in hidden]
         copies = [*owned, *(_copy_of(t) for t in standing)]
@@ -1417,6 +1643,73 @@ class CatalogAdditions:
         # Clean/explicit twins as configured, as for the other catalog songs.
         stand_ins = merge_twins(stand_ins, self.twins)
         return _placed(candidates, stand_ins, merged)
+
+    async def _hidden_albums(
+        self,
+        found: SearchResults,
+        owned: list[tuple[Any, LibraryAlbum]],
+        left: set[str],
+    ) -> set[str]:
+        """The catalog albums of a search's songs that an owned album of the answer
+        (``owned``: its ID and album) hides and that are not its own: every album of the
+        name and artist of one an administrator chose not to complete (``left``), and the
+        albums the edition rules give to one shown complete, but the release it is completed
+        from (its missing songs are the album's). A song's album is the search's album of
+        that ID, else what the song says of it (title, artist, date). One small query, none
+        without songs on albums."""
+        albums = {str(r.ref): r for r in found.albums}
+        refs: set[str] = set()
+        for track in found.songs:
+            if track.album is None:
+                continue
+            ref = str(track.album)
+            if ref not in albums:
+                if (album := album_of_track(track)) is None:
+                    continue  # its album cannot be told
+                albums[ref] = album
+            refs.add(ref)
+        ids = {str(ident) for ident, _ in owned if ident}
+        if not refs or not ids:
+            return set()
+        matched = await self._completing(ids, sorted(albums))
+        complete = {album for album in matched if album in ids}
+        if not left and not complete:
+            return set()
+        releases = list(albums.values())
+        not_completed = [album for ident, album in owned if ident in left]
+        remaining = {str(r.ref) for r in excluding(releases, not_completed)}
+        hidden = {str(r.ref) for r in releases} - remaining
+        own = set(matched.values())  # releases albums are shown complete from
+        if complete:
+            library = [album for ident, album in owned if ident in complete]
+            mine = {matched[album] for album in complete}
+            library += [as_library(r) for r in releases if str(r.ref) in mine]
+            rest = [r for r in releases if str(r.ref) in remaining]
+            hidden |= {str(r.ref) for r in held_by_library(rest, library, twins=self.twins)}
+        return (hidden & refs) - own
+
+    async def _not_completed(self) -> list[LibraryAlbum]:
+        """Every owned album an administrator chose not to complete (none when unknown)."""
+        if self.not_completed is None:
+            return []
+        try:
+            return [LibraryAlbum(title, artist) for title, artist in await self.not_completed()]
+        except Exception as exc:
+            log.info("albums not completed unavailable: %s", type(exc).__name__)
+            return []
+
+    async def _completing(
+        self, album_ids: Iterable[Any], release_refs: Iterable[str]
+    ) -> dict[str, str]:
+        """The owned albums shown complete among these, or completed from one of these
+        releases, with the release each is completed from."""
+        if self.completing is None:
+            return {}
+        refs = list(release_refs)
+        ids = [str(a) for a in album_ids if a]
+        if not refs and not ids:
+            return {}
+        return await self.completing(ids, refs)
 
     async def _hidden(
         self, shown: Shown | None, kind: str, copies: Mapping[str, tuple[str, ...]]
@@ -1469,8 +1762,141 @@ class CatalogAdditions:
         """The client's request as Navidrome answers it, uncompressed and read in full."""
         return await library_answer(self.upstream, call, caller=caller)
 
+    async def _album_facts(
+        self, call: RestCall, method: str, values: Mapping[str, str]
+    ) -> dict[str, dict[str, Any]] | None:
+        """Navidrome's ID3 album entries, by ID, of the albums a folder answer shows: the
+        request ``call`` (a verified caller's) asked as its ID3 twin ``method``, with
+        ``values``. None when it cannot be read: those albums are of unknown type then."""
+        try:
+            asked = changed(call, {**values, "f": "json"}, name=method)
+            answer = await raw_library_answer(self.upstream, asked, max_bytes=32 << 20)
+            key = "artist" if method == "getArtist" else "searchResult3"
+            found = await answer.parsed(key) if answer is not None else None
+        except Exception as exc:
+            log.info("album facts unavailable: %s", type(exc).__name__)
+            return None
+        if found is None:
+            return None
+        return {str(a["id"]): a for a in _entries(found[1], "album") if a.get("id")}
+
+    async def _service_page(self, artist_id: str) -> dict[str, dict[str, Any]] | None:
+        """The ID3 album entries, by ID, of a library artist's page as Shijhon's service
+        account reads it (the same for every account); None when it cannot be read."""
+        if self.navidrome is None or not artist_id:
+            return None
+        try:
+            answer = await self.navidrome.subsonic("getArtist", [("id", artist_id)])
+        except Exception as exc:
+            log.info("artist page unavailable: %s", type(exc).__name__)
+            return None
+        artist = answer.get("artist") if isinstance(answer, dict) else None
+        if not isinstance(artist, dict):
+            return None
+        return {str(a["id"]): a for a in _entries(artist, "album") if a.get("id")}
+
+    def _facts_known(self, albums: list[dict[str, Any]]) -> bool:
+        """Whether the facts of every one of these library albums are kept."""
+        now = self.clock()
+        return all(
+            (kept := self._facts.get(str(album.get("id") or ""))) is not None and kept[1] > now
+            for album in albums
+        )
+
+    async def _described(
+        self,
+        albums: list[dict[str, Any]],
+        facts: Facts,
+        *,
+        whole: bool,
+        wait: float = FACT_WAIT,
+    ) -> list[dict[str, Any]]:
+        """Directory entries of library albums with what the edition rules read of an
+        album and only its ID3 entry says (``_ALBUM_FACTS``; copies: the answer's entries
+        stay as they came). Asked of Navidrome (``facts``) unless every album's are kept
+        from an earlier answer, for at most ``wait`` seconds (``FACT_WAIT`` at most): an
+        album whose facts are not known then is of unknown type, and nothing is kept.
+
+        What the answer tells of an album is kept. ``whole``: the answer lists every album
+        it could tell of (an artist's page), so one it leaves out has no facts, and that is
+        kept too; else (a search's first rows) an album it leaves out is not known, and
+        what was known of it stays."""
+        if not self._facts_known(albums):
+            found = None
+            with anyio.move_on_after(min(wait, FACT_WAIT)):
+                found = await facts()
+            if found is not None:
+                if len(self._facts) + len(albums) > FACTS_KEPT:
+                    self._facts.clear()
+                until = self.clock() + FACT_SECONDS
+                for album in albums:
+                    ident = str(album.get("id") or "")
+                    entry = found.get(ident)
+                    if entry is not None or whole:
+                        told = {k: entry[k] for k in _ALBUM_FACTS if entry and k in entry}
+                        self._facts[ident] = (told, until)
+        described = []
+        now = self.clock()
+        for album in albums:
+            kept = self._facts.get(str(album.get("id") or ""))
+            extra = kept[0] if kept is not None and kept[1] > now else {}
+            described.append({**album, **extra} if extra else album)
+        return described
+
 
 # --- helpers ------------------------------------------------------------------------------
+
+
+# All the albums of a library artist's page, as Shijhon's service account reads it (None:
+# not read in time).
+Page = Callable[[], Awaitable[list[dict[str, Any]] | None]]
+
+
+class _Once:
+    """One read shared by the consumers of one request, within its deadline: the first
+    to ask reads, at most ``left()`` seconds; the others wait for that read as long as
+    they may. What it found (None: nothing, or not in time) is the answer for all."""
+
+    def __init__(
+        self,
+        read: Callable[[], Awaitable[dict[str, dict[str, Any]] | None]],
+        left: Callable[[], float],
+    ) -> None:
+        self.read, self.left = read, left
+        self.done: anyio.Event | None = None
+        self.found: dict[str, dict[str, Any]] | None = None
+
+    async def get(self) -> dict[str, dict[str, Any]] | None:
+        if self.done is None:
+            self.done = anyio.Event()
+            try:
+                with anyio.move_on_after(self.left()):
+                    self.found = await self.read()
+            finally:
+                self.done.set()
+        else:
+            with anyio.move_on_after(self.left()):
+                await self.done.wait()
+        return self.found
+
+    async def albums(self) -> list[dict[str, Any]] | None:
+        found = await self.get()
+        return None if found is None else list(found.values())
+
+
+def _page(call: RestCall) -> tuple[str, str]:
+    """(The element, its albums' key) of an artist's page as the request's method answers."""
+    return ("directory", "child") if call.name == DIRECTORY else ("artist", "album")
+
+
+def _artist_directory(directory: Mapping[str, Any]) -> bool:
+    """Whether Navidrome's directory is an artist's (its albums, or none): an album's has
+    its artist as ``parent``, and songs."""
+    children = directory.get("child")
+    rows = children if isinstance(children, list) else []
+    return "parent" not in directory and all(
+        isinstance(row, dict) and row.get("isDir") is True for row in rows
+    )
 
 
 def nobody(name: str) -> bool:
@@ -1626,6 +2052,54 @@ def album_of_song(entry: dict[str, Any]) -> LibraryAlbum:
     return LibraryAlbum(
         str(entry.get("album") or ""), str(artist), _int(entry.get("year")), clean=_clean(entry)
     )
+
+
+def excluding(
+    releases: Iterable[CatalogRelease], excluded: Iterable[LibraryAlbum]
+) -> list[CatalogRelease]:
+    """The releases but those of the same name and artist as an album an administrator
+    chose not to complete (apps never show two albums of one name): every edition of that
+    name - several of one year with other track counts, clean and explicit ones (a clean
+    edition's "(Clean)" that Navidrome adds to the name aside) -, whatever the edition
+    rules would merge. Another name ("... (Deluxe Edition)") stays."""
+    wanted = [
+        (fold(_unversioned(album.title)), artist_names(album.artist), fold(album.artist))
+        for album in excluded
+    ]
+    wanted = [w for w in wanted if w[0]]
+    found = list(releases)
+    if not wanted:
+        return found
+    return [
+        release
+        for release in found
+        if not any(
+            fold(release.title) == name
+            and (artist_names(release.artist) & names or fold(release.artist) == artist)
+            for name, names, artist in wanted
+        )
+    ]
+
+
+def album_of_track(track: CatalogTrack) -> CatalogRelease | None:
+    """A catalog song's album as far as the song tells it (its title, the song's artist and
+    date), for the name and edition rules; None without its title."""
+    if track.album is None or not track.album_title:
+        return None
+    return CatalogRelease(
+        track.album,
+        track.album_title,
+        track.artist,
+        ReleaseKind.ALBUM,
+        track.release_date,
+        explicit=track.explicit,
+        clean=track.clean,
+    )
+
+
+def _unversioned(name: str) -> str:
+    """An album's name without the " (Clean)" Navidrome adds for a clean edition."""
+    return name[: -len(" (Clean)")] if name.lower().endswith(" (clean)") else name
 
 
 def as_library(release: CatalogRelease) -> LibraryAlbum:

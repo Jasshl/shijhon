@@ -1,5 +1,5 @@
-"""Similar songs and similar artists as Last.fm and ListenBrainz know them, for the radio of
-catalog items (``views/radio.py``) and the agents' ``find_listened_together``.
+"""Similar songs and similar artists as Last.fm and ListenBrainz know them, for radio and
+similar artists (``views/radio.py``) and the agents' ``find_listened_together``.
 
 Last.fm is asked with a person's Last.fm application key - the one their discovery mixes use
 - through the discovery's HTTP client and at its pace, so both together stay within what

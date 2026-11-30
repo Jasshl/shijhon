@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from shijhon.access import AccessService
-from shijhon.delivery.playback import Track
+from shijhon.delivery.plays import Track
 from shijhon.navidrome.client import NavidromeService
 from shijhon.quality import ANY, LOSSLESS_CODECS, LOSSLESS_FORMATS, Minimum, Quality
 from shijhon.store import Store

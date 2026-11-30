@@ -417,6 +417,14 @@ class NavidromeService:
                 return list(found.values())
             start += 500
 
+    async def transcodings(self) -> list[dict[str, Any]]:
+        """Navidrome's transcoding table (format, command, default bitrate)."""
+        return await self._pages("transcoding", {})
+
+    async def players(self) -> list[dict[str, Any]]:
+        """Navidrome's players of every user (client, transcoding, bitrate limit)."""
+        return await self._pages("player", {})
+
     async def config(self) -> dict[str, Any] | None:
         """Navidrome's configuration as shown to admins, if this version exposes it."""
         try:

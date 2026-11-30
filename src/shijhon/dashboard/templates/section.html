@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import setting, settings_group, more_summary, error_notice, catalog_status %}
+{% from "_macros.html" import setting, settings_group, more_summary, rare_settings, error_notice, catalog_status %}
 {% block main %}
 <div class="page-head">
   <h1>{{ title }}</h1>
@@ -183,19 +183,19 @@
 {{ settings_group(group, rows) }}
 {% endfor %}
 {% set wait = page == "catalog" and extra.wait %}
-{% if fold.groups or wait %}
-  <details class="more-settings"{% if fold.open %} open{% endif %}>
+{% if fold.groups or fold.rare or wait %}
+  <details class="more-settings" data-animate{% if fold.open %} open{% endif %}>
     {{ more_summary(fold, [extra.wait_group.title] if wait else []) }}
 {% if wait %}
 {% if extra.wait_problem %}
     <div class="notice notice-warn" role="status">
-      <p class="notice-title">Saved wait not in use</p>
-      <p>The value saved here does not fit, so the configuration's applies: {{ extra.wait_problem }} Save the wait to replace it.</p>
+      <p class="notice-title">Saved settings not in use</p>
+      <p>A value saved here does not fit, so the configuration's applies: {{ extra.wait_problem }} Save these settings to replace it.</p>
     </div>
 {% endif %}
 {{ settings_group(extra.wait_group, extra.wait, "catalog-wait") }}
     <div class="form-actions">
-      <button class="btn-primary" form="catalog-wait">Save the wait</button>
+      <button class="btn-primary" form="catalog-wait">Save</button>
 {% if extra.wait_status %}
       <p class="form-status{% if extra.wait_saved %} is-saved{% endif %}" role="status">{{ extra.wait_status }}</p>
 {% endif %}
@@ -204,6 +204,7 @@
 {% for group, rows in fold.groups %}
 {{ settings_group(group, rows) }}
 {% endfor %}
+{{ rare_settings(fold) }}
   </details>
 {% endif %}
   <div class="form-actions form-actions-bar">

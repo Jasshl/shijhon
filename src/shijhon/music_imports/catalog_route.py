@@ -4,8 +4,8 @@ publication through the existing commit path.
 
 **Looking**: the album's files as an owned album (their tags and lengths, without track
 totals, so that a complete album is still matched to its release) go to
-``Matcher.match`` with automatic picks; the release it settles on has every one of those
-files when its links name them all. A catalog that does not answer within
+``Matcher.match``, which picks among several editions; the release it settles on has every
+one of those files when its links name them all. A catalog that does not answer within
 ``LOOK_SECONDS`` is ``CatalogUnreachable``.
 
 **Adding**: ``Commits.native`` adds exactly the reviewed release (its fingerprint is
@@ -109,7 +109,7 @@ class CatalogRoute:
         album = owned_album(items)
         try:
             with anyio.fail_after(self.seconds):
-                match = await self.matcher.match(album, pick=True)
+                match = await self.matcher.match(album)
         except CatalogError as exc:
             if exc.kind == "not_found":
                 return None

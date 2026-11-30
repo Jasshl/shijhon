@@ -19,13 +19,14 @@ hold the songs' locks, so a download meanwhile is never overwritten with silence
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import dataclasses
+import hashlib
 import json
 import os
 import re
 import signal
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -39,9 +40,11 @@ import anyio
 import anyio.lowlevel
 import pytest
 
+from shijhon.backups import sets
 from shijhon.catalog.model import CatalogRelease, release_from_data
 from shijhon.delivery import intercept
-from shijhon.fill.fills import ChoiceRefused, FillPending, Fills, InUse
+from shijhon.fill.fills import ChoiceRefused, Decision, Fills, InUse
+from shijhon.matching.matcher import clashes, confirm
 from shijhon.navidrome.checks import TESTED_VERSION, PlaceholderWrites, StartupChecks
 from shijhon.navidrome.client import NavidromeError
 from shijhon.navidrome.scans import ScanCoordinator
@@ -59,13 +62,11 @@ from tests.acceptance.test_I_auto_pick import (
 )
 from tests.acceptance.test_I_auto_pick import (
     IRON,
-    NEVER,
     SALT,
     STONES,
     WOLVES,
     replay_for_picks,
     view,
-    wait_for,
 )
 from tests.acceptance.test_I_auto_pick import (
     album_id as picked_album_id,
@@ -591,14 +592,17 @@ async def test_a_fill_killed_after_its_scan_shows_no_track_twice(
         assert sorted(s["trackNumber"] for s in present) == [1, 2, 3]
 
 
-# --- a filled album filled from another release ------------------------------------------
+# --- a filled album changed to another release -------------------------------------------
 #
 # Through the removal a release change really goes through (``Cleanup.take_out_now``, which
 # reads Navidrome's own records of use), with editions that differ: the old one has
 # songs 1 to 3; the new one has song 2 as it was, lacks song 3, has song 4 at the number
-# song 3 had, and song 5.
+# song 3 had, and song 5. A change writes nothing of the new release (its songs are added
+# on the album's next use); a replacement an earlier version left unfinished is filled by
+# Shijhon itself (``FINISH_STEPS``: the steps of that fill).
 
-CHANGE_STEPS = ["taken out", "removed", *MATERIALIZE_STEPS]
+CHANGE_STEPS = ["taken out", "removed"]
+FINISH_STEPS = MATERIALIZE_STEPS
 OLD_SONGS = {1: 1, 2: 2, 3: 3}
 NEW_SONGS = {1: 1, 2: 2, 4: 3, 5: 4}
 
@@ -630,13 +634,28 @@ async def filled_from_an_edition(nd: NavidromeInstance, parts: EngineParts, name
     old = edition_with(f"{key}-a", title, OLD_SONGS)
     new = edition_with(f"{key}-b", title, NEW_SONGS)
     fills = fills_for(parts.engine, parts.store, parts.navidrome, old, new)
-    decision = await fills.choose(album_id, str(old.ref))
+    decision = await fill_from(fills, album_id, old)
     assert decision.outcome == "filled" and await album_numbers(parts, album_id) == [1, 2, 3]
     rows = await parts.store.fetchall(
         "SELECT song_id, track_ref FROM placeholders WHERE release_ref = ?", [str(old.ref)]
     )
     songs = {int(str(r["track_ref"]).rsplit("-", 1)[1]): str(r["song_id"]) for r in rows}
     return Changing(album_id, old, new, songs)
+
+
+async def fill_from(fills: Fills, album_id: str, release: CatalogRelease) -> Decision:
+    """The album shown complete with ``release`` (as a match that picked it, or an
+    administrator's Change edition, leaves it), then filled by a use."""
+    owned = await fills._owned(album_id)
+    assert owned is not None
+    links = confirm(owned, release)
+    assert links is not None
+    shown = Decision("deferred", "", release, links, [str(release.ref)], str(release.ref))
+    shown.shares = clashes(owned, release, links)
+    await fills._record(album_id, shown, owned)
+    decision = await fills.fill_album(album_id, "a test's use")
+    assert decision is not None
+    return decision
 
 
 async def album_numbers(parts: EngineParts, album_id: str) -> list[int]:
@@ -647,8 +666,7 @@ async def album_numbers(parts: EngineParts, album_id: str) -> list[int]:
 
 async def album_match(parts: EngineParts, album_id: str) -> Any:
     return await parts.store.fetchone(
-        "SELECT outcome, release_ref, plan, candidates, cleaned_at FROM album_matches"
-        " WHERE album_id = ?",
+        "SELECT outcome, release_ref, plan, candidates FROM album_matches WHERE album_id = ?",
         [album_id],
     )
 
@@ -673,12 +691,33 @@ async def assert_as_before(parts: EngineParts, c: Changing) -> None:
 
 
 async def assert_changed(parts: EngineParts, c: Changing) -> None:
-    """The album is filled from the chosen release, and everything agrees: its folders,
-    its rows, Navidrome, its match and the replacement's record."""
+    """The old release is out and the chosen one is the album's plan - shown complete,
+    nothing of it written, not the background check's to fill -, and everything agrees:
+    its folders, its rows, Navidrome, its match and the old songs' retired IDs."""
+    found = await album_match(parts, c.album_id)
+    assert (found["outcome"], found["release_ref"]) == ("deferred", str(c.new.ref))
+    assert json.loads(found["plan"])["release"]["ref"]["id"] == c.new.ref.id
+    assert sorted(str(found["candidates"]).split(",")) == sorted([str(c.old.ref), str(c.new.ref)])
+    assert await assert_in_step(parts, folder_of(parts, c.old)) == {}
+    assert await assert_in_step(parts, folder_of(parts, c.new)) == {}
+    assert await album_numbers(parts, c.album_id) == [1]
+    filling = await parts.store.fetchall(
+        "SELECT ref FROM releases WHERE owned_album_id = ?", [c.album_id]
+    )
+    assert filling == []
+    fills = c.fills(parts)
+    assert not await fills.due(c.album_id)  # (not the background check's to fill)
+    assert await fills.replacements.unfinished(c.album_id) is None
+    assert await replaced_songs(parts, c.album_id) == set(c.songs.values())
+    # No record of the old release as the cleanup keeps one: its old IDs never bring it back.
+    assert await parts.engine.removed_record(str(c.old.ref)) is None
+
+
+async def assert_filled(parts: EngineParts, c: Changing) -> None:
+    """The album is filled from the chosen release (on a use), and everything agrees."""
     found = await album_match(parts, c.album_id)
     assert (found["outcome"], found["release_ref"]) == ("filled", str(c.new.ref))
-    assert found["cleaned_at"] is None
-    assert sorted(str(found["candidates"]).split(",")) == sorted([str(c.old.ref), str(c.new.ref)])
+    assert found["plan"] is None
     assert await assert_in_step(parts, folder_of(parts, c.old)) == {}
     recorded = await assert_in_step(parts, folder_of(parts, c.new))
     by_track = {str(r["track_ref"]).rsplit("-", 1)[1]: str(r["song_id"]) for r in recorded.values()}
@@ -694,41 +733,50 @@ async def assert_changed(parts: EngineParts, c: Changing) -> None:
     # Nothing is left to finish; only the ID that is no song any more stays recorded.
     assert await c.fills(parts).replacements.unfinished(c.album_id) is None
     assert await replaced_songs(parts, c.album_id) == {c.songs[3]}
-    # No record of the old release as the cleanup keeps one: its old IDs never bring it back.
     assert await parts.engine.removed_record(str(c.old.ref)) is None
 
 
-async def assert_stopped_then_finished(
+async def assert_changed_then_used(
+    parts: EngineParts, c: Changing, fills: Fills | None = None
+) -> None:
+    """``assert_changed``, then the album's next use fills it from the chosen release."""
+    await assert_changed(parts, c)
+    fills = fills or c.fills(parts)
+    decision = await fills.fill_album(c.album_id, "a use")
+    assert decision is not None and decision.outcome == "filled", decision
+    await assert_filled(parts, c)
+
+
+async def assert_stopped_then_changed(
     parts: EngineParts, c: Changing, step: str, fills: Fills | None = None
 ) -> None:
     """After a stop at ``step`` and the next start's repairs. Stopped before the old
     release's rows went: the album is as before, and the change works when asked again.
-    Stopped after: the old release is out, the chosen one is the album's plan - not one
-    the fill policy fills -, the replacement is recorded as unfinished with the old songs'
-    IDs; and Shijhon finishes it by itself, as its background task does after a start."""
+    Stopped after: the old release is out and the chosen one is the album's plan, its old
+    songs' IDs retired - nothing is left to finish, and its next use fills it."""
     fills = fills or c.fills(parts)
-    replacements = fills.replacements
-    await replacements.load()
+    await fills.replacements.load()
     if step == "taken out":
         await assert_as_before(parts, c)
         cleanup = cleanup_for(parts.engine, _ND[0], _STATE[0], fills)
-        decision = await fills.change(c.album_id, str(c.new.ref), cleanup.take_out_now)
-        assert (decision.outcome, decision.removed, decision.added) == ("filled", 2, 3)
-    else:
-        found = await album_match(parts, c.album_id)
-        assert (found["outcome"], found["release_ref"]) == ("deferred", str(c.new.ref))
-        assert json.loads(found["plan"])["release"]["ref"]["id"] == c.new.ref.id
-        assert found["cleaned_at"] is not None and not await fills.due(c.album_id)
-        left = await replacements.unfinished(c.album_id)
-        assert left is not None and (left.old_ref, left.new_ref) == (
-            str(c.old.ref), str(c.new.ref))  # fmt: skip
-        assert await replaced_songs(parts, c.album_id) == set(c.songs.values())
-        assert await assert_in_step(parts, folder_of(parts, c.old)) == {}
-        recorded = step == "recorded"  # (the new placeholders' rows were written)
-        assert len(await assert_in_step(parts, folder_of(parts, c.new))) == (3 if recorded else 0)
-        assert await album_numbers(parts, c.album_id) == ([1, 2, 3, 4] if recorded else [1])
-        await replacements.settle(c.album_id)  # what ``Replacements.run`` does at a start
-    await assert_changed(parts, c)
+        decision = await fills.change_edition(c.album_id, str(c.new.ref), cleanup.take_out_now)
+        assert (decision.outcome, decision.removed, decision.added) == ("deferred", 2, 3)
+    await assert_changed_then_used(parts, c, fills)
+
+
+async def left_unfinished(parts: EngineParts, c: Changing, *, reason: str = "") -> None:
+    """The album changed (its old release out, the chosen one its plan), with the record an
+    earlier version wrote of a replacement whose fill had not happened yet."""
+    fills = c.fills(parts)
+    cleanup = cleanup_for(parts.engine, _ND[0], _STATE[0], fills)
+    decision = await fills.change_edition(c.album_id, str(c.new.ref), cleanup.take_out_now)
+    assert decision.outcome == "deferred"
+    now = time.time()
+    await parts.store.execute(
+        "INSERT INTO release_replacements (album_id, scope, old_ref, new_ref, started_at,"
+        " retry_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [c.album_id, fills.scope, str(c.old.ref), str(c.new.ref), now, now, reason],
+    )
 
 
 _ND: list[NavidromeInstance] = []  # (the module's Navidrome and state, for the helpers)
@@ -749,9 +797,9 @@ async def test_another_release_for_a_filled_album_stopped_at_any_step_stays_in_s
 ) -> None:
     """The old release's removal stopped before its rows went: it is put back and the
     album is filled from it as before. Stopped later - its transaction also made the
-    chosen release the album's plan and recorded the replacement - Shijhon finishes it. A
-    failure right after that transaction (the removal's last steps) does not stop the
-    replacement at all."""
+    chosen release the album's plan and retired the old songs' IDs - the change is done:
+    nothing is left to finish, and the album's next use fills it. A failure right after
+    that transaction (the removal's last steps) does not stop the change at all."""
     async with engine_for(navidrome, state) as parts:
         engine = parts.engine
         c = await filled_from_an_edition(navidrome, parts, f"{how} {step}")
@@ -770,9 +818,11 @@ async def test_another_release_for_a_filled_album_stopped_at_any_step_stays_in_s
 
             engine.step = stop
             try:
-                await fills.change(c.album_id, str(c.new.ref), cleanup.take_out_now)
-                assert goes_on
-            except (MaterializeError, FillPending):
+                decision = await fills.change_edition(
+                    c.album_id, str(c.new.ref), cleanup.take_out_now
+                )
+                assert goes_on and decision.outcome == "deferred"
+            except MaterializeError:
                 assert how == "failed" and not goes_on
             finally:
                 engine.step = None
@@ -780,13 +830,7 @@ async def test_another_release_for_a_filled_album_stopped_at_any_step_stays_in_s
         # (What a compensation's scan did not confirm in its seconds, the start's repairs do.)
         await engine.repair_removals()
         await engine.repair_pending()
-        if goes_on:
-            await assert_changed(parts, c)
-        else:
-            if how == "failed" and step != "taken out":  # counted, and tried again soon
-                left = await fills.replacements.unfinished(c.album_id)
-                assert left is not None and left.attempts == 1 and left.retry_at is not None
-            await assert_stopped_then_finished(parts, c, step, fills)
+        await assert_stopped_then_changed(parts, c, step, fills)
 
 
 @pytest.mark.parametrize("step", CHANGE_STEPS)
@@ -806,32 +850,45 @@ async def test_another_release_for_a_filled_album_killed_at_any_step_is_put_righ
         **{"from": [c.old.ref.id, OLD_SONGS], "to": [c.new.ref.id, NEW_SONGS]},
     )
     async with restarted(navidrome, state) as parts:
-        await assert_stopped_then_finished(parts, c, step)
+        await assert_stopped_then_changed(parts, c, step)
 
 
-async def test_the_background_task_finishes_a_replacement_a_stop_left(
+@pytest.mark.parametrize("step", FINISH_STEPS)
+async def test_an_unfinished_replacement_killed_at_any_step_while_finished_is_put_right(
+    navidrome: NavidromeInstance, state: Path, step: str
+) -> None:
+    """A replacement an earlier version left unfinished, finished by Shijhon and killed
+    at a step of its fill: the next start's repairs and its own finishing fill the album
+    from the chosen release, each track once."""
+    async with engine_for(navidrome, state) as parts:
+        c = await filled_from_an_edition(navidrome, parts, f"finish {step}")
+        await left_unfinished(parts, c)
+    await kill_at(
+        navidrome,
+        state,
+        step,
+        action="finish",
+        album=c.album_id,
+        title=c.old.title,
+        **{"from": [c.old.ref.id, OLD_SONGS], "to": [c.new.ref.id, NEW_SONGS]},
+    )
+    async with restarted(navidrome, state) as parts:
+        fills = c.fills(parts)
+        await fills.replacements.load()
+        await fills.replacements.settle(c.album_id)  # what ``Replacements.run`` does at a start
+        await assert_filled(parts, c)
+
+
+async def test_the_background_task_finishes_a_replacement_an_earlier_version_left(
     navidrome: NavidromeInstance, state: Path
 ) -> None:
     """``Replacements.run``, as the application starts it: a moment after the start it
-    fills the album a stopped replacement left as a plan - no use, no page needed."""
+    fills the album an unfinished replacement from before left as a plan - no use, no page
+    needed. (A change now leaves no such record.)"""
     async with engine_for(navidrome, state) as parts:
-        engine = parts.engine
         c = await filled_from_an_edition(navidrome, parts, "resumed")
-        fills = c.fills(parts)
-        cleanup = cleanup_for(engine, navidrome, state, fills)
-        with anyio.CancelScope() as scope:
-
-            async def stop(name: str) -> None:
-                if name == "staged":
-                    scope.cancel()
-                    await anyio.lowlevel.checkpoint()
-
-            engine.step = stop
-            try:
-                await fills.change(c.album_id, str(c.new.ref), cleanup.take_out_now)
-            finally:
-                engine.step = None
-        assert scope.cancelled_caught and await album_numbers(parts, c.album_id) == [1]
+        await left_unfinished(parts, c)
+        assert await album_numbers(parts, c.album_id) == [1]
     async with restarted(navidrome, state) as parts:  # the next start: nothing in memory
         fills = c.fills(parts)
         replacements = fills.replacements
@@ -843,23 +900,25 @@ async def test_the_background_task_finishes_a_replacement_a_stop_left(
                 while await replacements.unfinished(c.album_id) is not None:  # noqa: ASYNC110
                     await anyio.sleep(0.05)
                 group.cancel_scope.cancel()
-        await assert_changed(parts, c)
+        await assert_filled(parts, c)
 
 
 @pytest.mark.parametrize("what", ["the fill", "the album's group", "recording it"])
 async def test_a_replacement_that_keeps_failing_stays_a_plan_for_the_albums_next_use(
     navidrome: NavidromeInstance, state: Path, monkeypatch: pytest.MonkeyPatch, what: str
 ) -> None:
-    """Shijhon tries an unfinished replacement again by itself three times, then leaves the
-    album as a plan that its next use fills - never the fill policy. Whatever fails in an
-    attempt counts: the fill, but also getting the album's group before it or recording
-    the album's match after it - each with its reason and the time of the next."""
+    """Shijhon tries an unfinished replacement from before again by itself three times,
+    then leaves the album as a plan that its next use fills - nothing else. Whatever fails
+    in an attempt counts: the fill, but also getting the album's group before it or
+    recording the album's match after it - each with its reason and the time of the
+    next."""
     async with engine_for(navidrome, state) as parts:
         engine = parts.engine
         c = await filled_from_an_edition(navidrome, parts, f"failing {what}")
         fills = c.fills(parts)
         replacements = fills.replacements
-        cleanup = cleanup_for(engine, navidrome, state, fills)
+        await left_unfinished(parts, c)
+        await replacements.load()
 
         async def failing(*args: Any, **kwargs: Any) -> Any:
             raise MaterializeError("Navidrome did not index the new songs")
@@ -870,12 +929,6 @@ async def test_a_replacement_that_keeps_failing_stays_a_plan_for_the_albums_next
         async def unrecorded(*args: Any, **kwargs: Any) -> Any:
             raise RuntimeError("the database is locked")
 
-        with monkeypatch.context() as first:  # the change's own fill fails
-            first.setattr(engine, "materialize_held", failing)
-            with pytest.raises(FillPending, match="did not index"):
-                await fills.change(c.album_id, str(c.new.ref), cleanup.take_out_now)
-        left = await replacements.unfinished(c.album_id)
-        assert left is not None and left.attempts == 1
         reason = {
             "the fill": "Navidrome did not index the new songs",
             "the album's group": "Navidrome does not answer",
@@ -889,10 +942,12 @@ async def test_a_replacement_that_keeps_failing_stays_a_plan_for_the_albums_next
             monkeypatch.setattr(fills, "_record", unrecorded)
         now = [time.time()]
         replacements.clock = lambda: now[0]
+        assert await replacements.retry() == 1  # (due at once, as a start finds it)
         waits = []
         for attempts in (2, 3, 4):
             left = await replacements.unfinished(c.album_id)
             assert left is not None and left.retry_at is not None
+            assert left.attempts == attempts - 1 and left.reason == reason
             assert await replacements.retry() == 0  # not before its wait is over
             waits.append(left.retry_at - now[0])
             now[0] = left.retry_at + 1
@@ -906,13 +961,13 @@ async def test_a_replacement_that_keeps_failing_stays_a_plan_for_the_albums_next
         assert await replacements.retry() == 0
         found = await album_match(parts, c.album_id)
         assert (found["outcome"], found["release_ref"]) == ("deferred", str(c.new.ref))
-        assert found["cleaned_at"] is not None and not await fills.due(c.album_id)
+        assert not await fills.due(c.album_id)  # (not the background check's to fill)
         monkeypatch.undo()
         # The album's next use fills it (where its songs are not in already), and the
         # record's next turn finds nothing left to finish.
         await fills.fill_album(c.album_id, "a use")
         await replacements.settle(c.album_id)
-        await assert_changed(parts, c)
+        await assert_filled(parts, c)
 
 
 async def test_a_change_waits_for_usage_exports_and_goes_back_when_none_comes(
@@ -937,18 +992,18 @@ async def test_a_change_waits_for_usage_exports_and_goes_back_when_none_comes(
             engine.step = stop_exporting
             try:
                 with pytest.raises(ChoiceRefused, match="no usage export made after") as refused:
-                    await fills.change(c.album_id, str(c.new.ref), cleanup.take_out_now)
+                    await fills.change_edition(c.album_id, str(c.new.ref), cleanup.take_out_now)
             finally:
                 engine.step = None
             assert "was put back" in refused.value.reason
             await assert_as_before(parts, c)
             # No export at all: nothing is even listed.
             with pytest.raises(NotFresh, match="is the exporter running"):
-                await fills.change(c.album_id, str(c.new.ref), cleanup.take_out_now)
+                await fills.change_edition(c.album_id, str(c.new.ref), cleanup.take_out_now)
             await assert_as_before(parts, c)
             await anyio.to_thread.run_sync(exporter.start)
-            decision = await fills.change(c.album_id, str(c.new.ref), cleanup.take_out_now)
-            assert (decision.outcome, decision.removed, decision.added) == ("filled", 2, 3)
+            decision = await fills.change_edition(c.album_id, str(c.new.ref), cleanup.take_out_now)
+            assert (decision.outcome, decision.removed, decision.added) == ("deferred", 2, 3)
             await assert_changed(parts, c)
 
 
@@ -969,7 +1024,7 @@ async def test_a_removal_that_fails_and_is_not_put_back_at_once_is_repaired_late
 
         monkeypatch.setattr(parts.scans, "until", unconfirmed)
         with pytest.raises(MaterializeError, match="still listed"):
-            await fills.change(c.album_id, str(c.new.ref), cleanup.take_out_now)
+            await fills.change_edition(c.album_id, str(c.new.ref), cleanup.take_out_now)
         monkeypatch.setattr(parts.scans, "until", until)
         marked = await parts.store.fetchone(
             "SELECT removing_at FROM releases WHERE ref = ?", [str(c.old.ref)]
@@ -978,8 +1033,8 @@ async def test_a_removal_that_fails_and_is_not_put_back_at_once_is_repaired_late
         assert await fills.replacements.unfinished(c.album_id) is None
         assert await engine.repair_removals() == 1
         await assert_as_before(parts, c)
-        decision = await fills.change(c.album_id, str(c.new.ref), cleanup.take_out_now)
-        assert decision.outcome == "filled"
+        decision = await fills.change_edition(c.album_id, str(c.new.ref), cleanup.take_out_now)
+        assert decision.outcome == "deferred"
         await assert_changed(parts, c)
 
 
@@ -1002,7 +1057,7 @@ async def test_a_change_while_an_import_holds_a_song_of_the_fill_changes_nothing
                 [c.songs[2]],
             )
             with pytest.raises(InUse) as kept:
-                await fills.change(c.album_id, str(c.new.ref), cleanup.take_out_now)
+                await fills.change_edition(c.album_id, str(c.new.ref), cleanup.take_out_now)
             assert kept.value.uses == ["an imported song"]
             await assert_as_before(parts, c)
         finally:
@@ -1042,16 +1097,16 @@ async def test_a_retag_read_before_a_change_never_rewrites_the_song_that_took_it
 
             engine.step = at
             try:
-                await fills.change(c.album_id, str(c.new.ref), cleanup.take_out_now)
+                await fills.change_edition(c.album_id, str(c.new.ref), cleanup.take_out_now)
             finally:
                 engine.step = None
-        # It ran once the removal let go of the song: there was no such placeholder then,
-        # or the new release's song already had the ID - rewritten in neither case.
+        # It ran once the removal let go of the song: there was no such placeholder then
+        # (nothing of the new release is written ahead of use) - not rewritten.
+        assert results == ["not a placeholder"]
+        await assert_changed_then_used(parts, c, fills)
+        await retag()  # (once a use made the ID the new release's song)
         other = "the song is another release's track now"
-        assert results in (["not a placeholder"], [other])
-        await retag()  # (and once the ID is the new release's song, for certain)
         assert results[1] == other
-        await assert_changed(parts, c)
         row = await row_of(parts, c.songs[2])
         assert (row["track_ref"], row["title"]) == (str(c.new.tracks[1].ref), c.new.tracks[1].title)
 
@@ -1089,7 +1144,7 @@ async def test_a_change_while_the_artist_list_repair_rewrites_the_owned_song_is_
         old = edition_with("r-ed-listed-a", title, OLD_SONGS)
         new = edition_with("r-ed-listed-b", title, NEW_SONGS)
         fills = fills_for(engine, parts.store, parts.navidrome, old, new)
-        await fills.choose(album_id, str(old.ref))
+        await fill_from(fills, album_id, old)
         rows = await parts.store.fetchall(
             "SELECT song_id, track_ref FROM placeholders WHERE release_ref = ?", [str(old.ref)]
         )
@@ -1108,17 +1163,22 @@ async def test_a_change_while_the_artist_list_repair_rewrites_the_owned_song_is_
             if name == "in place" and not wrote:
                 wrote.append(await worker.once())
 
+        decision = await fills.change_edition(album_id, str(new.ref), cleanup.take_out_now)
+        assert decision.outcome == "deferred"
+        await assert_changed(parts, c)
         engine.step = repair
-        try:
-            # (If the fill sees the album change under it, it is finished below.)
-            with contextlib.suppress(FillPending):
-                await fills.change(album_id, str(new.ref), cleanup.take_out_now)
+        try:  # (the album's next use fills it from the chosen release meanwhile)
+            used = await fills.fill_album(album_id, "a use")
         finally:
             engine.step = None
         await engine.repair_pending()
-        await fills.replacements.settle(album_id)
+        if used is None or used.outcome != "filled":  # (it saw the album change under it)
+            await parts.store.execute(
+                "UPDATE album_matches SET checked_at = 0 WHERE album_id = ?", [album_id]
+            )
+            await fills.fill_album(album_id, "a use again")
         assert wrote
-        await assert_changed(parts, c)
+        await assert_filled(parts, c)
         [after] = (await engine.owned_album(album_id)).songs
         assert after["id"] == owned["id"]
         tags = tagging.read_vorbis(navidrome.music / str(after["path"]))
@@ -1152,7 +1212,7 @@ async def test_a_change_decides_the_albums_parts_and_their_recordings_anew(
         engine = parts.engine
         fills = fills_for(engine, parts.store, parts.navidrome, first, whole, other)
         cleanup = cleanup_for(engine, navidrome, state, fills)
-        await fills.choose(album_id, str(first.ref))
+        await fill_from(fills, album_id, first)
         owned_part = {
             int(s["trackNumber"]): str(s["id"]) for s in (await engine.owned_album(part_id)).songs
         }
@@ -1175,15 +1235,20 @@ async def test_a_change_decides_the_albums_parts_and_their_recordings_anew(
 
             async def match_the_part(name: str) -> None:
                 if name == "taken out":  # (it waits for the group's lock, the change's now)
-                    group.start_soon(lambda: fills.fill(part_id, hold=True))
+                    group.start_soon(lambda: fills.fill(part_id))
                     await anyio.sleep(0.2)
 
             engine.step = match_the_part
             try:
-                decision = await fills.change(album_id, str(whole.ref), cleanup.take_out_now)
+                decision = await fills.change_edition(
+                    album_id, str(whole.ref), cleanup.take_out_now
+                )
             finally:
                 engine.step = None
-        assert (decision.outcome, decision.added) == ("filled", 3)
+        assert (decision.outcome, decision.added) == ("deferred", 3)
+        assert await album_numbers(parts, album_id) == [1]  # (added on its next use)
+        used = await fills.fill_album(album_id, "a use")
+        assert used is not None and used.outcome == "filled"
         found = await part_row()
         assert (found["outcome"], found["release_ref"]) == ("review", str(whole.ref))
         assert found["reason"].startswith(f"part of {EDITIONS_ARTIST} - {title} (album {album_id})")
@@ -1192,9 +1257,11 @@ async def test_a_change_decides_the_albums_parts_and_their_recordings_anew(
         assert await album_numbers(parts, album_id) == [1, 2, 3, 4]
         assert await album_numbers(parts, part_id) == [2, 3]
         # Another release, with only one of its songs: it is no part of that one.
-        decision = await fills.change(album_id, str(other.ref), cleanup.take_out_now)
-        assert (decision.outcome, decision.removed, decision.added) == ("filled", 3, 2)
+        decision = await fills.change_edition(album_id, str(other.ref), cleanup.take_out_now)
+        assert (decision.outcome, decision.removed, decision.added) == ("deferred", 3, 2)
         assert await part_row() is None  # (matched again as an album of its own)
+        used = await fills.fill_album(album_id, "a use")
+        assert used is not None and used.outcome == "filled"
         assert await backing(other) == {"2": None, "6": None}
         assert await album_numbers(parts, album_id) == [1, 2, 3]
         assert await album_numbers(parts, part_id) == [2, 3]
@@ -1233,7 +1300,7 @@ def changes(
         for track in replay.by_path[f"albums/{copy.partition(':')[2]}"]["body"]["tracks"][2:6]:
             track["title"] += " (Alternate Take)"
     fill = {"enabled": True, "open_budget_seconds": 15, "background_pause_seconds": 0,
-            "library_pass": "off", "pass_requests_per_second": 50, **NEVER}  # fmt: skip
+            "pass_start_seconds": 3600, "pass_requests_per_second": 50}  # fmt: skip
     with delivery_world(
         nd,
         tmp_path_factory.mktemp("r-changes"),
@@ -1245,9 +1312,24 @@ def changes(
         for album in albums:
             view(w, picked_album_id(w, album.title), f"viewer-{album.title}")
         for album in albums:
-            wait_for(w, picked_album_id(w, album.title), "deferred")
+            _wait_for(w, picked_album_id(w, album.title), "deferred")
         yield w
     _CHANGED.clear()
+
+
+def _wait_for(world: DeliveryWorld, ident: str, outcome: str) -> None:
+    """Until the album's match has this outcome (a background match)."""
+
+    async def read() -> str | None:
+        found = await world.services.store.fetchone(
+            "SELECT outcome FROM album_matches WHERE album_id = ?", [ident]
+        )
+        return str(found["outcome"]) if found is not None else None
+
+    deadline = time.monotonic() + 20
+    while (now := call(world, read)) != outcome:
+        assert time.monotonic() < deadline, f"{ident}: {now}"
+        time.sleep(0.1)
 
 
 def filled_to_change(world: DeliveryWorld, album: Album) -> tuple[str, dict[int, str]]:
@@ -1273,16 +1355,41 @@ def filled_to_change(world: DeliveryWorld, album: Album) -> tuple[str, dict[int,
 def change_release(world: DeliveryWorld, ident: str, release: str) -> Any:
     fills, cleanup = world.services.fills, world.services.cleanup
     assert fills is not None and cleanup is not None
-    return call(world, lambda: fills.change(ident, release, cleanup.take_out_now))
+    return call(world, lambda: fills.change_edition(ident, release, cleanup.take_out_now))
+
+
+def left_unfinished_in(world: DeliveryWorld, ident: str, editions: tuple[str, str]) -> None:
+    """The album changed to the second of ``editions`` (nothing of it written), with the
+    record an earlier version wrote of a replacement whose fill had not happened yet."""
+    old, new = editions
+    assert change_release(world, ident, new).outcome == "deferred"
+    fills = world.services.fills
+    assert fills is not None
+
+    async def record() -> None:
+        now = time.time()
+        await world.services.store.execute(
+            "INSERT INTO release_replacements (album_id, scope, old_ref, new_ref, started_at,"
+            " retry_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [ident, fills.scope, old, new, now, now + 3600],
+        )
+        await fills.replacements.load()
+
+    call(world, record)
 
 
 def changed_album(world: DeliveryWorld) -> tuple[str, dict[int, str]]:
-    """An album filled from its second edition, the same for the tests that only need one
-    (each uses songs of its own): its ID, and the first edition's songs by track number -
-    of which the third to sixth are no songs now, and the others are."""
+    """An album changed to its second edition and filled from it on a use, the same for
+    the tests that only need one (each uses songs of its own): its ID, and the first
+    edition's songs by track number - of which the third to sixth are no songs now, and
+    the others are."""
     if WOLVES.title not in _CHANGED:
         ident, songs = filled_to_change(world, WOLVES)
-        assert change_release(world, ident, COPIES[WOLVES.title][1]).outcome == "filled"
+        assert change_release(world, ident, COPIES[WOLVES.title][1]).outcome == "deferred"
+        fills = world.services.fills
+        assert fills is not None
+        decision = call(world, lambda: fills.fill_album(ident, "a test's use"))
+        assert decision is not None and decision.outcome == "filled", decision
         _CHANGED[WOLVES.title] = (ident, songs)
     return _CHANGED[WOLVES.title]
 
@@ -1341,9 +1448,10 @@ def test_a_use_of_an_old_song_during_a_change_waits_and_lands_on_no_missing_song
 ) -> None:
     """A favorite sent while the old release's files are gone and its rows not yet (before
     the removal's last look at who uses it), or right after its transaction (after that
-    look): each waits for the replacement. Then the song the new release took over is
-    favorited, as that song; the one it did not is answered "not found", and Navidrome
-    has no favorite of a missing song."""
+    look): each waits for the change. Nothing of the new release is written ahead of use,
+    so both are answered "not found" - an old ID is no use of the new edition, which adds
+    nothing for it - and Navidrome has no favorite of a missing song. Once a use adds the
+    new release's songs, the ID it took over is favorited as that song."""
     world = changes
     ident, songs = filled_to_change(world, DURING[step])
     stays, goes = songs[2], songs[3]
@@ -1365,22 +1473,30 @@ def test_a_use_of_an_old_song_during_a_change_waits_and_lands_on_no_missing_song
         finally:
             world.services.engine.step = None
         answers = {what: future.result(timeout=120) for what, future in sent.items()}
-    assert decision.outcome == "filled" and sorted(answers) == ["goes", "stays"]
-    assert answered(answers["stays"]) == ("ok", None)
+    assert decision.outcome == "deferred" and sorted(answers) == ["goes", "stays"]
+    assert answered(answers["stays"]) == ("failed", 70)
     assert answered(answers["goes"]) == ("failed", 70)
-    assert uses_in_navidrome(world, stays) == ["starred"]
+    assert uses_in_navidrome(world, stays) == ["missing"]
     assert uses_in_navidrome(world, goes) == ["missing"]
+    fills = world.services.fills
+    assert fills is not None
+    filled = call(world, lambda: fills.fill_album(ident, "a test's use"))
+    assert filled is not None and filled.outcome == "filled"
+    assert answered(client.request("star", {"id": stays})) == ("ok", None)
+    assert answered(client.request("star", {"id": goes})) == ("failed", 70)
+    assert uses_in_navidrome(world, stays) == ["starred"]
 
 
 def test_a_use_waits_a_set_time_only_and_not_at_all_for_a_song_that_is_one_again(
     changes: DeliveryWorld,
 ) -> None:
-    """A request waits for a replacement as long as one for audio may wait
-    (``[delivery] max_wait_seconds``, read at each wait), then is told to try again -
-    recorded nowhere - while the replacement goes on. An ID that is a song again does not
-    wait for the rest of it."""
+    """A request waits for an unfinished replacement from before as long as one for audio
+    may wait (``[delivery] max_wait_seconds``, read at each wait), then is told to try
+    again - recorded nowhere - while Shijhon's fill of it goes on. An ID that is a song
+    again does not wait for the rest of it."""
     world = changes
     ident, songs = filled_to_change(world, SALT)
+    left_unfinished_in(world, ident, COPIES[SALT.title])
     stays, goes = songs[2], songs[3]
     client = world.client(client="bounded")
     deliverer, fills = world.services.deliverer, world.services.fills
@@ -1410,11 +1526,13 @@ def test_a_use_waits_a_set_time_only_and_not_at_all_for_a_song_that_is_one_again
 
         world.services.engine.step = at
         try:
-            decision = change_release(world, ident, COPIES[SALT.title][1])
+            call(world, lambda: fills.replacements.settle(ident))
         finally:
             world.services.engine.step = None
             deliverer.settings.max_wait_seconds = usual
-        assert decision.outcome == "filled"
+        assert (call(world, lambda: world.services.store.fetchone(
+            "SELECT outcome FROM album_matches WHERE album_id = ?", [ident]
+        )) or {})["outcome"] == "filled"  # fmt: skip
         for future in early.values():
             answer = future.result()
             assert answered(answer) == ("failed", 0) and "try again later" in answer.text
@@ -1573,9 +1691,10 @@ def test_a_use_is_not_forwarded_when_navidrome_cannot_say_whether_the_id_is_a_so
 def test_a_use_of_an_old_song_of_an_unfinished_change_finishes_it_or_is_told_to_wait(
     changes: DeliveryWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A change whose fill failed is unfinished: a use of one of its old songs is the
-    album's next use - it starts the fill -, and while that fails it is told to try again,
-    never forwarded; once the album is filled it goes on, or is "not found"."""
+    """A replacement an earlier version left unfinished (its fill failed): a use of one of
+    its old songs is the album's next use - it starts the fill -, and while that fails it
+    is told to try again, never forwarded; once the album is filled it goes on, or is "not
+    found"."""
     world = changes
     engine, fills = world.services.engine, world.services.fills
     assert fills is not None
@@ -1587,15 +1706,14 @@ def test_a_use_of_an_old_song_of_an_unfinished_change_finishes_it_or_is_told_to_
         raise MaterializeError("Navidrome did not index the new songs")
 
     monkeypatch.setattr(engine, "materialize_held", failing)
-    with pytest.raises(FillPending):
-        change_release(world, ident, COPIES[CRIMSON.title][1])
+    left_unfinished_in(world, ident, COPIES[CRIMSON.title])
     client = world.client(client="unfinished")
     for fmt in ("json", "xml"):
         answer = client.request("star", {"id": stays}, fmt=fmt)  # type: ignore[arg-type]
         assert answered(answer) == ("failed", 0) and "try again later" in answer.text
     assert uses_in_navidrome(world, stays) == ["missing"]
     left = call(world, lambda: fills.replacements.unfinished(ident))
-    assert left is not None and left.attempts == 3  # the change's own try, and the two uses'
+    assert left is not None and left.attempts == 2  # the two uses' tries
     monkeypatch.setattr(engine, "materialize_held", materialize)
     assert answered(client.request("star", {"id": stays})) == ("ok", None)
     assert call(world, lambda: fills.replacements.unfinished(ident)) is None
@@ -1730,7 +1848,7 @@ def test_a_new_placeholder_scanned_before_its_row_waits_for_it(world: DeliveryWo
             response = streamed.result(60)
     finally:
         engine.step = None
-    assert response.status_code == 200 and response.content == audio.read_bytes()
+    assert response.status_code == 200 and response.content == world.final_form(song, audio)
 
 
 @pytest.mark.parametrize("step", ["swapped", "verified"])
@@ -1754,7 +1872,9 @@ def test_a_kept_stream_whose_library_write_stops_stays_a_placeholder_and_is_kept
 
     engine.step = stop
     try:
-        assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+        assert world.client().request("stream", {"id": song}).content == world.final_form(
+            song, audio
+        )
         deadline = time.monotonic() + 20
         while not stopped or retention._held:
             assert time.monotonic() < deadline, "the kept stream was not handed over"
@@ -1775,7 +1895,7 @@ def test_a_kept_stream_whose_library_write_stops_stays_a_placeholder_and_is_kept
     assert not list(engine.layout.staging.glob("backup-*"))
     work = world.services.download_first.work_dir
     assert [p.name for p in work.iterdir() if p not in held_files(world)] == []
-    assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+    assert world.client().request("stream", {"id": song}).content == world.final_form(song, audio)
     deadline = time.monotonic() + 20
     while call(world, rows)["state"] != "delivered":
         assert time.monotonic() < deadline, "the later play was not kept"
@@ -1886,7 +2006,7 @@ def test_a_delivered_row_over_silence_is_not_played_while_the_song_is_beside_it(
     assert call(world, state) == "placeholder"
     assert not list(staging.glob(f"backup-{song}.*"))
     played = world.client().request("stream", {"id": song})
-    assert played.status_code == 200 and played.content == audio.read_bytes()
+    assert played.status_code == 200 and played.content == world.final_form(song, audio)
 
 
 PLAIN = Album("R Plain", "R Plain Album", (Track("Only", 1),))
@@ -2993,6 +3113,7 @@ async def test_an_import_link_stopped_at_any_step_links_once(
     monkeypatch: pytest.MonkeyPatch,
     when: str,
 ) -> None:
+    from shijhon.music_imports import publishing as publishing_module
     from shijhon.music_imports import service as service_module
     from tests.acceptance.test_music_import_overlap import LANTERNS, LIBRARY, settle, upload, world
 
@@ -3008,13 +3129,13 @@ async def test_an_import_link_stopped_at_any_step_links_once(
     assert [i["outcome"] for i in review["items"]] == ["linked"]
     await w.imports.approve(ben, review["id"], review["revision"], "go")
     if when == "in-transaction":
-        credit = service_module.record_link_credit
+        credit = publishing_module.record_link_credit
 
         async def stop_in(*args: Any, **kwargs: Any) -> bool:
             await credit(*args, **kwargs)
             raise _Stopped
 
-        monkeypatch.setattr(service_module, "record_link_credit", stop_in)
+        monkeypatch.setattr(publishing_module, "record_link_credit", stop_in)
         with pytest.raises(_Stopped):
             await w.imports.tick()
         assert await w.store.fetchone("SELECT 1 FROM music_import_links") is None
@@ -3409,7 +3530,7 @@ async def test_a_stopped_imports_linked_files_keep_their_reservation_until_delet
 # --- music imports: an import's audio in catalog songs, and upgrades of own imports ---------
 
 
-@pytest.mark.parametrize("terminal", ["done", "cancelled"])
+@pytest.mark.parametrize("terminal", ["done", "canceled"])
 @pytest.mark.parametrize("when", ["before intent", "intent", "unlinked", "synced", "released"])
 async def test_unpublished_import_cleanup_stopped_at_any_step_frees_only_unused_bytes(
     navidrome_factory: NavidromeFactory,
@@ -3430,7 +3551,7 @@ async def test_unpublished_import_cleanup_stopped_at_any_step_frees_only_unused_
     await w.imports.review(ben, review["id"], exclude=[excluded])
     review = await settle(w, "ben", review["id"], "review")
     await w.imports.approve(ben, review["id"], review["revision"], "go")
-    if terminal == "cancelled":
+    if terminal == "canceled":
         credit = w.imports._credit
 
         async def stop_after_credit(*args: Any) -> None:
@@ -4497,7 +4618,7 @@ async def test_a_track_list_reading_killed_at_any_step_is_finished_by_the_next(
         # The reading was not recorded: the next run reads the release again.
         assert await _reading(parts, release) is None
         lists = await track_lists_for(parts.engine, parts.store, parts.navidrome, listed)
-        counts = await lists.run(dry_run=False, run_seconds=RUN_SECONDS)
+        counts = await lists.run(run_seconds=RUN_SECONDS)
         assert counts is not None and counts["read"] == 1
         await _as_listed(parts, release, made, applied_later(release))
         row = await _reading(parts, release)
@@ -4505,7 +4626,7 @@ async def test_a_track_list_reading_killed_at_any_step_is_finished_by_the_next(
         assert row["outcome"] == ("same" if step == "recorded" else "changed")
         # Read again a month on: nothing to do.
         lists = await track_lists_for(parts.engine, parts.store, parts.navidrome, listed, days=62)
-        assert await lists.run(dry_run=False, run_seconds=RUN_SECONDS) == {"read": 1, "same": 1}
+        assert await lists.run(run_seconds=RUN_SECONDS) == {"read": 1, "same": 1}
         await _as_listed(parts, release, made, applied_later(release))
 
 
@@ -4532,7 +4653,7 @@ async def test_a_track_list_reading_canceled_or_failed_keeps_the_library_in_step
 
             parts.engine.step = stop
             try:
-                await lists.run(dry_run=False, run_seconds=RUN_SECONDS)
+                await lists.run(run_seconds=RUN_SECONDS)
             finally:
                 parts.engine.step = None
         assert scope.cancelled_caught == (how == "canceled")
@@ -4544,44 +4665,10 @@ async def test_a_track_list_reading_canceled_or_failed_keeps_the_library_in_step
         else:  # read again a day or a week later, not at every run
             assert row["outcome"] in ("failed", "unwritten")
             again = await track_lists_for(parts.engine, parts.store, parts.navidrome, listed)
-            assert await again.run(dry_run=False, run_seconds=RUN_SECONDS) == {}
+            assert await again.run(run_seconds=RUN_SECONDS) == {}
         lists = await track_lists_for(parts.engine, parts.store, parts.navidrome, listed, days=39)
-        counts = await lists.run(dry_run=False, run_seconds=RUN_SECONDS)
+        counts = await lists.run(run_seconds=RUN_SECONDS)
         assert counts is not None and counts["read"] == 1
-        await _as_listed(parts, release, made, applied_later(release))
-
-
-async def test_a_dry_run_of_a_track_list_reading_writes_nothing(
-    navidrome: NavidromeInstance, tmp_path: Path
-) -> None:
-    release = release_of("r-lists-dry", 3)
-    listed = listed_later(release)
-    async with engine_for(navidrome, tmp_path) as parts:
-        made = await parts.engine.materialize(release)
-        folder = parts.layout.absolute(made.folder)
-        before = {p.name: (p.stat().st_mtime_ns, p.stat().st_size) for p in folder.iterdir()}
-        rows = await parts.store.fetchall("SELECT * FROM placeholders ORDER BY song_id")
-        scans = parts.scans.scans_started
-
-        async def no_write(name: str) -> None:
-            raise AssertionError(f"a dry run reached the write step {name!r}")
-
-        parts.engine.step = no_write
-        lists = await track_lists_for(parts.engine, parts.store, parts.navidrome, listed)
-        try:
-            counts = await lists.run(dry_run=True, run_seconds=RUN_SECONDS)
-        finally:
-            parts.engine.step = None
-        assert counts == {"read": 1, "pending": 1, "added": 1, "updated": 1}
-        assert {
-            p.name: (p.stat().st_mtime_ns, p.stat().st_size) for p in folder.iterdir()
-        } == before
-        assert await parts.store.fetchall("SELECT * FROM placeholders ORDER BY song_id") == rows
-        assert parts.scans.scans_started == scans  # Navidrome was not asked to scan
-        await _as_listed(parts, release, made, release)  # as it was added
-        # Switched on, the pass applies it at once.
-        applied = await lists.run(dry_run=False, run_seconds=RUN_SECONDS)
-        assert applied == {"read": 1, "changed": 1, "added": 1, "updated": 1}
         await _as_listed(parts, release, made, applied_later(release))
 
 
@@ -4599,59 +4686,68 @@ async def test_track_lists_are_not_read_while_the_library_may_not_be_written(
 
         parts.engine.writes_refused = refused
         lists = await track_lists_for(parts.engine, parts.store, parts.navidrome, listed)
-        assert await lists.run(dry_run=False, run_seconds=RUN_SECONDS) == {}
+        assert await lists.run(run_seconds=RUN_SECONDS) == {}
         assert lists.refresh.catalog.asked == 0  # type: ignore[attr-defined]
         assert await _reading(parts, release) is None
         await _as_listed(parts, release, made, release)
-        # A dry run writes nothing anyway: it still counts.
-        counts = await lists.run(dry_run=True, run_seconds=RUN_SECONDS)
-        assert counts == {"read": 1, "pending": 1, "added": 1, "updated": 1}
-        await _as_listed(parts, release, made, release)
-        # ... and once the library may be written, the next run applies it.
+        # Once the library may be written, the next run applies it.
         parts.engine.writes_refused = None
-        applied = await lists.run(dry_run=False, run_seconds=RUN_SECONDS)
+        applied = await lists.run(run_seconds=RUN_SECONDS)
         assert applied == {"read": 1, "changed": 1, "added": 1, "updated": 1}
         await _as_listed(parts, release, made, applied_later(release))
 
 
-@pytest.mark.parametrize("left", ["being taken out", "half written"])
-async def test_a_track_list_is_not_applied_to_a_release_a_stop_left_unfinished(
-    navidrome: NavidromeInstance, tmp_path: Path, left: str
+async def test_a_track_list_is_not_applied_to_a_release_being_taken_out(
+    navidrome: NavidromeInstance, tmp_path: Path
 ) -> None:
-    """A release marked as being taken out, or with a write of it left pending, is not the
-    pass's to change: nothing is written, and it is tried again later."""
-    release = release_of("r-lists-left-" + left.replace(" ", "-"), 3)
+    """A release marked as being taken out is not the background check's to change:
+    nothing is written, and it is tried again later."""
+    release = release_of("r-lists-left-being-taken-out", 3)
     listed = listed_later(release)
     ref = str(release.ref)
     async with engine_for(navidrome, tmp_path) as parts:
         made = await parts.engine.materialize(release)
         lists = await track_lists_for(parts.engine, parts.store, parts.navidrome, listed)
-        if left == "being taken out":
-            await parts.store.execute(
-                "UPDATE releases SET removing_at = ? WHERE ref = ?", [time.time(), ref]
-            )
-            # Not among the releases to read ...
-            assert await lists.run(dry_run=False, run_seconds=RUN_SECONDS) == {}
-            assert lists.refresh.catalog.asked == 0  # type: ignore[attr-defined]
-            # ... and marked between the reading and its turn: refused, for now.
-            result = await lists.refresh.apply(made.album_id, ref, listed, narrow=True)
-            assert result.refused == "it is being taken out of the library" and result.retry
-            await parts.store.execute("UPDATE releases SET removing_at = NULL WHERE ref = ?", [ref])
-        else:
-            await parts.store.execute(
-                "INSERT INTO pending_placeholders (release_ref, folder, paths, cover,"
-                " new_folder, started_at) VALUES (?, ?, '[]', 0, 0, ?)",
-                [ref, made.folder, time.time()],
-            )
-            counts = await lists.run(dry_run=True, run_seconds=RUN_SECONDS)
-            assert counts == {"read": 1, "failed": 1}
-            row = await _reading(parts, release)
-            assert row["outcome"] == "failed"
-            assert row["reason"] == "an earlier write of it is not finished"
-            await parts.store.execute(
-                "DELETE FROM pending_placeholders WHERE release_ref = ?", [ref]
-            )
+        await parts.store.execute(
+            "UPDATE releases SET removing_at = ? WHERE ref = ?", [time.time(), ref]
+        )
+        # Not among the releases to read ...
+        assert await lists.run(run_seconds=RUN_SECONDS) == {}
+        assert lists.refresh.catalog.asked == 0  # type: ignore[attr-defined]
+        # ... and marked between the reading and its turn: refused, for now.
+        result = await lists.refresh.apply(made.album_id, ref, listed, narrow=True)
+        assert result.refused == "it is being taken out of the library" and result.retry
+        await parts.store.execute("UPDATE releases SET removing_at = NULL WHERE ref = ?", [ref])
         await _as_listed(parts, release, made, release)  # as it was added
+
+
+async def test_a_track_list_reading_puts_a_half_written_write_right_first(
+    navidrome: NavidromeInstance, tmp_path: Path
+) -> None:
+    """A write of the release that a stop left half written (known since the start, as
+    ``load_pending`` reads it) is put right first, under the release's lock - its files
+    out, its record gone - and then the reading applies the list as usual."""
+    release = release_of("r-lists-left-half-written", 3)
+    listed = listed_later(release)
+    ref = str(release.ref)
+    async with engine_for(navidrome, tmp_path) as parts:
+        made = await parts.engine.materialize(release)
+        lists = await track_lists_for(parts.engine, parts.store, parts.navidrome, listed)
+        await parts.store.execute(
+            "INSERT INTO pending_placeholders (release_ref, folder, paths, cover,"
+            " new_folder, started_at) VALUES (?, ?, '[]', 0, 0, ?)",
+            [ref, made.folder, time.time()],
+        )
+        await parts.engine.load_pending()  # (as a start reads what a stop left)
+        counts = await lists.run(run_seconds=RUN_SECONDS)
+        assert counts == {"read": 1, "changed": 1, "added": 1, "updated": 1}
+        assert (
+            await parts.store.fetchone(
+                "SELECT 1 FROM pending_placeholders WHERE release_ref = ?", [ref]
+            )
+            is None
+        )
+        await _as_listed(parts, release, made, applied_later(release))
 
 
 async def test_a_track_list_reading_looks_for_owned_recordings_only_after_a_change(
@@ -4671,10 +4767,10 @@ async def test_a_track_list_reading_looks_for_owned_recordings_only_after_a_chan
 
         parts.engine.backing = Backing()  # type: ignore[assignment]
         same = await track_lists_for(parts.engine, parts.store, parts.navidrome, release)
-        assert await same.run(dry_run=False, run_seconds=RUN_SECONDS) == {"read": 1, "same": 1}
+        assert await same.run(run_seconds=RUN_SECONDS) == {"read": 1, "same": 1}
         assert asked == []
         lists = await track_lists_for(parts.engine, parts.store, parts.navidrome, listed, days=62)
-        counts = await lists.run(dry_run=False, run_seconds=RUN_SECONDS)
+        counts = await lists.run(run_seconds=RUN_SECONDS)
         assert counts == {"read": 1, "changed": 1, "added": 1, "updated": 1}
         # The new track and the release's other placeholders without one.
         assert asked == [{str(track.ref) for track in listed.tracks}]
@@ -4684,7 +4780,7 @@ async def test_a_track_list_reading_looks_for_owned_recordings_only_after_a_chan
 
 
 def _stopped_reading(world: DeliveryWorld, step: str, ref: str) -> bool:
-    """The library pass's reading of ``ref``'s track list, canceled at ``step`` as a
+    """The background check's reading of ``ref``'s track list, canceled at ``step`` as a
     shutdown cancels it (its compensations run). Whether it got there."""
     from tests.acceptance.test_I_refresh import only_due, track_lists
 
@@ -4702,7 +4798,7 @@ def _stopped_reading(world: DeliveryWorld, step: str, ref: str) -> bool:
 
             engine.step = stop
             try:
-                await lists.run(dry_run=False, run_seconds=RUN_SECONDS)
+                await lists.run(run_seconds=RUN_SECONDS)
             finally:
                 engine.step = None
         return scope.cancelled_caught
@@ -5118,3 +5214,167 @@ def held_files(world: Any) -> set[Path]:
     """The files of plays' audio held in the work folder (``delivery/retain.py``)."""
     retention = world.services.deliverer.retention
     return {e.path for e in retention._entries.values()} if retention is not None else set()
+
+
+# --- backup sets -------------------------------------------------------------------------
+
+BACKUP_STEPS = ["copied", "held", "databases", "checked", "named"]
+
+
+def _tree(folder: Path) -> dict[str, tuple[str, int]]:
+    """Every file below ``folder``: its checksum and modification time."""
+    return {
+        p.relative_to(folder).as_posix(): (
+            hashlib.sha256(p.read_bytes()).hexdigest(),
+            p.stat().st_mtime_ns,
+        )
+        for p in sorted(folder.rglob("*"))
+        if p.is_file()
+    }
+
+
+def _content(path: Path) -> str:
+    """What a database holds (its bytes may change when SQLite moves its WAL into it)."""
+    conn = sqlite3.connect(path)
+    try:
+        return hashlib.sha256("\n".join(conn.iterdump()).encode()).hexdigest()
+    finally:
+        conn.close()
+
+
+@pytest.fixture(scope="module")
+def backed_up(
+    navidrome_factory: NavidromeFactory, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Path]:
+    """An installation with two releases, stopped (Shijhon and Navidrome): its folders."""
+    nd = navidrome_factory()
+    state = tmp_path_factory.mktemp("backup-state")
+
+    async def build() -> None:
+        async with engine_for(nd, state) as parts:
+            await parts.engine.materialize(release_of("bk-one", 3))
+            await parts.engine.materialize(release_of("bk-two", 2))
+
+    anyio.run(build)
+    nd.stop()
+    (state / "shijhon.sqlite3.lock").touch()  # (as Shijhon's start leaves it)
+    return {"music": nd.music, "database": state / "shijhon.sqlite3",
+            "navidrome_db": nd.data / "navidrome.db"}  # fmt: skip
+
+
+@pytest.mark.parametrize("step", BACKUP_STEPS)
+def test_a_backup_killed_at_any_step_leaves_no_set_and_changes_nothing(
+    backed_up: dict[str, Path], tmp_path: Path, step: str
+) -> None:
+    folder = tmp_path / "backups"
+    spec = json.dumps({**{k: str(v) for k, v in backed_up.items()}, "folder": str(folder)})
+    before = (
+        _tree(backed_up["music"]),
+        _content(backed_up["database"]),
+        _content(backed_up["navidrome_db"]),
+    )
+    killed = subprocess.run(
+        [sys.executable, "-m", "tests.harness.backup_killed", spec, step],
+        cwd=ROOT, capture_output=True, timeout=300,
+    )  # fmt: skip
+    assert killed.returncode == -signal.SIGKILL, killed.stderr.decode()[-3000:]
+    after = (
+        _tree(backed_up["music"]),
+        _content(backed_up["database"]),
+        _content(backed_up["navidrome_db"]),
+    )
+    assert after == before
+    if step == "named":  # (killed once the set had its name: it is whole and checked)
+        [whole] = sets.sets_in(folder)
+        assert sets.check(whole.path)[1] == []
+    else:
+        assert sets.sets_in(folder) == []
+    # The next backup clears what the killed one left, and makes a whole set.
+    done = subprocess.run(
+        [sys.executable, "-m", "tests.harness.backup_killed", spec, "never"],
+        cwd=ROOT, capture_output=True, timeout=300,
+    )  # fmt: skip
+    assert done.returncode == 3, done.stderr.decode()[-3000:]
+    assert [p.name for p in folder.iterdir() if p.name.startswith(".shijhon")] == []
+    for found in sets.sets_in(folder):
+        assert sets.check(found.path)[1] == []
+
+
+@pytest.mark.parametrize("step", ["before commit", "committed", "saved"])
+def test_an_account_s_own_addition_stopped_is_finished_once_by_the_next_start(
+    adding: tuple[DeliveryWorld, Any, str], step: str
+) -> None:
+    """ "Add to my library" on the Collection page is the account's own request to the
+    same worker (no agent: its creator is empty). Stopped before a release's commit, after
+    it, or after the request's record was updated, the next start finishes it as an
+    agent's: every release in the library once, the account's once, counted once."""
+    from shijhon.agents.library import OWNER
+    from tests.acceptance.test_agent_library_additions import recorded, songs
+    from tests.acceptance.test_C_daily_cap import ref
+    from tests.harness.dashboard import sign_in_once
+
+    w, _, owner = adding
+    sign_in_once(w.server.base_url, *ADDING_USER)  # the saved sign-in the worker acts with
+    first = 31 + 2 * ["before commit", "committed", "saved"].index(step)
+    numbers = [first, first + 1]
+    ident = _asked_to_add(w, owner, OWNER, numbers)
+    worker, commits = w.app.agents.additions, w.services.commits
+    assert worker is w.services.library_additions and commits is not None
+    written = commits.materializations
+    assert _addition_stopped(w, worker, step)
+    state, items = _addition(w, ident)
+    assert state == "running"
+    assert [s for s, _ in items] == (["added", "pending"] if step == "saved" else ["pending"] * 2)
+    _added_in_step(w, owner, first, there=step != "before commit")
+    _added_in_step(w, owner, first + 1, there=False)
+    fresh = _restarted_worker(w)
+    call(w, fresh.tick)
+    assert _addition(w, ident) == ("finished", [("added", ""), ("added", "")])
+    for number in numbers:
+        _added_in_step(w, owner, number, there=True)
+    assert commits.materializations - written == 2
+    assert recorded(w, owner) >= songs(first) | songs(first + 1)
+    assert _counted_for(w, owner, numbers) == [ref(n) for n in numbers]
+
+
+def test_an_account_s_own_addition_stops_once_its_saved_sign_in_is_gone(
+    adding: tuple[DeliveryWorld, Any, str],
+) -> None:
+    """The account's own request stands while its saved sign-in does. Gone before a
+    restart's recovery, a release the stopped worker had written stays in the server's
+    library, in step, said to be there and not in the account's; the next is not written."""
+    from shijhon.agents.library import OWNER
+    from tests.acceptance.test_C_daily_cap import ref
+    from tests.harness.dashboard import sign_in_once
+
+    w, _, owner = adding
+    sign_in_once(w.server.base_url, *ADDING_USER)
+    numbers = [37, 38]
+    ident = _asked_to_add(w, owner, OWNER, numbers)
+    worker, commits, store = w.app.agents.additions, w.services.commits, w.services.store
+    assert commits is not None
+    written = commits.materializations
+    assert _addition_stopped(w, worker, "committed")
+    saved = call(w, lambda: store.fetchone("SELECT * FROM playlist_owners WHERE id=?", [owner]))
+    call(w, lambda: store.execute("DELETE FROM playlist_owners WHERE id=?", [owner]))
+    try:
+        fresh = _restarted_worker(w)
+        call(w, fresh.tick)
+        expected = [("not_added", "stopped_written"), ("not_added", "stopped")]
+        assert _addition(w, ident) == ("stopped", expected)
+        _added_in_step(w, owner, 37, there=True)
+        _added_in_step(w, owner, 38, there=False)
+        assert commits.materializations - written == 1
+        assert _counted_for(w, owner, numbers) == [ref(37)]
+        said = call(w, lambda: fresh.status(owner, OWNER, ident))
+        assert "saved sign-in is no longer valid" in said["stopped_because"]
+    finally:
+        columns = ", ".join(saved.keys())
+        marks = ", ".join(["?"] * len(saved.keys()))
+        call(
+            w,
+            lambda: store.execute(
+                f"INSERT OR REPLACE INTO playlist_owners ({columns}) VALUES ({marks})",  # noqa: S608
+                list(saved),
+            ),
+        )

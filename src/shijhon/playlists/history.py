@@ -110,7 +110,7 @@ class History:
         # Shared model settings are merged for callers, not stored in this profile, and
         # fresh native credentials from a sign-in are no change (``same_settings``).
         stored = Connection.model_validate_json(row["connection"])
-        unshared = {*AI_FIELDS, "token", "salt"}
+        unshared = {*AI_FIELDS, "token", "salt", "epoch"}
         if stored.model_dump(exclude=unshared) != connection.model_dump(exclude=unshared):
             raise PlaylistError("The history connection changed during import. Generate again.")
         until = int(time.time()) - 1  # fixed ceiling: pagination cannot chase new scrobbles

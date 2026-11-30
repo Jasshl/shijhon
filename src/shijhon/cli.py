@@ -1,15 +1,17 @@
-"""Command line: ``shijhon serve``; ``shijhon matches`` lists the album matches (the library
-pass's dry run, the review list) from the database without changing it; ``shijhon cleanup``
+"""Command line: ``shijhon serve``; ``shijhon matches`` lists the album matches (the albums
+that need a look, the completed albums) from the database without changing it; ``shijhon cleanup``
 lists what the cleanup of unused releases would take out now (read only);
 ``shijhon catalogs`` lists the installed catalog adapters;
 ``shijhon saved`` lists saved settings and removes chosen overrides;
-``shijhon fills-undo`` previews or removes unused fills;
 ``shijhon usage-export`` writes what the cleanup reads of Navidrome's database, for a
 Shijhon that does not see that database itself; ``shijhon carry-over`` shows the catalog
 albums carried over at the upgrade to schema 24, and ``--account NAME`` gives them to one
 account's Shijhon library (``collection/carryover.py``); ``shijhon navidrome-accounts``
 creates Navidrome's first accounts in a new installation (``navidrome/accounts.py``);
-``shijhon backup`` writes a checked copy of Shijhon's own state (``store/backup.py``).
+``shijhon backup`` is the backup job, which writes backup sets of the whole installation,
+and ``shijhon practice-restore`` restores one into a throwaway copy (``backups/``);
+``shijhon check`` says whether apps can use the library through the running Shijhon
+(``readiness.py``, read from its ``/health``).
 
 ``serve`` exits with ``RESTART_STATUS`` when the dashboard's "Restart Shijhon" stopped it:
 whatever runs Shijhon starts it again (``Restart``)."""
@@ -17,9 +19,12 @@ whatever runs Shijhon starts it again (``Restart``)."""
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
+import json
 import logging
 import os
+import socket
 import sqlite3
 import sys
 import time
@@ -29,33 +34,27 @@ from threading import Timer
 from typing import NoReturn
 
 import anyio
+import httpx
 import uvicorn
 from pydantic import ValidationError
 
 from shijhon import __version__, cleanup
 from shijhon.access import AccessDenied, AccessService, AccessUnavailable, Principal
 from shijhon.app import create_app
+from shijhon.backups import capture, job, practice, sets
 from shijhon.catalog import plugin
 from shijhon.collection import carryover
 from shijhon.config import Settings, load_settings
 from shijhon.dashboard.saved import clear_saved, effective_from_database, list_saved
-from shijhon.fill import undo
-from shijhon.fill.fills import FillPolicy
 from shijhon.fill.report import ReportError, report
+from shijhon.health import BODY_LIMIT, HEALTH_PATH, Answer, finite, probe_url, read_answer
 from shijhon.log import configure_logging
 from shijhon.navidrome import accounts, export
-from shijhon.navidrome.checks import PlaceholderWrites
 from shijhon.navidrome.client import NavidromeService
 from shijhon.navidrome.export import Snapshot
-from shijhon.navidrome.scans import ScanCoordinator
 from shijhon.navidrome.usage import UsageSource, open_read_only
 from shijhon.navidrome.usage import configured as usage_configured
-from shijhon.placeholders.engine import PlaceholderEngine
-from shijhon.placeholders.layout import Layout
-from shijhon.placeholders.silence import SilenceMaker
-from shijhon.store import Store, backup
 from shijhon.store.db import latest_schema
-from shijhon.store.writer import AlreadyRunning, WriterLock
 from shijhon.views.real_audio import RealAudioAccounts
 
 log = logging.getLogger(__name__)
@@ -78,42 +77,15 @@ def main(argv: list[str] | None = None) -> None:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve", help="run the proxy")
     matches = sub.add_parser(
-        "matches", help="list the album matches: the dry run's plans and the review list"
+        "matches", help="list the album matches: the albums that need a look, and the rest"
     )
     matches.add_argument(
         "--database", type=Path, help="the database (default: shijhon.sqlite3 in state_dir)"
     )
     matches.add_argument(
-        "--all", action="store_true", help="also list complete albums and those without a match"
-    )
-    undo = sub.add_parser(
-        "fills-undo",
-        help="list (or undo) automatic fills the fill policy would not make now",
-    )
-    undo.add_argument(
-        "--usage-export",
-        type=Path,
-        help="the usage export (default: [navidrome] usage_export_path; read only)",
-    )
-    undo.add_argument(
-        "--navidrome-db",
-        type=Path,
-        help="or Navidrome's navidrome.db itself (default: [navidrome] database_path)",
-    )
-    undo.add_argument(
-        "--database",
-        type=Path,
-        help="Shijhon's database (default: shijhon.sqlite3 in state_dir)",
-    )
-    undo.add_argument(
-        "--expect",
-        metavar="DIGEST",
-        help="with --apply: only if the list still has the digest the dry run printed",
-    )
-    undo.add_argument(
-        "--apply",
+        "--all",
         action="store_true",
-        help="undo them (only with Shijhon stopped: refused while it runs); else list only",
+        help="also list completed albums, complete ones and those not completed",
     )
     unused = sub.add_parser(
         "cleanup",
@@ -221,17 +193,85 @@ def main(argv: list[str] | None = None) -> None:
     )
     backed = sub.add_parser(
         "backup",
-        help="write a checked copy of Shijhon's database, with the configuration file and the"
-        " service account's password file, into a folder of its own (also while Shijhon runs)",
+        help="the backup job: write a backup set - Shijhon's database, Navidrome's database and"
+        " the placeholder folder as of one moment, checked - into a folder of its own; run"
+        " beside Shijhon (its own container or service), with Shijhon's configuration",
     )
     backed.add_argument(
-        "--database", type=Path, help="the database (default: shijhon.sqlite3 in state_dir)"
+        "--navidrome-db", type=Path, required=True, help="Navidrome's navidrome.db (read only)"
     )
     backed.add_argument(
         "--to",
         type=Path,
+        required=True,
         metavar="FOLDER",
-        help="where the backup's folder goes (default: backups beside the database)",
+        help="the backups folder: outside Shijhon's state, Navidrome's data and the music",
+    )
+    backed.add_argument(
+        "--every-hours",
+        type=float,
+        metavar="HOURS",
+        help="keep running: a set every HOURS after the last one that worked (default: one)",
+    )
+    backed.add_argument(
+        "--keep",
+        type=int,
+        default=7,
+        metavar="N",
+        help="automatic sets kept, the newest (default 7); sets made by hand stay",
+    )
+    backed.add_argument(
+        "--schedule",
+        action="store_true",
+        help="count this set as an automatic one (a timer's run), kept as --keep says",
+    )
+    practiced = sub.add_parser(
+        "practice-restore",
+        help="follow the restore steps with a backup set into a throwaway scratch copy and"
+        " start a throwaway Navidrome on it, without touching the installation; exit status"
+        " 0: completed, 3: checked the files only, 1: failed",
+    )
+    practiced.add_argument("set", type=Path, nargs="?", metavar="SET", help="the set's folder")
+    practiced.add_argument(
+        "--navidrome",
+        type=Path,
+        metavar="PROGRAM",
+        help="the navidrome program (default: navidrome on the PATH)",
+    )
+    practiced.add_argument(
+        "--work", type=Path, metavar="FOLDER", help="where the scratch folder goes"
+    )
+    practiced.add_argument(
+        "--prepare",
+        type=Path,
+        metavar="SCRATCH",
+        help="only install and check the set in SCRATCH (packaging/practice-restore.sh)",
+    )
+    practiced.add_argument(
+        "--ask",
+        type=Path,
+        metavar="SCRATCH",
+        help="only ask the throwaway Navidrome on SCRATCH, at --socket (the script's step)",
+    )
+    practiced.add_argument("--socket", type=Path, help="the throwaway Navidrome's socket")
+    checked = sub.add_parser(
+        "check",
+        help="say whether apps can use the library through the running Shijhon, and what is"
+        " not ready yet; exit status 0 when they can, 3 when not yet, 1 when Shijhon does not"
+        " answer",
+    )
+    checked.add_argument(
+        "--url",
+        metavar="URL",
+        help="Shijhon's address, as apps use it (default: [server] host and port of the"
+        " configuration, or http://127.0.0.1:8765)",
+    )
+    checked.add_argument(
+        "--wait",
+        type=finite,
+        default=0.0,
+        metavar="SECONDS",
+        help="ask again until apps can use the library, for at most SECONDS (default: once)",
     )
     sub.add_parser("version", help="print the version")
     args = parser.parse_args(argv)
@@ -254,24 +294,16 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "navidrome-accounts":
         _navidrome_accounts(args)
         return
+    if args.command == "check":
+        raise SystemExit(_check(args))
     if args.command == "matches":
         configured = _settings(args.config)
         database = args.database or configured.database_path
         try:
-            # What would be filled: as the fill policy that applies decides.
-            fill = effective_from_database(configured, database).fill
-            policy: FillPolicy | None = FillPolicy(fill.auto_min_songs, fill.auto_min_share)
-        except sqlite3.Error:
-            policy = None  # the report says what is wrong with the database
-        try:
-            print(report(database, everything=args.all, policy=policy))
+            print(report(database, everything=args.all))
         except ReportError as exc:
             print(f"shijhon: {exc}", file=sys.stderr)
             raise SystemExit(1) from None
-        return
-
-    if args.command == "fills-undo":
-        _fills_undo(args)
         return
 
     if args.command == "cleanup":
@@ -284,6 +316,10 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.command == "backup":
         _backup(args)
+        return
+
+    if args.command == "practice-restore":
+        _practice(args, parser)
         return
 
     if args.command == "saved":
@@ -423,7 +459,7 @@ def serve(settings: Settings, *, config: Path | None = None) -> None:
             "You must pass the application as an import string to enable 'reload' or 'workers'."
         )
         raise SystemExit(3)
-    server = uvicorn.Server(configured)
+    server = Server(configured)
     restart = Restart(server)
     if started_again(settings):
         app.restarter = restart
@@ -438,6 +474,8 @@ def serve(settings: Settings, *, config: Path | None = None) -> None:
         restart_requested=restart.requested,
         stop_captured=restart.stopped(),
     )
+    if server.notify_failed:
+        raise SystemExit(NOTIFY_FAILED)
     if status == RESTART_STATUS:
         log.info(
             "restart: exiting with status %d at the dashboard's request; whatever runs"
@@ -449,45 +487,54 @@ def serve(settings: Settings, *, config: Path | None = None) -> None:
 
 
 def _backup(args: argparse.Namespace) -> None:
-    """``backup``: Shijhon's state as of one commit, also beside the running service (the
-    online backup only reads the database). Says where it went, what it holds and what
-    not; never prints what a file holds."""
-    configured = _settings(args.config)
-    database = args.database or configured.database_path
-    folder = args.to or database.parent / backup.BACKUPS
+    """The backup job: one set, or a set every ``--every-hours``."""
+    settings = _settings(args.config)
+    configure_logging(settings.log_level, settings.log_debug)
+    os.umask(0o077)  # (everything the job makes is its own alone, from its creation)
+    if args.every_hours is not None:
+        if args.every_hours <= 0:
+            _refuse("--every-hours must be more than 0")
+        job.run_every(
+            settings, args.navidrome_db, args.to, every_hours=args.every_hours,
+            keep=args.keep, configuration=args.config,
+        )  # fmt: skip
+        return
     try:
-        owner = database.stat().st_uid
-    except OSError:
-        owner = None
-    if owner is not None and os.geteuid() == 0 and owner != 0:
-        # SQLite's files beside the database would be root's, and Shijhon could not open it.
-        _refuse(
-            f"run it as the user that owns {database} (user ID {owner}), not as root: files"
-            " SQLite makes beside the database would belong to root and keep Shijhon from"
-            " opening it"
-        )
-    try:
-        made = backup.make_backup(
-            database,
-            folder,
+        made = job.run_once(
+            settings,
+            args.navidrome_db,
+            args.to,
             configuration=args.config,
-            password_file=configured.navidrome.password_file,
+            trigger=sets.SCHEDULED if args.schedule else sets.MANUAL,
+            keep=args.keep,
         )
-    except backup.CopyError as exc:
-        _refuse(f"no backup was written: {exc}")
-    print(f"backup written: {made.path}")
-    print(
-        f"  {backup.DATABASE}: Shijhon's database at schema {made.database.schema}"
-        f" ({backup.megabytes(made.database.size)}), checked with SQLite's integrity check;"
-        " with the settings saved on the dashboard"
-    )
-    for name, what in made.files:
-        print(f"  {name}: {what}")
-    print(f"  {backup.README}: what it holds, and how to restore it")
-    print('not in it (back these up as docs/deployment.md, "Backups", says):')
-    for item in (*made.left_out, *backup.NOT_COVERED):
-        print(f"  {item}")
-    print("it holds secrets: its folder and files are readable by their owner only")
+    except capture.BackupFailed as exc:
+        _refuse(f"no backup was made: {exc}")
+    print("\n".join(job.said(made)))
+
+
+def _practice(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """``practice-restore``: exit status 0 completed, 3 checked the files only, 1 failed."""
+    if args.ask is not None:
+        if args.socket is None:
+            parser.error("--ask needs --socket")
+        result = practice.Practice(outcome=practice.FILES_ONLY)
+        try:
+            with practice.client_at(args.socket) as client:
+                practice.ask(client, args.ask, result)
+        except (OSError, practice.PracticeError, KeyError, ValueError) as exc:
+            result.problems.append(f"the throwaway Navidrome: {exc}")
+        practice.finish(result)
+    elif args.set is None:
+        parser.error("name the backup set")
+    elif args.prepare is not None:
+        result = practice.prepare(args.set, args.prepare)
+    else:
+        result = practice.practice(
+            args.set, navidrome=practice.find_navidrome(args.navidrome), work=args.work
+        )
+    print("\n".join(practice.lines(result)))
+    raise SystemExit({practice.COMPLETED: 0, practice.FILES_ONLY: 3}.get(result.outcome, 1))
 
 
 def _catalogs() -> str:
@@ -565,135 +612,6 @@ def _cleanup(args: argparse.Namespace) -> None:
         print(line)
     if found.refused:
         raise SystemExit(1)
-
-
-def _fills_undo(args: argparse.Namespace) -> None:
-    configured = _settings(args.config)
-    database = args.database or configured.database_path
-    if args.expect is not None and not args.apply:
-        print("shijhon: --expect goes with --apply", file=sys.stderr)
-        raise SystemExit(2)
-    if args.apply and database.resolve() != configured.database_path.resolve():
-        # It writes the configured library: only by the records of that library's own
-        # database, whose lock the running service holds (a copy has neither).
-        print(
-            "shijhon: --apply works on the configured state's database only"
-            f" ({configured.database_path}), not on --database {database}: nothing done",
-            file=sys.stderr,
-        )
-        raise SystemExit(2)
-    # One process writes the library at a time: never beside the running service,
-    # whose lock is taken before the list is made and held until the last removal.
-    writer = WriterLock(database) if args.apply else None
-    try:
-        if writer is not None:
-            writer.acquire()
-    except AlreadyRunning:
-        print(
-            "shijhon: Shijhon (or another fills-undo --apply) is running on this database:"
-            " stop it first (--apply writes the library, and must not do so beside the"
-            " service); nothing done",
-            file=sys.stderr,
-        )
-        raise SystemExit(1) from None
-    except OSError as exc:
-        print(
-            f"shijhon: cannot tell whether Shijhon is running ({exc.strerror or exc}):"
-            " nothing done",
-            file=sys.stderr,
-        )
-        raise SystemExit(1) from None
-    try:
-        _undo_fills(args, configured, database)
-    finally:
-        if writer is not None:
-            writer.release()
-
-
-def _undo_fills(args: argparse.Namespace, configured: Settings, database: Path) -> None:
-    # The fill policy as it applies: with the values saved in the dashboard.
-    try:
-        settings = effective_from_database(configured, database)
-    except sqlite3.Error as exc:
-        print(f"shijhon: {database}: {exc}", file=sys.stderr)
-        raise SystemExit(1) from None
-    policy = FillPolicy(settings.fill.auto_min_songs, settings.fill.auto_min_share)
-    source = _usage_source(args, configured)
-    try:
-        items, listed = undo.plan_from(database, source, policy)
-    except (OSError, sqlite3.Error) as exc:
-        print(f"shijhon: {exc}", file=sys.stderr)
-        raise SystemExit(1) from None
-    print(undo.report(items))
-    if line := _snapshot_line(source, listed):
-        print(line)
-    if not args.apply:
-        return
-    if args.expect is not None and args.expect != undo.digest(items):
-        print(
-            f"shijhon: the list changed since the dry run (it is {undo.digest(items)},"
-            f" not {args.expect}): nothing done",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-    configure_logging(settings.log_level, settings.log_debug)
-    if source.export:
-        print("(each removal waits for a usage export made after it: the exporter must run)")
-    result = anyio.run(_apply_undo, settings, items, database, source, listed)
-    print(
-        f"undone: {result.done} album(s)"
-        + (f", {result.gone} already gone" if result.gone else "")
-        + (f", {len(result.failed)} not undone" if result.failed else "")
-        + (f", {result.untried} not tried" if result.untried else "")
-    )
-    for line in result.failed:
-        print(f"  not undone: {line}")
-    if result.stopped:
-        print(f"  nothing more was tried: {result.stopped}")
-    if result.failed or result.stopped:
-        raise SystemExit(1)
-
-
-async def _apply_undo(
-    settings: Settings,
-    items: list[undo.Undo],
-    database: Path,
-    navidrome_db: UsageSource,
-    listed: Snapshot | None = None,
-) -> undo.Applied:
-    """The engine alone (Shijhon itself is stopped: the caller holds its lock): files,
-    targeted scans, records - in the database the list was made from."""
-    if settings.navidrome.library_path is None:
-        raise SystemExit("navidrome.library_path must point at the library root")
-    store = await Store.open(database, snapshot=settings.upgrade_snapshots)
-    navidrome = NavidromeService(
-        settings.navidrome.url,
-        settings.navidrome.user,
-        settings.navidrome.service_password(),
-        client_name=settings.navidrome.client_name,
-        library_id=settings.navidrome.library_id,
-        timeout=settings.navidrome.timeout_seconds,
-        socket=settings.navidrome.socket,
-    )
-    engine = PlaceholderEngine(
-        layout=Layout(settings.navidrome.library_path, settings.placeholders.folder),
-        navidrome=navidrome,
-        scans=ScanCoordinator(navidrome),
-        silence=SilenceMaker(),
-        store=store,
-        # Nothing taken out unless Navidrome keeps missing files.
-        writes_refused=PlaceholderWrites(
-            navidrome, stated=settings.navidrome.purge_missing
-        ).refused,
-    )
-    try:
-        # What a stop of the service left half written is seen (and put right before its
-        # release is written), as at the service's own start.
-        await engine.load_pending()
-        return await undo.apply(items, engine, store, navidrome_db, listed=listed)
-    finally:
-        await navidrome.aclose()
-        await store.close()
 
 
 def _carry_over(args: argparse.Namespace) -> None:
@@ -834,6 +752,154 @@ def _shown(text: str) -> str:
     return "".join(ch if ch.isprintable() else "?" for ch in text)[:64]
 
 
+# ``check``'s exit statuses besides 0 (ready) and 2 (the configuration has an error).
+NOT_ANSWERING = 1
+NOT_READY = 3
+
+
+def _check_url(args: argparse.Namespace) -> str:
+    """Where ``check`` asks: ``--url`` (Shijhon's address, as apps use it) with the health
+    path, else ``health.probe_url`` of the configuration, else of the default settings."""
+    if args.url:
+        return str(args.url).rstrip("/") + HEALTH_PATH
+    if args.config is not None:
+        server = _settings(args.config).server
+    else:
+        try:
+            server = load_settings(None).server
+        except (ValidationError, OSError, ValueError):
+            server = Settings.model_construct().server
+    return probe_url(server)
+
+
+# Seconds one request of ``check`` may take (a cold answer can take a few; the service's
+# own check is bounded at 5).
+CHECK_TIMEOUT = 10.0
+
+
+def _fetch(url: str, timeout: float) -> tuple[int, bytes | None]:
+    """One GET: its status and body, None for a body longer than a health answer."""
+    with httpx.stream("GET", url, timeout=timeout, follow_redirects=False) as response:
+        body = b""
+        for chunk in response.iter_bytes():
+            body += chunk
+            if len(body) > BODY_LIMIT:
+                return response.status_code, None
+        return response.status_code, body
+
+
+def _ask(url: str, timeout: float) -> tuple[Answer | None, str]:
+    """One request: the answer read (None: none came), or why none came."""
+    try:
+        status, raw = _fetch(url, timeout)
+    except httpx.HTTPError as exc:
+        return None, type(exc).__name__
+    try:
+        body = json.loads(raw) if raw is not None else None
+    except ValueError:
+        body = None
+    return read_answer(status, body), f"HTTP {status}"
+
+
+def _check(args: argparse.Namespace) -> int:
+    """``check``: Shijhon's health answer, in words (``Report.lines``). Once, with the
+    usual timeout; with ``--wait``, asked again until it is ready, each request started
+    only while time is left and bounded by it."""
+    url = _check_url(args)
+    deadline = time.monotonic() + args.wait
+    answer: Answer | None = None
+    why = ""
+    while True:
+        left = deadline - time.monotonic()
+        timeout = CHECK_TIMEOUT if not args.wait else min(CHECK_TIMEOUT, max(left, 0.05))
+        answer, why = _ask(url, timeout)
+        if (answer is not None and answer.kind == "ready") or not args.wait:
+            break
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(2.0, left))
+        if deadline - time.monotonic() <= 0:
+            break
+    if answer is None:
+        print(f"Shijhon does not answer at {url} ({why}).")
+        print("Check that it is running, and its log. Give its address with --url when it is")
+        print("another one.")
+        return NOT_ANSWERING
+    if answer.kind == "foreign":
+        print(f"Something answers at {url} ({why}), but not with Shijhon's health answer:")
+        print("a reverse proxy's error page, or another service. Check the address (--url),")
+        print("and that Shijhon runs behind it.")
+        return NOT_ANSWERING
+    if answer.kind == "starting":
+        print("Not ready: Shijhon is starting.")
+        print("Next: wait a moment; --wait SECONDS asks again until it is ready.")
+        return NOT_READY
+    assert answer.report is not None
+    print("\n".join(answer.report.lines()))
+    return 0 if answer.report.ready else NOT_READY
+
+
+# Tries to tell systemd that Shijhon answers, and the pause before each next one (about 3 s
+# in all): then the start fails rather than stay "activating" with no limit.
+NOTIFY_PAUSES = (0.1, 0.2, 0.4, 0.8, 1.5)
+# The exit status when systemd could not be told (1: a command failed).
+NOTIFY_FAILED = 1
+
+
+def _notify_socket() -> socket.socket:
+    return socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+
+def notify_ready() -> bool | None:
+    """Tell systemd that Shijhon answers (``Type=notify``: until then the service is
+    "activating"), without blocking. None: no service manager asks (``NOTIFY_SOCKET``);
+    False: it could not be told now."""
+    address = os.environ.get("NOTIFY_SOCKET", "")
+    if not address:
+        return None
+    if address.startswith("@"):  # an abstract socket
+        address = "\0" + address[1:]
+    try:
+        with _notify_socket() as sock:
+            # Never blocking the server's loop: a full queue at systemd's end is a try that
+            # failed (BlockingIOError), tried again after a pause.
+            sock.setblocking(False)
+            sock.connect(address)
+            sock.send(b"READY=1")
+    except OSError as exc:
+        log.debug("telling the service manager failed: %s", exc.strerror or type(exc).__name__)
+        return False
+    return True
+
+
+class Server(uvicorn.Server):
+    """uvicorn's server, which tells a service manager once it answers. When that cannot be
+    done - tried again for a few seconds - the start fails (the server stops, ``serve``
+    exits with ``NOTIFY_FAILED``) rather than leave the unit activating with no limit (its
+    start has none, for long database upgrades): systemd then says the start failed, and
+    starts it again (``Restart=on-failure``)."""
+
+    notify_failed = False
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        if not self.started or self.should_exit:
+            return
+        told = notify_ready()
+        for pause in NOTIFY_PAUSES if told is False else ():
+            await asyncio.sleep(pause)
+            if (told := notify_ready()) is not False:
+                break
+        if told is False:
+            log.error(
+                "systemd could not be told that Shijhon answers (NOTIFY_SOCKET): stopping, so"
+                " that the start fails rather than stay pending"
+            )
+            self.notify_failed = True
+            self.should_exit = True
+
+
 def _refuse(message: str) -> NoReturn:
     """A command's refusal: nothing was changed."""
     print(f"shijhon: {message}: nothing done", file=sys.stderr)
@@ -907,8 +973,11 @@ def _problems(exc: ValidationError, *, own: bool = True) -> list[str]:
         message = str(error["msg"]).removeprefix("Value error, ")
         if not own and error["type"] in ("value_error", "assertion_error"):
             message = "not accepted (a start says why)"
-        if not own and error["type"] == "extra_forbidden":  # (the name is the file's own)
-            where, message = ".".join(parts[:-1][:1]), "a setting that does not exist"
+        if error["type"] == "extra_forbidden":
+            if own:  # (a start names it: a setting removed in an upgrade, say)
+                message = "a setting that does not exist (remove it from the configuration)"
+            else:  # (the name is the file's own)
+                where, message = ".".join(parts[:-1][:1]), "a setting that does not exist"
         if line := f"in {where}: {message}" if where else message:
             lines.append(line)
     return lines if own else list(dict.fromkeys(lines))

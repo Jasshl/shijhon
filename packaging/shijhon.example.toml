@@ -17,6 +17,11 @@ port = 8765
 # uncomment the line, and set SHIJHON_BIND=127.0.0.1 in .env. Never list an address apps
 # connect from directly.
 # trusted_proxies = ["127.0.0.0/8", "::1/128", "172.30.99.1/32"]
+# Under a path of your address, such as https://example.com/music/ (docs/deployment.md,
+# "Under a path of your address"): the proxy passes requests on with the path. Give
+# Navidrome the same one: SHIJHON_PATH_PREFIX=/music in .env, and the path in [navidrome]
+# url below ("http://navidrome:4533/music").
+# path_prefix = "/music"
 # A proxy in front that signs users in and names them in a header
 # (docs/reference/advanced-deployment.md, "Sign-in by the reverse proxy"):
 # reverse_proxy_user_header = "Remote-User"
@@ -24,7 +29,7 @@ port = 8765
 
 # Optional remote MCP access, after configuring an HTTPS reverse proxy.
 # [agents]
-# public_url = "https://music.example.invalid"  # origin only; no path
+# public_url = "https://music.example.invalid"  # origin only; [server] path_prefix is added
 
 [navidrome]
 url = "http://navidrome:4533"  # the Compose file's Navidrome, or the address of yours
@@ -98,7 +103,7 @@ folder = "_shijhon"          # inside the library
 # usage_export = true        # each kind can be switched off
 
 # ListenBrainz (docs/configuration.md#listenbrainz): songs and artists listened together,
-# for radio from catalog items, discovery mixes and agents, next to Last.fm's. On without
+# for radio and similar artists, discovery mixes and agents, next to Last.fm's. On without
 # setup; only artist and song names are sent.
 # [listenbrainz]
 # enabled = true

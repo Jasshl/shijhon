@@ -28,7 +28,8 @@ from shijhon.catalog.model import CatalogRef, ReleaseKind, artwork_url, item_art
 from shijhon.delivery.addon import FullCatalog as Declaration
 from shijhon.delivery.addon import Manifest, addon_key, service_tag
 from shijhon.delivery.pacing import Limits
-from shijhon.delivery.playback import PlaybackSettings, Track, _own_id
+from shijhon.delivery.plays import PlaybackSettings, Track
+from shijhon.delivery.resolving import _own_id
 from tests.harness.full_catalog import DECLARATION, RESOURCES, FullCatalog
 from tests.unit.test_addon_catalog import NAME, SERVICE, World, world
 

@@ -55,6 +55,7 @@ from shijhon.artist_lists.sources import (
     song_subject,
 )
 from shijhon.catalog.base import CatalogError
+from shijhon.locks import Pause, fenced
 from shijhon.matching.normalize import fold
 from shijhon.music_imports.lists import ImportLists
 from shijhon.navidrome.client import NavidromeError, NavidromeService
@@ -173,6 +174,8 @@ class ArtistLists:
         self._last_line = ""  # (the last pass's summary: an unchanged one is not logged)
         self._blocked = 0  # (music folder files Shijhon could not write, as last counted)
         self._wake = anyio.Event()
+        # Library writes pause for a backup's moment (``locks.Pause``; set by the app).
+        self.fence: Pause | None = None
         if imports is not None:
             imports.publish_names = self.publish_names
 
@@ -235,6 +238,10 @@ class ArtistLists:
 
     async def recover(self) -> None:
         """What a stop left: a write or undo of a file or of an import not finished."""
+        async with fenced(self.fence):
+            await self._recover()
+
+    async def _recover(self) -> None:
         if await self.files.recover():
             log.info("artist lists: a write a stop interrupted was put right")
         if self.imports is not None and await self.imports.recover():
@@ -469,7 +476,14 @@ class ArtistLists:
         self, resolved: Sequence[Candidate], album_names: list[str] | None, summary: Summary
     ) -> None:
         """An album's files given their lists together: before one scan, all of them or -
-        with the album artists list - none (those written go back)."""
+        with the album artists list - none (those written go back). Files, the scan and
+        the records span both databases: never while a backup notes the stores."""
+        async with fenced(self.fence):
+            await self._write_album_fenced(resolved, album_names, summary)
+
+    async def _write_album_fenced(
+        self, resolved: Sequence[Candidate], album_names: list[str] | None, summary: Summary
+    ) -> None:
         if self.stopping():
             return
         if self.report:
@@ -704,6 +718,10 @@ class ArtistLists:
         """Take files' lists back, a few at once (one album's): each row's outcome is ""
         when done, "declined" when its file changed since or is gone (left alone for good),
         else why not now (tried again later)."""
+        async with fenced(self.fence):
+            return await self._undo_many_fenced(rows)
+
+    async def _undo_many_fenced(self, rows: Sequence[Any]) -> dict[str, str]:
         outcomes: dict[str, str] = {}
         imported = [r for r in rows if r["kind"] == "import"]
         if imported:

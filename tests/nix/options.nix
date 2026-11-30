@@ -71,6 +71,9 @@ let
   # The library bound read-only into Shijhon's service, or read-write when allowed.
   shijhonBinds = config: config.systemd.services.shijhon.serviceConfig;
   writable = configured { services.shijhon.libraryWritable = true; };
+  # Under a path of the public address: Shijhon's prefix is the managed Navidrome's
+  # BaseUrl, and the address Shijhon (and its account helper) reach it at.
+  prefixed = configured { services.shijhon.settings.server.path_prefix = "/music"; };
   kept = configured (before {
     MusicFolder = "/srv/music";
     Port = 4533;
@@ -149,6 +152,23 @@ assert refusedWith "remove services.navidrome.settings.MusicFolder" (
 assert refusedWith "remove services.navidrome.settings.ExtAuth.TrustedSources" (
   configured (before {
     ExtAuth.TrustedSources = "127.0.0.1/32";
+  })
+);
+# A path prefix: the managed Navidrome under the same path, and Shijhon's address of it
+# (which shijhon-accounts reads from the same configuration) with that path; a BaseUrl of
+# the person's that differs is refused, the same one accepted, and none without a prefix.
+assert accepted prefixed;
+assert prefixed.services.navidrome.settings.BaseUrl == "/music";
+assert prefixed.services.shijhon.settings.navidrome.url == "http://navidrome.invalid/music";
+assert lib.hasInfix " navidrome-accounts " prefixed.systemd.services.shijhon-accounts.serviceConfig.ExecStart;
+assert !(through.services.navidrome.settings ? BaseUrl);
+assert accepted (configured {
+  imports = [ (before { BaseUrl = "/music"; }) ];
+  services.shijhon.settings.server.path_prefix = "/music";
+});
+assert refusedWith "keeps Navidrome under the same path as Shijhon" (
+  configured (before {
+    BaseUrl = "/other";
   })
 );
 pkgs.runCommand "shijhon-module-options" { } "touch $out"

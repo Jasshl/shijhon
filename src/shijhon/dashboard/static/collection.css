@@ -1,4 +1,4 @@
-/* Your collection: the library picker, one search bar, results as a grid or a list, and
+/* Your collection: the library the apps show (with Change), one search bar, results as a grid or a list, and
    bulk actions that stay quiet until something is selected. Colors are the dashboard's
    tokens (shijhon.css, section 2). */
 
@@ -137,7 +137,8 @@
   margin: 0;
 }
 
-/* The library being browsed and edited, and the one the apps use. */
+/* The library the apps show, in one line; Change opens the libraries to look at, the one
+   to use in apps and custom libraries. */
 .collection-library {
   background: var(--surface);
   border: 1px solid var(--rule);
@@ -150,50 +151,84 @@
 .collection-library > * + * {
   border-top: 1px solid var(--rule);
 }
-.collection-library-main {
+.collection-switch > summary {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-3) var(--space-5);
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  cursor: pointer;
+  list-style: none;
 }
-.collection-picker {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  margin: 0;
+.collection-switch > summary::-webkit-details-marker {
+  display: none;
 }
-.collection-picker label {
-  font-size: var(--text-sm);
-  font-weight: 700;
-  white-space: nowrap;
+.collection-switch-line {
+  font-size: var(--text-md);
 }
-.collection-picker select {
-  width: auto;
-  min-width: 12rem;
-  max-width: 20rem;
-  font-weight: 600;
-}
-.collection-library-state {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2) var(--space-3);
-}
-.collection-library-state form {
-  margin: 0;
-}
-.collection-active {
+.collection-switch-browsing {
   color: var(--muted);
-  font-size: var(--text-sm);
 }
-.collection-active strong {
+.collection-switch-toggle {
+  flex: none;
+}
+.collection-when-open,
+.collection-switch[open]:not([data-closing]) .collection-when-closed {
+  display: none;
+}
+.collection-switch[open]:not([data-closing]) .collection-when-open {
+  display: inline;
+}
+.collection-switch-body {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+}
+.collection-libraries {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-group);
+  overflow: hidden;
+}
+.collection-libraries li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-3);
+  transition: background-color 160ms ease;
+}
+.collection-libraries li + li {
+  border-top: 1px solid var(--rule);
+}
+.collection-libraries li:hover {
+  background: var(--sunken);
+}
+.collection-libraries li.is-browsed {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.collection-libraries a {
+  display: grid;
+  flex: 1 1 14rem;
+  min-width: 0;
   color: var(--ink);
+  text-decoration: none;
 }
-.collection-active .tag {
+.collection-library-name {
+  font-weight: 700;
+}
+.collection-libraries a:hover .collection-library-name {
+  text-decoration: underline;
+}
+.collection-libraries form {
+  margin: 0;
+}
+.collection-libraries .tag {
   font-size: var(--text-sm);
-}
-.collection-create {
-  margin-left: auto;
 }
 .collection-count-context {
   color: var(--muted);
@@ -201,7 +236,16 @@
 }
 
 /* Custom libraries: rename, archive, create, restore. */
-.collection-custom > summary {
+.collection-custom {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+}
+.collection-custom > details {
+  justify-self: stretch;
+}
+.collection-custom summary,
+.collection-more-filters > summary {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
@@ -211,17 +255,20 @@
   cursor: pointer;
   list-style: none;
 }
-.collection-custom > summary::-webkit-details-marker {
+.collection-custom summary::-webkit-details-marker,
+.collection-more-filters > summary::-webkit-details-marker {
   display: none;
 }
-.collection-custom > summary::before {
+.collection-custom summary::before,
+.collection-more-filters > summary::before {
   content: "";
   border-left: 0.3125rem solid currentColor;
   border-top: 0.3125rem solid transparent;
   border-bottom: 0.3125rem solid transparent;
-  transition: transform 120ms ease-out;
+  transition: transform 160ms ease-out;
 }
-.collection-custom[open] > summary::before {
+.collection-custom details[open]:not([data-closing]) > summary::before,
+.collection-more-filters[open]:not([data-closing]) > summary::before {
   transform: rotate(90deg);
 }
 .collection-custom form {
@@ -229,9 +276,8 @@
   flex-wrap: wrap;
   align-items: flex-end;
   gap: var(--space-3);
-  margin: var(--space-3) 0 0;
+  margin: 0;
   padding-top: var(--space-3);
-  border-top: 1px dashed var(--rule);
 }
 .collection-custom label {
   display: grid;
@@ -249,6 +295,10 @@
 }
 .collection-custom p {
   flex-basis: 100%;
+}
+.collection-custom .collection-archived {
+  align-items: center;
+  padding-top: 0;
 }
 
 /* One search bar and the filters beside it. */
@@ -274,6 +324,26 @@
 .collection-sort {
   flex: 0 1 11rem;
   min-width: 0;
+}
+/* Source and Sort, rarely changed, under More filters: on a row of their own when open. */
+.collection-more-filters {
+  flex: 1 1 100%;
+}
+.collection-more-filters:not([open]) {
+  margin-top: calc(-1 * var(--space-1));
+}
+.collection-more-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  padding-top: var(--space-2);
+}
+/* While the next results load. */
+.collection-results {
+  transition: opacity 160ms ease;
+}
+.collection[data-loading] .collection-results {
+  opacity: 0.55;
 }
 .collection-notes > * + * {
   margin-top: var(--space-1);
@@ -585,20 +655,6 @@
   gap: var(--space-2);
   font-weight: 700;
 }
-.collection-actions {
-  display: flex;
-  flex: 1 1 auto;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2) var(--space-4);
-  min-inline-size: 0;
-  font-size: var(--text-sm);
-}
-.collection-actions > label {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-}
 .collection-bulk-buttons {
   display: flex;
   flex-wrap: wrap;
@@ -651,30 +707,21 @@
 }
 
 @media (max-width: 40rem) {
-  .collection-library-main {
-    gap: var(--space-3);
-  }
-  .collection-picker {
-    flex: 1 1 100%;
-    min-width: 0;
-  }
-  .collection-picker select {
-    flex: 1;
-    min-width: 0;
-    max-width: none;
-  }
-  .collection-create {
-    margin-left: 0;
-  }
   .collection-filters {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
-  .collection-search {
-    grid-column: 1 / -1;
-  }
+  .collection-search,
+  .collection-more-filters,
   .collection-search-button {
     grid-column: 1 / -1;
+  }
+  .collection-more-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .collection-libraries .btn-small {
+    padding-inline: var(--space-2);
   }
   .collection-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -720,6 +767,14 @@
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .collection-libraries li,
+  .collection-results,
+  .collection-custom summary::before,
+  .collection-more-filters > summary::before {
+    transition: none;
+  }
+}
 @media (forced-colors: active) {
   .collection-row:has(.collection-check input:checked) {
     outline: 2px solid Highlight;

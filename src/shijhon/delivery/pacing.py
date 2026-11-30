@@ -25,9 +25,15 @@ a manifest read is counted at its add-on too once that is known (``AddonPace.cha
 an add-on named once is known by its ``id`` from then on (a changed configuration too).
 
 **The song being played goes first**. Requests waiting for a turn go by their urgency
-- the song being played, then a client's other requests (fetches ahead, probes, queued
-downloads), then Shijhon's own background work (warm-ahead, preparation), then the
-dashboard's checks - and within one urgency in the order they came. An idle add-on is asked
+- the song being played, then a client's other requests (searches, lookups, fetches
+ahead, probes, queued downloads), then a radio's lookups a client waits for, then
+Shijhon's own background work (warm-ahead, preparation), then the dashboard's checks - and
+within one urgency in the order they came. A radio's requests also leave half the burst
+(rounded down) to the others: one takes a turn only while that much is left after it
+(``Urgency.yields``), so a play or a search finds one at once unless the others used it
+up themselves (a burst of one keeps none). Work several requests wait for - one fetch
+they share, a cached lookup, a manifest read - is as urgent as the most urgent of them
+(``Joint``, ``shared``). An idle add-on is asked
 at once: a single play waits for nothing. A request already waiting becomes as urgent as
 the most urgent request for the same song (``Urgency.raise_to``): a play never waits behind
 its own warm-ahead.
@@ -58,10 +64,11 @@ import itertools
 import math
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import Any
 
 import anyio
 import httpx
@@ -70,9 +77,10 @@ from shijhon.delivery.netpolicy import USER_AGENT
 
 # Urgencies: the lower, the sooner.
 PLAY = 0  # the song being played: its lookups, its link, its audio, its seeks
-QUEUED = 1  # a client's other requests: fetches ahead, probes, queued downloads
-WARM = 2  # Shijhon's own background work: warm-ahead, preparation requests
-CHECK = 3  # the dashboard's manifest checks
+QUEUED = 1  # a client's other requests: searches, lookups, fetches ahead, probes, downloads
+RADIO = 2  # a radio's lookups a client waits for (views/radio.py): after its other requests
+WARM = 3  # Shijhon's own background work: warm-ahead, preparation requests
+CHECK = 4  # the dashboard's manifest checks
 
 REQUESTS = "waiting for the add-on's request limit"
 OPENINGS = "waiting for the add-on's audio limit"
@@ -157,8 +165,12 @@ class Urgency:
     client request (its lookups, its checks, its audio), so that it can be raised while
     they wait."""
 
-    def __init__(self, level: int = PLAY) -> None:
+    def __init__(self, level: int = PLAY, *, yields: bool = False) -> None:
         self.level = level
+        # Its requests leave half an add-on's burst to the others (a radio's): one takes a
+        # turn only while more than half the add-on's requests are to be had
+        # (``AddonPace._take``), so a play or a search always finds one at once.
+        self.yields = yields
         self._lines: list[_Line] = []  # where requests of it wait now (one entry each)
         # Urgencies that take this one's level into theirs (a DASH join's, while this
         # request waits for it): told when it changes.
@@ -177,6 +189,78 @@ class Urgency:
             line.changed()
         for follower in list(self.followers):
             follower.changed()
+
+
+class Joint(Urgency):
+    """The urgency of work several requests wait for (one fetch they share: a cached lookup,
+    a manifest read): that of the most urgent of them - its rank, and leaving half the
+    burst to others only while every one of them does (``yields``); a waiter's urgency
+    raised meanwhile is the work's at once. With none waiting, the last one's."""
+
+    def __init__(self) -> None:
+        self.waiting: list[Urgency] = []
+        super().__init__(QUEUED)
+
+    @property
+    def level(self) -> int:
+        return min((urgency.level for urgency in self.waiting), default=self._level)
+
+    @level.setter
+    def level(self, value: int) -> None:
+        self._level = value
+
+    @property
+    def yields(self) -> bool:
+        if not self.waiting:
+            return self._yields
+        return all(urgency.yields for urgency in self.waiting)
+
+    @yields.setter
+    def yields(self, value: bool) -> None:
+        self._yields = value
+
+    @contextmanager
+    def wanted(self, urgency: Urgency) -> Iterator[None]:
+        """``urgency``'s request waits for the work meanwhile."""
+        self.waiting.append(urgency)
+        urgency.followers.append(self)
+        self.changed()
+        try:
+            yield
+        finally:
+            urgency.followers.remove(self)
+            self.waiting.remove(urgency)
+            if not self.waiting:  # (still under way for nobody: as the last one asked)
+                self._level, self._yields = urgency.level, urgency.yields
+            self.changed()
+
+
+def shared[**P, R](call: Callable[P, Awaitable[R]]) -> Callable[P, Coroutine[Any, Any, R]]:
+    """``call`` - a single flight: callers with the same arguments share one fetch (a cached
+    lookup) - made at the urgency of the most urgent caller waiting for it (``Joint``): a
+    listener that asks for what a radio's lookup is fetching never waits at the radio's
+    rank. Its cache's ``cache_clear`` and ``cache_invalidate`` stay its own."""
+    joints: dict[Any, Joint] = {}
+
+    async def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        key = (args, tuple(sorted(kwargs.items())))
+        mine = _URGENCY.get() or Urgency()
+        joint = joints.get(key)
+        if joint is not None:
+            with joint.wanted(mine):
+                return await call(*args, **kwargs)
+        joint = joints[key] = Joint()
+        try:
+            with joint.wanted(mine), urgent(joint):
+                return await call(*args, **kwargs)
+        finally:
+            if joints.get(key) is joint:
+                del joints[key]
+
+    for name in ("cache_clear", "cache_invalidate", "cache_info"):
+        if hasattr(call, name):
+            setattr(run, name, getattr(call, name))
+    return run
 
 
 @dataclass
@@ -557,18 +641,21 @@ class AddonPace:
             self._tokens = min(float(self.burst), self._tokens + gained)
         self._filled_at = now
 
-    def _take(self) -> float | None:
+    def _take(self, urgency: Urgency | None = None) -> float | None:
         if (left := self.blocked) > 0:
             raise Blocked(left)
         if self.rate <= 0:
             self.sent += 1
             return None
         self._refill()
-        if self._tokens >= 1 - 1e-9:
+        # A request that yields takes a turn only while half the burst is left after it (a
+        # burst of one keeps none: such an add-on takes one request at a time, whoever's).
+        need = 1 + self.burst // 2 if urgency is not None and urgency.yields else 1
+        if self._tokens >= need - 1e-9:
             self._tokens = max(0.0, self._tokens - 1)
             self.sent += 1
             return None
-        return (1 - self._tokens) / self.rate
+        return (need - self._tokens) / self.rate
 
     def _take_opening(self, urgency: Urgency) -> float | None:
         if (left := self.audio_blocked) > 0:
@@ -586,12 +673,14 @@ class AddonPace:
         that was waiting when that began."""
         waits = _WAITS.get()
         if waits is None:
-            await self._requests.enter(_URGENCY.get() or Urgency(), self._take)
+            urgency = _URGENCY.get() or Urgency()
+            await self._requests.enter(urgency, lambda: self._take(urgency))
             return
         began = self.clock()
         waits._began(REQUESTS)
         try:
-            await self._requests.enter(_URGENCY.get() or Urgency(), self._take)
+            urgency = _URGENCY.get() or Urgency()
+            await self._requests.enter(urgency, lambda: self._take(urgency))
         except Blocked:
             waits._ended(self.clock() - began)
             raise
@@ -605,6 +694,32 @@ class AddonPace:
         if self.rate > 0:
             self._tokens -= 1
         self.sent += 1
+
+    @property
+    def opening_free(self) -> bool:
+        """Whether one of the add-on's audio openings is free at once, with nobody waiting
+        for one (for a request that is made only then: ``open_free``)."""
+        if self.audio_blocked > 0:
+            return False
+        return self.openings <= 0 or (self._opening < self.openings and not len(self._audio))
+
+    def open_free(self) -> Callable[[], None] | None:
+        """An audio opening for a request that never waits for one, and never passes the
+        add-on's cap (as the song being played does): taken when one is free at once with
+        nobody waiting, else None. What ends it, as ``open``."""
+        if not self.opening_free:
+            return None
+        self._opening += 1
+        over = False
+
+        def ended() -> None:
+            nonlocal over
+            if not over:
+                over = True
+                self._opening -= 1
+                self._audio.changed()
+
+        return ended
 
     async def open(self) -> Callable[[], None]:
         """One audio request's opening: waits for one of the add-on's openings at once

@@ -163,7 +163,7 @@
       info.append(title, detail);
       const state = document.createElement('div'); state.className = 'music-import-file-state';
       const shownState = item.state === 'joined' ? (item.copy_state || 'eligible') : item.state;
-      state.textContent = status.state === 'cancelled' && ['placing', 'placed'].includes(shownState)
+      state.textContent = status.state === 'canceled' && ['placing', 'placed'].includes(shownState)
         ? 'Original retained' : states[shownState] || 'Waiting';
       for (const line of describeMatch(item)) {
         const note = document.createElement('small'); note.textContent = line; state.append(note);
@@ -236,19 +236,19 @@
     const importing = ['approved','publishing'].includes(state);
     const checking = state === 'checking';
     const checked = status.checked_files ?? (status.eligible_files + status.rejected_files + status.excluded_files);
-    const complete = state === 'done', cancelled = state === 'cancelled';
+    const complete = state === 'done', canceled = state === 'canceled';
     const uploadStage = ['declaring','uploading'].includes(state);
-    el('stage').textContent = ({declaring:'Preparing upload', uploading:'Upload your music', checking:'Checking files…', review:'Review your import', approved:'Importing your music', publishing:'Making imported songs available…', paused:'Import paused', done:'Import complete', cancelled:'Import stopped'})[state] || 'Import progress';
+    el('stage').textContent = ({declaring:'Preparing upload', uploading:'Upload your music', checking:'Checking files…', review:'Review your import', approved:'Importing your music', publishing:'Making imported songs available…', paused:'Import paused', done:'Import complete', canceled:'Import stopped'})[state] || 'Import progress';
     el('stage-count').textContent = `${count(status.total_files)} ${word(status.total_files, 'file')} · ${bytes(status.total_bytes)}`;
     el('import-summary').textContent = checking
       ? `${count(checked)} of ${count(status.total_files)} ${word(status.total_files, 'file')} checked`
       : state === 'review'
       ? `${count(status.eligible_files)} ${word(status.eligible_files, 'song')} to add · ${count(status.linked_files)} already in the library${status.low_quality_files ? ` · ${count(status.low_quality_files)} from the catalog instead (below your lowest quality)` : ''} · ${count(status.rejected_files)} cannot be imported · ${count(status.excluded_files + status.duplicate_files + status.held_files + (status.unchecked_files || 0))} skipped`
-      : complete || cancelled
+      : complete || canceled
         ? `${count(status.complete_files)} ${word(status.complete_files, 'song')} imported${status.linked_files ? ` · ${count(status.linked_files)} already in the library` : ''}${status.low_quality_files ? ` · ${count(status.low_quality_files)} from the catalog instead` : ''}${status.skipped_files ? ` · ${count(status.skipped_files)} not added` : ''}`
         : importing ? `${count(status.complete_files)} ${word(status.complete_files, 'song')} imported of ${count(status.eligible_files)} approved`
           : `${count(status.received_files)} of ${count(status.total_files)} ${word(status.total_files, 'file')} received`;
-    el('import-helper').textContent = cancelled
+    el('import-helper').textContent = canceled
       ? 'Importing has stopped. Uploaded files that were not added are deleted and their space is freed after cleanup. Stop keeps files already published, including those awaiting indexing. Use Review removal below to change their availability.'
       : complete ? (status.linked_files || status.skipped_files
         ? 'Your imported music is in Original imported library and All, songs that were already in the library included. Show "Music the library already had" to see what was not added again, what joined the library\'s albums, and why.'
@@ -268,11 +268,11 @@
     el('resume').hidden = state !== 'paused';
     el('reselect').hidden = !uploadStage || busy || (state !== 'declaring' && status.received_files >= status.total_files);
     el('upload').textContent = jobId ? 'Continue upload' : 'Upload for review';
-    el('stop').hidden = complete || cancelled;
+    el('stop').hidden = complete || canceled;
     el('stop').textContent = importing || state === 'paused' || status.complete_files ? 'Stop import' : 'Discard upload';
     el('open-original').hidden = !(status.complete_files || status.linked_done_files);
     el('open-all').hidden = !(status.complete_files || status.linked_done_files);
-    el('import-more').hidden = !complete && !cancelled;
+    el('import-more').hidden = !complete && !canceled;
     const progress = el('import-progress');
     progress.hidden = !importing && !checking;
     if (checking) { progress.max = status.total_files || 1; progress.value = checked; }

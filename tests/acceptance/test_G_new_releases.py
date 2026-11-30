@@ -370,14 +370,56 @@ def test_the_xml_answer_is_valid_and_holds_the_same_data(client: SubsonicClient)
     assert [a.get("id") for a in ET.fromstring(first.content).iter(NS + "album")][:3] == NEW  # noqa: S314
 
 
+def test_the_folder_list_leads_with_the_same_releases(scene: Scene, client: SubsonicClient) -> None:
+    """``getAlbumList``: the same list in the folder form - the releases as directory
+    entries, paged and counted as in ``getAlbumList2``."""
+    before = len(scene.replay.log)
+    asked = {"type": "newest", "size": 500}
+    own = scene.navidrome().ok("getAlbumList", asked)["albumList"]["album"]
+    listed = client.ok("getAlbumList", asked)["albumList"]["album"]
+    assert ids(listed) == ids(newest(client, size=500))
+    assert listed[len(NEW) :] == own  # Navidrome's entries, as they are
+    assert len(scene.replay.log) == before
+    by_id = {a["id"]: a for a in newest(client, size=500)}
+    for child in listed[: len(NEW)]:
+        album = by_id[child["id"]]
+        assert child["isDir"] is True and child["mediaType"] == "album"
+        assert set(own[0]) - {"starred", "playCount", "played", "userRating", "coverArt"} <= set(
+            child
+        )
+        assert (child["title"], child["parent"], child["songCount"], child["created"]) == (
+            album["name"],
+            album["artistId"],
+            album["songCount"],
+            album["created"],
+        )
+    whole = ids(listed)
+    for size in (1, 2):
+        paged: list[str] = []
+        for offset in range(0, len(whole) + size, size):
+            page = client.ok("getAlbumList", {"type": "newest", "size": size, "offset": offset})
+            paged += ids(page["albumList"].get("album", []))
+        assert paged == whole, size
+    total = client.request("getAlbumList", {"type": "newest", "size": 1})
+    native = scene.navidrome().request("getAlbumList", {"type": "newest", "size": 1})
+    assert int(total.headers["x-total-count"]) == int(native.headers["x-total-count"]) + len(NEW)
+    as_json = client.request("getAlbumList", asked, fmt="json").json()["subsonic-response"]
+    as_xml = client.request("getAlbumList", asked, fmt="xml")
+    assert xsd.valid(as_xml.content)
+    root = ET.fromstring(as_xml.content)  # noqa: S314 - test data
+    assert same_data(as_json, root, "getAlbumList") == []
+    opened = client.ok("getMusicDirectory", {"id": NEW[0]})["directory"]
+    assert opened["id"] == NEW[0] and len(opened["child"]) == opened["songCount"] == 13
+
+
 def test_other_lists_formats_and_accounts_get_navidromes_answer(
     scene: Scene, client: SubsonicClient
 ) -> None:
     for kind in ("alphabeticalByName", "recent", "frequent", "random", "starred"):
         listed = client.ok("getAlbumList2", {"type": kind, "size": 50})["albumList2"]
         assert catalog_ids(listed.get("album", [])) == [], kind
-    folders = client.ok("getAlbumList", {"type": "newest"})["albumList"].get("album", [])
-    assert catalog_ids(folders) == []
+    folders = client.ok("getAlbumList", {"type": "alphabeticalByName"})["albumList"]
+    assert catalog_ids(folders.get("album", [])) == []
     jsonp = client.request(
         "getAlbumList2", {"type": "newest", "f": "jsonp", "callback": "cb"}, fmt="xml"
     )

@@ -1,17 +1,17 @@
-"""Suite I (continued) - the paced pass over the whole library, its dry run, the review
-list's actions and a switch to another catalog, against a real
-Navidrome with the demo catalog's records replayed.
+"""Suite I (continued) - the background check: a paced pass over the whole library, and a
+switch to another catalog, against a real Navidrome with the demo catalog's records
+replayed.
 
-The dry run records what the pass would do and writes nothing; switched on, the pass
-follows those plans without asking the catalog again. Its catalog requests keep their
-pace, and it waits while the catalog rests. The owner can fill an album on the review list
-from a release of their choice (only one that has every owned track), keep it as it is, or
-have it matched again. Filled albums are reused after a switch to another catalog, never
+The check matches every album and writes nothing: an album a release completes is kept
+shown complete with its plan, which a view and the album's first use follow without asking
+the catalog again. Its catalog requests keep their pace, and it waits while the catalog
+rests. A plan whose owned songs changed since is matched again when the album is viewed,
+never by the check. Filled albums are reused after a switch to another catalog, never
 refilled.
 
 Each test uses albums of its own and does not depend on the others' order (pytest-xdist
-may split the module); a pass run by one test also looks at the others' albums, so tests
-assert on their own albums only.
+may split the module); a run of the check by one test also looks at the others' albums, so
+tests assert on their own albums only.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from typing import Any
 import pytest
 
 from shijhon.catalog.paced import PacedCatalog
-from shijhon.fill.fills import ChoiceRefused, Decision, Fills
+from shijhon.fill.fills import Decision, Fills
 from shijhon.fill.library_pass import LibraryPass
 from shijhon.fill.report import report
 from shijhon.matching.matcher import Matcher
@@ -35,7 +35,7 @@ from tests.harness.fake_addon import FakeTrack
 from tests.harness.library import Album, Track, write_album
 from tests.harness.replay import Replay
 
-# The dry run and the pass.
+# What the check finds.
 REMASTERED = Album(
     "Neve Ashdown",
     "Northern Letters (Remastered)",
@@ -52,28 +52,19 @@ WHOLE = Album(
     "Tag Keeper", "Whole Record", (Track("One", 1), Track("Two", 2)), track_total=2, disc_total=1
 )
 UNKNOWN = Album("Nobody Known", "Unheard Album", (Track("Only", 1),))
-PASSED = [REMASTERED, SOUNDTRACK, WHOLE, UNKNOWN]
+CHECKED = [REMASTERED, SOUNDTRACK, WHOLE, UNKNOWN]
 # The pace and the rest.
 PACED = [Album(f"Pacer {n}", f"Paced Album {n}", (Track("Only", 1),)) for n in range(3)]
 RESTED = Album("Rest Taker", "Rested Album", (Track("Only", 1),))
-CHANGED = Album("Retagger", "Changed Album", (Track("Only", 1),))
-# The review list: the recording is on two catalog albums, neither with this title.
-REVIEWED = [
-    Album(
-        "Esme Ashdown",
-        title,
-        (Track("NORTHERN.", 14, seconds=118, isrc="ZZ-SHJ-00-00059"),),
-        recording_date="2010",
-    )
-    for title in ("Northern Hits", "Northern Hits Two")
-]
-KEPT = Album("Keeper Artist", "Kept Album", (Track("Only", 1),))
+# A plan whose album changed since: one song of a 13-track album.
+CHANGED = Album("Oren Garrow", "Iron Wolves", (Track("Distant Towers", 1, seconds=274),),
+                recording_date="2006")  # fmt: skip
 # The catalog switch.
 SWITCHED = Album(
     "Esme Ashdown", "CRIMSON.", (Track("NORTHERN.", 1, seconds=118),), recording_date="2010"
 )
 UNMATCHED = Album("Nobody Else", "Another Unheard Album", (Track("Only", 1),))
-ALBUMS = [*PASSED, *PACED, RESTED, CHANGED, *REVIEWED, KEPT, SWITCHED, UNMATCHED]
+ALBUMS = [*CHECKED, *PACED, RESTED, CHANGED, SWITCHED, UNMATCHED]
 
 
 @pytest.fixture(scope="module")
@@ -82,6 +73,8 @@ def replay() -> Replay:
     replay.aliases["neve ashdown northern letters (remastered)"] = "tender rivers"
     replay.aliases[f"uma okafor {SOUNDTRACK.title.lower()}"] = "restless voices"
     replay.aliases["esme ashdown crimson."] = "bright canyon"
+    for key in ("oren garrow", "oren garrow iron wolves"):
+        replay.aliases[key] = "crimson towers"
     return replay
 
 
@@ -99,12 +92,11 @@ def world(
         "enabled": True,
         "open_budget_seconds": 15,
         "background_pause_seconds": 0,
-        "auto_min_songs": 1,  # the mechanics, for every album (the policy: test_I_policy.py)
-        "library_pass": "off",  # run by hand below
+        "pass_start_seconds": 3600,  # run by hand below
         "pass_requests_per_second": 50,
     }
     with delivery_world(
-        nd, tmp_path_factory.mktemp("pass"), catalog=replay.catalog(), fill=fill
+        nd, tmp_path_factory.mktemp("check"), catalog=replay.catalog(), fill=fill
     ) as w:
         prepare_collection(nd, w.server)
         yield w
@@ -127,7 +119,7 @@ def row(world: DeliveryWorld, album: Album) -> dict[str, Any] | None:
 
     async def read() -> dict[str, Any] | None:
         found = await world.services.store.fetchone(
-            "SELECT outcome, planned, release_ref, reason FROM album_matches"
+            "SELECT outcome, release_ref, reason, plan FROM album_matches"
             " WHERE album_id = ? AND scope = 'demo.xx'",
             [ident],
         )
@@ -141,55 +133,23 @@ def songs(world: DeliveryWorld, album: Album) -> int:
     return int(answer["album"]["songCount"])
 
 
-def run_pass(world: DeliveryWorld, mode: str) -> None:
+def run_check(world: DeliveryWorld) -> None:
     _, library_pass = services(world)
-    library_pass.mode = mode  # type: ignore[assignment]
 
     async def run() -> None:
         assert await library_pass.run_once() is not None
 
-    try:
-        world.server.call(run)
-    finally:
-        library_pass.mode = "off"
+    world.server.call(run)
 
 
-def rematch(world: DeliveryWorld, album: Album) -> None:
-    fills, _ = services(world)
+def forget(world: DeliveryWorld, album: Album) -> None:
+    """The album's match forgotten (whatever another test left): matched anew."""
     ident = album_id(world, album.title)
 
-    async def forget() -> None:
-        await fills.rematch(ident)
+    async def delete() -> None:
+        await world.services.store.execute("DELETE FROM album_matches WHERE album_id = ?", [ident])
 
-    world.server.call(forget)
-
-
-def forget_albums(world: DeliveryWorld) -> None:
-    """The album answers kept are dropped: the next one is the record as it is now."""
-    catalog = world.services.catalog
-
-    async def clear() -> None:
-        catalog.album.cache_clear()  # type: ignore[union-attr]
-
-    world.server.call(clear)
-
-
-def choose(world: DeliveryWorld, ident: str, release: str) -> Decision:
-    fills, _ = services(world)
-
-    async def chosen() -> Decision:
-        return await fills.choose(ident, release)
-
-    return world.server.call(chosen)
-
-
-def keep(world: DeliveryWorld, ident: str) -> None:
-    fills, _ = services(world)
-
-    async def kept() -> None:
-        await fills.keep(ident)
-
-    world.server.call(kept)
+    world.server.call(delete)
 
 
 def paced_requests(world: DeliveryWorld) -> int:
@@ -198,55 +158,54 @@ def paced_requests(world: DeliveryWorld) -> int:
     return catalog.requests
 
 
-def test_the_dry_run_lists_what_the_pass_would_do_and_the_pass_follows_it(
+def test_the_check_matches_every_album_and_writes_nothing(
     world: DeliveryWorld, replay: Replay
 ) -> None:
     files = world.placeholder_files()
-    run_pass(world, "dry_run")
+    run_check(world)
     assert world.placeholder_files() == files  # nothing written
-    assert [songs(world, a) for a in PASSED] == [2, 1, 2, 1]
+    assert [songs(world, a) for a in CHECKED] == [2, 1, 2, 1]
     expected = {
-        REMASTERED.title: ("filled", "demo:900000021"),
-        SOUNDTRACK.title: ("filled", "demo:900000182"),
+        REMASTERED.title: ("deferred", "demo:900000021"),
+        SOUNDTRACK.title: ("deferred", "demo:900000182"),
         WHOLE.title: ("complete", None),
         UNKNOWN.title: ("none", None),
     }
-    for album in PASSED:
+    for album in CHECKED:
         found = row(world, album)
-        assert found is not None and found["planned"] == 1, album.title
+        assert found is not None, album.title
         assert (found["outcome"], found["release_ref"]) == expected[album.title], album.title
-    listed = report(world.app.settings.database_path)
-    assert "Would fill (dry run):" in listed
-    assert (
-        "Neve Ashdown - Northern Letters (Remastered): 15 of 17 tracks to add"
-        " from demo:900000021" in listed
-    )
+        assert bool(found["plan"]) == (found["outcome"] == "deferred"), album.title
+    listed = report(world.app.settings.database_path, everything=True)
+    assert "Completed, nothing added yet:" in listed
+    assert "Neve Ashdown - Northern Letters (Remastered): from demo:900000021" in listed
     before = paced_requests(world), replay.api_requests
-    run_pass(world, "dry_run")  # planned once: nothing asked again
+    run_check(world)  # matched once: nothing asked again
     assert (paced_requests(world), replay.api_requests) == before
+    # A view shows the album complete from its plan, without asking the catalog.
+    viewer = world.client(client="check-viewer")
+    album = viewer.ok("getAlbum", {"id": album_id(world, REMASTERED.title)})["album"]
+    assert album["songCount"] == 17 and replay.api_requests == before[1]
+    # Its first use fills it from the plan (the only request: the song's own lookup).
+    track = next(s for s in album["song"] if s["id"].startswith("sh.tr."))
+    viewer.ok("star", {"id": track["id"]})
+    assert songs(world, REMASTERED) == 17 and replay.api_requests - before[1] <= 1
+    assert (row(world, REMASTERED) or {}).get("outcome") == "filled"
+    assert [songs(world, a) for a in CHECKED[1:]] == [1, 2, 1]
 
-    # Switched on: the plans are followed without asking the catalog again.
-    run_pass(world, "on")
-    assert (paced_requests(world), replay.api_requests) == before
-    for album in PASSED:
-        found = row(world, album)
-        assert found is not None and found["planned"] == 0, album.title
-        assert (found["outcome"], found["release_ref"]) == expected[album.title], album.title
-    assert [songs(world, a) for a in PASSED] == [17, 19, 2, 1]
 
-
-def test_the_pass_keeps_its_pace(world: DeliveryWorld, replay: Replay) -> None:
+def test_the_check_keeps_its_pace(world: DeliveryWorld, replay: Replay) -> None:
     _, library_pass = services(world)
     wired = library_pass.matcher.catalog  # the application's own: its setting's pace
     assert isinstance(wired, PacedCatalog) and wired.per_second == 50
     for album in PACED:
-        rematch(world, album)
+        forget(world, album)
     catalog = world.services.catalog
     assert catalog is not None
     library_pass.matcher = Matcher(PacedCatalog(catalog, 4.0))
     start = len(replay.times)
     try:
-        run_pass(world, "dry_run")
+        run_check(world)
     finally:
         library_pass.matcher = Matcher(wired)
     times = replay.times[start:]
@@ -257,28 +216,27 @@ def test_the_pass_keeps_its_pace(world: DeliveryWorld, replay: Replay) -> None:
         assert (row(world, album) or {}).get("outcome") == "none"
 
 
-def test_the_pass_waits_while_the_catalog_rests(world: DeliveryWorld, replay: Replay) -> None:
+def test_the_check_waits_while_the_catalog_rests(world: DeliveryWorld, replay: Replay) -> None:
     fills, _ = services(world)
-    rematch(world, RESTED)
+    forget(world, RESTED)
     start = len(replay.times)
     began = time.monotonic()
     fills.resting_until = fills.clock() + 1.0  # an open's catalog failure a moment ago
-    run_pass(world, "dry_run")
+    run_check(world)
     assert (row(world, RESTED) or {}).get("outcome") == "none"  # matched, not skipped
     assert replay.times[start:] and replay.times[start] - began >= 0.9
 
 
-def test_a_plan_for_an_album_that_changed_is_not_followed(
+def test_a_plan_for_an_album_that_changed_is_matched_again_when_viewed(
     world: DeliveryWorld, replay: Replay
 ) -> None:
     """A plan remembers the owned songs it was made from (IDs, positions, titles, lengths,
-    totals); after a retag the album is matched again when the plan is acted on (here the
-    pass's own step, as with the pass on; a view, in JSON or XML, leaves a plan with nothing
-    to add to the pass)."""
+    totals); after a retag it is not followed: the check leaves an album shown complete
+    alone, and a view matches it again."""
     ident = album_id(world, CHANGED.title)
-    rematch(world, CHANGED)
-    run_pass(world, "dry_run")
-    assert (row(world, CHANGED) or {}).get("planned") == 1
+    forget(world, CHANGED)
+    run_check(world)
+    assert (row(world, CHANGED) or {}).get("outcome") == "deferred"
 
     async def retagged() -> None:  # as if its track number had been changed since
         found = await world.services.store.fetchone(
@@ -292,102 +250,27 @@ def test_a_plan_for_an_album_that_changed_is_not_followed(
         )
 
     world.server.call(retagged)
+    fills, _ = services(world)
+    assert not world.server.call(lambda: fills.due(ident))  # the check leaves it alone
     before = replay.api_requests
     viewer = world.client(client="retagger")
-    viewer.ok("getAlbum", {"id": ident})  # nothing to show, the plan left alone
-    assert viewer.request("getAlbum", {"id": ident}, fmt="xml").status_code == 200
-    assert replay.api_requests == before and (row(world, CHANGED) or {}).get("planned") == 1
-    fills, _ = services(world)
-
-    async def pass_step() -> None:
-        await fills.fill(ident, auto=True)
-
-    world.server.call(pass_step)
-    assert replay.api_requests > before  # matched again, not the plan
-    assert row(world, CHANGED) == {
-        "outcome": "none",
-        "planned": 0,
-        "release_ref": None,
-        "reason": row(world, CHANGED)["reason"],  # type: ignore[index]
-    }
-
-
-def test_the_review_list(world: DeliveryWorld, replay: Replay) -> None:
-    first, second = (album_id(world, a.title) for a in REVIEWED)
-    for index, ident in enumerate((first, second)):  # one client each: not back to back
-        world.client(client=f"reviewer-{index}").ok("getAlbum", {"id": ident})
-    for album in REVIEWED:
-        found = row(world, album)
-        assert found is not None and found["outcome"] == "review", album.title
-        assert "other titles" in found["reason"]
-    for ident, release, why in (
-        (first, "demo:900000021", "an owned track is not on this release"),
-        (first, "other:900000101", "another catalog"),
-        (first, "demo:999999999", "no such release"),
-        (album_id(world, WHOLE.title), "demo:900000101", "track totals"),
-    ):
-        with pytest.raises(ChoiceRefused, match=why):
-            choose(world, ident, release)
-    # Chosen or not: never from a release whose track list could not be read in full, nor
-    # from one without track numbers of its own (they are its list's order) when the owned
-    # files are numbered differently.
-    record = replay.by_path["albums/900000101"]["body"]
-    last = record["tracks"][13]
-    for change, why in (
-        ({"incomplete": True}, "track list of this release is incomplete"),
-        ({"numbered": False}, "without numbers"),
-    ):
-        forget_albums(world)
-        record.update(change)
-        last["number"] = 15 if "numbered" in change else 14  # (the owned track is number 14)
-        try:
-            with pytest.raises(ChoiceRefused, match=why):
-                choose(world, first, "demo:900000101")
-        finally:
-            for key in change:
-                del record[key]
-            last["number"] = 14
-            forget_albums(world)
-    assert songs(world, REVIEWED[0]) == 1  # nothing was added
-    decision = choose(world, first, "demo:900000101")
-    assert decision.outcome == "filled"
-    assert songs(world, REVIEWED[0]) == 14
-    assert row(world, REVIEWED[0]) == {
-        "outcome": "filled",
-        "planned": 0,
-        "release_ref": "demo:900000101",
-        "reason": "chosen from the review list",
-    }
-    with pytest.raises(ChoiceRefused, match="already filled"):
-        choose(world, first, "demo:900000101")
-    with pytest.raises(ChoiceRefused, match="already filled"):
-        keep(world, first)
-    with pytest.raises(ChoiceRefused, match="in the library as another album"):
-        choose(world, second, "demo:900000101")
-
-    # Kept as it is: an album never matched is then not matched when opened.
-    kept = album_id(world, KEPT.title)
-    rematch(world, KEPT)
-    keep(world, kept)
-    before = replay.api_requests
-    world.client(client="keeper").ok("getAlbum", {"id": kept})
-    assert replay.api_requests == before
-    assert (row(world, KEPT) or {}).get("outcome") == "kept"
-    # Matched again on request.
-    rematch(world, REVIEWED[1])
-    world.client(client="reviewer-3").ok("getAlbum", {"id": second})
+    assert viewer.ok("getAlbum", {"id": ident})["album"]["songCount"] == 13  # matched again
     assert replay.api_requests > before
-    assert (row(world, REVIEWED[1]) or {}).get("outcome") == "review"
-    assert songs(world, REVIEWED[1]) == 1
+    found = row(world, CHANGED) or {}
+    assert (found["outcome"], found["release_ref"]) == ("deferred", "demo:900000296")
+    assert json.loads(found["plan"])["owned"][0][2] == 1  # the album as it is now
+    assert viewer.request("getAlbum", {"id": ident}, fmt="xml").status_code == 200
+    assert songs(world, CHANGED) == 1  # nothing written
 
 
 def test_a_catalog_switch_reuses_filled_albums(world: DeliveryWorld, replay: Replay) -> None:
     filled, unmatched = album_id(world, SWITCHED.title), album_id(world, UNMATCHED.title)
-    world.client(client="switch-1").ok("getAlbum", {"id": filled})  # filled, if not yet
+    viewer = world.client(client="switch-1")
+    album = viewer.ok("getAlbum", {"id": filled})["album"]
+    if songs(world, SWITCHED) != 14:  # (else: another test filled it)
+        track = next(s for s in album["song"] if s["id"].startswith("sh.tr."))
+        viewer.ok("star", {"id": track["id"]})  # its first use fills it
     world.client(client="switch-2").ok("getAlbum", {"id": unmatched})
-    deadline = time.monotonic() + 20  # the view's fill runs in the background
-    while songs(world, SWITCHED) != 14 and time.monotonic() < deadline:
-        time.sleep(0.1)
     assert songs(world, SWITCHED) == 14
     placeholders = world.placeholder_rows()
     catalog = world.services.catalog
@@ -426,12 +309,12 @@ def test_a_catalog_switch_reuses_filled_albums(world: DeliveryWorld, replay: Rep
         audio = world.audio("switch")
         addon.add(FakeTrack(isrc=isrc, audio=audio))
         answer = world.client().request("stream", {"id": song})
-        assert answer.status_code == 200 and answer.content == audio.read_bytes()
+        assert answer.status_code == 200 and answer.content == world.final_form(song, audio)
     finally:
         world.clear_sources()
 
 
-def test_the_pass_says_when_it_is_running(world: DeliveryWorld) -> None:
+def test_the_check_says_when_it_is_running(world: DeliveryWorld) -> None:
     """The dashboard reads it (a run's progress alone cannot tell a stopped run)."""
     fills, library_pass = services(world)
     seen: list[bool] = []
@@ -444,7 +327,7 @@ def test_the_pass_says_when_it_is_running(world: DeliveryWorld) -> None:
     fills.due = watching  # type: ignore[method-assign]
     try:
         assert not library_pass.running
-        run_pass(world, "dry_run")
+        run_check(world)
     finally:
         fills.__dict__.pop("due", None)
     assert seen and all(seen) and not library_pass.running

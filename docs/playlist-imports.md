@@ -100,8 +100,8 @@ check say "Not found yet: add-on … did not answer. Recheck later." **Recheck**
 
 Publishing adds the matched add-on album to your library from that add-on's catalog, so
 the add-on must still be enabled then. An album found this way is added as a separate
-album. It does not fill an album you partly own. Songs from a slow add-on can take a while
-to start; prepare the published playlist's audio on the
+album. It does not complete an album you partly own. Songs from a slow add-on can take a
+while to start; prepare the published playlist's audio on the
 [Downloads](playlists.md#prepare-a-playlists-audio) page to have it ready ahead of time.
 The [detailed rules](reference/playlists.md#add-on-catalogs) cover the add-ons' limits and
 time.
@@ -114,8 +114,8 @@ and `import_max_bytes`.
 
 **Match entries for review** creates a private review, even when every entry matches. It
 adds nothing to the library and creates no playlist yet. Matching a long list takes a
-while: **Reload progress** shows how many entries were checked, and later how many were
-prepared, written and verified. If matching was interrupted, **Retry entries not found**
+while: the import's page updates by itself and shows how many entries were checked, and
+later how many were prepared, written and verified. If matching was interrupted, **Retry entries not found**
 continues it.
 
 The review shows each entry as pending, matched, unresolved or ambiguous, with the exact

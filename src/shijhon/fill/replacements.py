@@ -1,24 +1,28 @@
-"""The record of a filled album filled from another release (``Fills.change``), and what
-it is for: uses of the old release's song IDs, and finishing a replacement that stopped.
+"""The IDs of songs an administrator's decision took out of a completed album, and the
+replacements left unfinished from before edition changes stopped writing.
 
-The old release's songs go in one transaction with the album's new plan and this record
-(``release_replacements``, ``replaced_songs``); Navidrome keeps each song as a missing one
-and apps may still hold its ID. The guard is for the requests that record a use on a song
-(``USES``: a favorite, a rating, a play report, a playlist or queue entry, a bookmark, a
-share - in JSON, XML or JSONP, by GET or as a form), and only for those: every other
-request - a stream, a download, a transcode, the jukebox, a favorite or rating taken back,
-a view - is Navidrome's to answer, with its own errors and validation; none of them
+**Retired IDs.** Change edition and Don't complete take an album's unused added songs out
+in one transaction with the album's new match and this record (``replaced_songs``): the
+old songs' IDs - and those of releases the cleanup took out of the album before, whose
+records go with them (``PlaceholderEngine.retire_records``). Navidrome keeps each song as a
+missing one and apps may still hold its ID. The guard is for the requests that record a
+use on a song (``USES``: a favorite, a rating, a play report, a playlist or queue entry, a
+bookmark, a share - in JSON, XML or JSONP, by GET or as a form), and only for those: every
+other request - a stream, a download, a transcode, the jukebox, a favorite or rating taken
+back, a view - is Navidrome's to answer, with its own errors and validation; none of them
 records anything for a song that is gone. For a request that names a recorded ID:
 
 - an ID that is a song again goes on at once, as that song - Navidrome gives the chosen
-  release's song the old one's ID where both have it under the same number and title;
-- while the replacement is under way in this process, or unfinished (a stop, a fill that
-  failed: the request starts its fill, the album's next use), the request waits for it,
-  at most ``wait_seconds`` - the replacement goes on by itself after that;
+  release's song the old one's ID where both have it under the same number and title,
+  once that song is added (on the album's next use);
+- while the removal is under way in this process, or a replacement from before is
+  unfinished (the request starts its fill), the request waits for it, at most
+  ``wait_seconds``;
 - then an ID that no song has is answered with the API's "not found", and one whose
-  album is still not filled - or that Navidrome could not be asked about - with an error
-  to try again later. Neither is forwarded: Navidrome would record the use on a missing
-  song.
+  album is still not filled from an unfinished replacement - or that Navidrome could not
+  be asked about - with an error to try again later. Neither is forwarded: Navidrome
+  would record the use on a missing song. A retired ID is never a use of the album's new
+  edition: nothing is added for it.
 
 An account without a library grant is the exception: its requests are Navidrome's, not
 looked at here, as everywhere in the proxy.
@@ -28,9 +32,13 @@ good (``Scanner.PurgeMissing`` is "never"), so a use forwarded a year later woul
 one just the same, and a row is a few bytes. A use made at Navidrome itself, not through
 Shijhon, is not seen.
 
-A replacement left unfinished is finished by Shijhon: at its next start, and after a
-failed attempt - whatever failed in it - a few times more (``RETRY_SECONDS``); when that
-keeps failing, the album stays a plan filled on its next use.
+**Unfinished replacements from before.** Edition changes used to fill the album from the
+chosen release at once; one a stop or a failed fill left unfinished
+(``release_replacements``, written by earlier versions only) is finished by Shijhon: at
+its next start, and after a failed attempt - whatever failed in it - a few times more
+(``RETRY_SECONDS``); when that keeps failing, the album stays a plan filled on its next
+use. Edition changes now write no such record: the chosen release's songs are added on
+the album's next use.
 """
 
 from __future__ import annotations
@@ -38,7 +46,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -137,9 +145,11 @@ class Replacements:
         self._songs: dict[str, str] | None = None  # a replaced song's ID -> its album
         self._open: set[str] = set()  # albums whose replacement is unfinished
         # Albums whose replacement (or its fill) is under way in this process, and the
-        # song IDs it is taking out, known before its record is written.
+        # song IDs it is taking out, known before its record is written; and the release
+        # each is taking out (whose songs the engine marks as it takes them out).
         self._under_way: dict[str, anyio.Event] = {}
         self._going: dict[str, str] = {}
+        self._taking: dict[str, str] = {}
 
     # --- the record -------------------------------------------------------------------------
 
@@ -157,53 +167,70 @@ class Replacements:
         return self._songs
 
     @asynccontextmanager
-    async def under_way(self, album_id: str, songs: Iterable[str] = ()) -> AsyncIterator[None]:
+    async def under_way(
+        self, album_id: str, songs: Iterable[str] = (), *, ref: str | None = None
+    ) -> AsyncIterator[Callable[[Iterable[str]], None]]:
         """A replacement of the album, or the fill that finishes one, runs in this process:
         uses of the old release's ``songs`` and of the album's replaced songs wait for
-        its end, whatever that is."""
+        its end, whatever that is. With the old release's ``ref``, so do uses of every
+        song the engine takes out of it meanwhile (``PlaceholderEngine.removing_song``,
+        from under the release's lock: also one a track list's reading added after
+        ``songs`` were read). It gives a function that adds songs to those waited for,
+        until the end (the songs the removal's transaction retires: once the engine no
+        longer marks them, and before their record is read here)."""
         await self._loaded()
         done = self._under_way[album_id] = anyio.Event()
         going = list(songs)
         self._going.update(dict.fromkeys(going, album_id))
+        if ref is not None:
+            self._taking[ref] = album_id
+
+        def add(more: Iterable[str]) -> None:
+            for song in more:
+                if song not in self._going:
+                    self._going[song] = album_id
+                    going.append(song)
+
         try:
-            yield
+            yield add
         finally:
             for song in going:
                 self._going.pop(song, None)
+            if ref is not None and self._taking.get(ref) == album_id:
+                del self._taking[ref]
             if self._under_way.get(album_id) is done:
                 del self._under_way[album_id]
             done.set()
 
-    async def record(
-        self,
-        conn: aiosqlite.Connection,
-        album_id: str,
-        scope: str,
-        old_ref: str,
-        new_ref: str,
-        songs: Iterable[str],
-        *,
-        unfinished: bool,
+    def _pending(self, song_id: str) -> str | None:
+        """The album whose replacement under way here is taking the song out, if one is:
+        named before it began, added since, or being taken out by the engine from the
+        release it replaces."""
+        album = self._going.get(song_id)
+        if album is None and self._taking:
+            ref = self.engine.removing_song(song_id)
+            album = self._taking.get(ref) if ref is not None else None
+        return album
+
+    async def retire(
+        self, conn: aiosqlite.Connection, album_id: str, songs: Mapping[str, Iterable[str]]
     ) -> None:
-        """Statements for the transaction that takes the old release's songs out: their
-        IDs, and - unless the chosen release adds nothing, so the album is done with that
-        transaction - the replacement to finish."""
+        """Statements for the transaction that takes an album's added songs out for an
+        administrator's decision (another edition, Don't complete): their IDs, by the
+        release they were of. A use of one is answered "not found" from then on, unless a
+        song has that ID again. A replacement of the album left unfinished from before
+        (``release_replacements``) is decided otherwise by it: nothing is left to finish."""
         now = self.clock()
         await conn.executemany(
             "INSERT OR REPLACE INTO replaced_songs (song_id, album_id, release_ref,"
             " replaced_at) VALUES (?, ?, ?, ?)",
-            [(song, album_id, old_ref, now) for song in songs],
+            [(song, album_id, ref, now) for ref, ids in songs.items() for song in ids],
         )
         await conn.execute("DELETE FROM release_replacements WHERE album_id = ?", [album_id])
-        if unfinished:
-            await conn.execute(
-                "INSERT INTO release_replacements (album_id, scope, old_ref, new_ref,"
-                " started_at, retry_at) VALUES (?, ?, ?, ?, ?, ?)",
-                [album_id, scope, old_ref, new_ref, now, now],
-            )
 
     async def recorded(self, album_id: str) -> None:
-        """The removal's transaction is done: its rows, read into memory."""
+        """The removal's transaction is done (or did not happen): its rows, read into
+        memory."""
         loaded = await self._loaded()
         rows = await self.store.fetchall(
             "SELECT song_id FROM replaced_songs WHERE album_id = ?", [album_id]
@@ -212,7 +239,9 @@ class Replacements:
         row = await self.store.fetchone(
             "SELECT 1 FROM release_replacements WHERE album_id = ?", [album_id]
         )
-        if row is not None:
+        if row is None:
+            self._open.discard(album_id)
+        else:
             self._open.add(album_id)
 
     async def finished(self, album_id: str) -> None:
@@ -228,6 +257,25 @@ class Replacements:
         rows = await self.store.fetchall("SELECT song_id FROM replaced_songs")
         kept = {str(r["song_id"]) for r in rows}
         for song in [s for s in loaded if s not in kept]:
+            del loaded[song]
+
+    async def landed(self, album_id: str) -> None:
+        """The album was filled: its retired IDs that are songs again (Navidrome gave a new
+        song an old one's ID) go from the record. Nothing is read while the album has
+        none."""
+        loaded = await self._loaded()
+        if album_id not in loaded.values():
+            return
+        await self.store.execute(
+            "DELETE FROM replaced_songs WHERE album_id = ?"
+            " AND song_id IN (SELECT song_id FROM placeholders)",
+            [album_id],
+        )
+        rows = await self.store.fetchall(
+            "SELECT song_id FROM replaced_songs WHERE album_id = ?", [album_id]
+        )
+        kept = {str(r["song_id"]) for r in rows}
+        for song in [s for s, a in loaded.items() if a == album_id and s not in kept]:
             del loaded[song]
 
     async def failed(self, album_id: str, reason: str) -> Unfinished | None:
@@ -346,7 +394,7 @@ class Replacements:
         if call.name not in USES:
             return None
         songs = await self._loaded()
-        hit = [s for s in dict.fromkeys(self.used(call)) if s in songs or s in self._going]
+        hit = [s for s in dict.fromkeys(self.used(call)) if s in songs or self._pending(s)]
         if not hit:
             return None
         if await ctx.caller() is None:
@@ -354,7 +402,7 @@ class Replacements:
         states = [await self._state(song) for song in hit]
         if _WAIT in states:  # (never for an ID that is a song again)
             albums = {
-                songs.get(s) or self._going.get(s)
+                songs.get(s) or self._pending(s)
                 for s, state in zip(hit, states, strict=True)
                 if state == _WAIT
             }
@@ -378,7 +426,7 @@ class Replacements:
         songs = await self._loaded()
         album = songs.get(song_id)
         if album is None:  # not recorded: being taken out now, or its release stayed
-            return _WAIT if song_id in self._going else _SONG
+            return _WAIT if self._pending(song_id) else _SONG
         live = await self._live(song_id)
         if live is None:
             return _UNKNOWN

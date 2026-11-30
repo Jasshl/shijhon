@@ -67,10 +67,119 @@ def test_match_freshness_upgrade_preserves_saved_plans_and_owner_decisions() -> 
             (outcome, "demo.xx", outcome, 123, '{"owned": [["native", 1, 2, "Song", 3000]]}'),
         )
     before = conn.execute("SELECT * FROM album_matches ORDER BY album_id").fetchall()
-    assert apply_migrations(conn) == migrations[-1][0]
+    # (Up to the conversion of 2026-11-26, which rewrites the matches: tested below.)
+    assert apply_migrations(conn, migrations[:46]) == 46
     after = conn.execute("SELECT * FROM album_matches ORDER BY album_id").fetchall()
     assert [row[:-2] for row in after] == before
     assert all(row[-2:] == (0, None) for row in after)
+
+
+def test_complete_when_used_upgrade_converts_the_matches_once() -> None:
+    """Schema 47 (owner's decisions of 2026-11-26): a dry run's plan becomes an album shown
+    complete, review reasons that need nobody are sorted out, kept albums are not completed
+    by an administrator's choice, the dry-run and cleanup columns go, track lists a dry run
+    found changes in are read again, and the removed settings' saved values go. A filled
+    album, an owner decision and an album that needs a look stay as they are."""
+    migrations = load_migrations(
+        Path(__file__).parents[2] / "src" / "shijhon" / "store" / "migrations"
+    )
+    conn = _conn()
+    assert apply_migrations(conn, migrations[:46]) == 46
+    plan = '{"owned": [], "release": {"title": "T"}}'
+    owned_only = '{"owned": []}'
+    rows = [
+        ("planned", "filled", 1, plan, "", "x:1", 0),
+        ("filled", "filled", 1, plan, "", "x:2", 0),  # (its songs are in the library)
+        ("several", "review", 0, None, "several plausible editions", "x:3", 0),
+        ("numbered", "review", 1, owned_only,
+         "the release numbers its tracks differently from the owned files", "x:3", 0),
+        ("others", "review", 0, None, "the owned tracks are only on releases with other titles",
+         None, 0),
+        ("unnumbered", "review", 0, None, "the catalog lists the release's tracks without"
+         " numbers, and the owned files are numbered differently from its order", "x:4", 0),
+        ("doubled", "review", 0, None,
+         "the release has two tracks to add at one disc and track number", "x:4", 0),
+        ("larger", "review", 0, None,
+         "only a larger edition matches; the owned album may be complete", "x:5", 0),
+        ("incomplete", "review", 0, None, "the catalog's track list could not be read in full",
+         "x:6", 0),
+        ("split", "review", 0, None, "the placeholders did not join the album", "x:7", 0),
+        ("inlib", "review", 0, None, "the release is in the library as another album", "x:8", 0),
+        ("part", "review", 1, owned_only, "part of A - T (album planned): filled there", "x:1", 0),
+        ("kept", "kept", 0, None, "kept as it is (review list)", "x:9", 0),
+        ("deferred", "deferred", 0, plan, "3 owned, of 9: shown complete", "x:10", 0),
+        ("cleaned", "deferred", 0, plan, "its fill was taken out", "x:11", 1),
+        ("failedfill", "failed", 0, plan, "the owned album fill failed", "x:12", 0),
+        ("failedrun", "failed", 1, owned_only, "unavailable", None, 0),
+        ("none", "none", 1, owned_only, "no release has every owned track", None, 0),
+        ("complete", "complete", 1, owned_only, "every track is owned", "x:13", 0),
+    ]  # fmt: skip
+    for album, outcome, planned, saved, reason, ref, cleaned in rows:
+        conn.execute(
+            "INSERT INTO album_matches(album_id, scope, outcome, planned, plan, reason,"
+            " release_ref, checked_at, cleaned_at) VALUES (?, 's', ?, ?, ?, ?, ?, 5, ?)",
+            (album, outcome, planned, saved, reason, ref, 1.0 if cleaned else None),
+        )
+    conn.execute(
+        "INSERT INTO releases (ref, folder, album_id, owned_album_id, title, artist, album_tags,"
+        " data, created_at) VALUES ('x:2', 'f', 'filled', 'filled', 'T', 'A', '{}', '{}', 0)"
+    )
+    conn.execute(
+        "INSERT INTO releases (ref, folder, album_id, owned_album_id, title, artist, album_tags,"
+        " data, created_at) VALUES ('x:20', 'g', 'other', NULL, 'T', 'A', '{}', '{}', 0)"
+    )
+    for ref, outcome in (("x:2", "pending"), ("x:20", "changed")):
+        conn.execute(
+            "INSERT INTO release_refreshes (ref, checked_at, outcome) VALUES (?, 1, ?)",
+            (ref, outcome),
+        )
+    for key in ("library_pass", "auto_pick", "auto_min_songs", "auto_min_share", "enabled"):
+        conn.execute("INSERT INTO saved_settings VALUES ('fill', ?, '1', 0, 'admin')", (key,))
+    conn.execute("INSERT INTO saved_settings VALUES ('cleanup', 'auto_pick', '1', 0, 'admin')")
+    assert apply_migrations(conn) == migrations[-1][0]
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(album_matches)")]
+    assert "planned" not in columns and "cleaned_at" not in columns
+    found = {
+        row[0]: row[1:]
+        for row in conn.execute(
+            "SELECT album_id, outcome, reason, release_ref, plan, attempts FROM album_matches"
+        )
+    }
+    assert found["planned"] == ("deferred", "", "x:1", plan, 0)
+    assert found["filled"][0] == "filled" and found["filled"][3] is None
+    assert "several" not in found and "numbered" not in found  # matched again, and picked
+    assert found["others"][:3] == (
+        "none",
+        "the owned tracks are only on releases with other titles",
+        None,
+    )
+    assert found["unnumbered"][0] == found["doubled"][0] == "none"
+    assert found["unnumbered"][2] is None
+    assert found["larger"][:3] == (
+        "complete",
+        "only a larger edition matches; the owned album may be complete",
+        None,
+    )
+    assert found["incomplete"] == (
+        "failed",
+        "the catalog's track list could not be read in full",
+        "x:6",
+        None,
+        1,
+    )
+    assert found["split"][:2] == ("review", "the added songs did not join the album")
+    assert found["inlib"][:3] == ("review", "the release is in the library as another album", "x:8")
+    assert found["part"][0] == "review" and found["part"][3] is None
+    assert found["kept"][:3] == ("kept", "an administrator chose not to complete it", "x:9")
+    assert found["deferred"][0] == found["cleaned"][0] == "deferred"
+    assert found["deferred"][3] == found["cleaned"][3] == plan
+    assert found["failedfill"][3] == plan  # (the plan a failed fill keeps)
+    assert found["failedrun"][3] is None
+    assert found["none"][3] is None and found["complete"][3] is None
+    assert conn.execute("SELECT ref FROM release_refreshes").fetchall() == [("x:20",)]
+    assert conn.execute(
+        "SELECT section, key FROM saved_settings ORDER BY section, key"
+    ).fetchall() == [("cleanup", "auto_pick"), ("fill", "enabled")]
 
 
 def test_audio_agent_upgrade_preserves_batches_and_granted_scopes() -> None:
@@ -362,3 +471,71 @@ def test_step_times_upgrade_keeps_the_plan_and_the_download_times() -> None:
         ("Two", 1, 4.5, 4.5, None),
         ("Three", 2, None, None, None),
     ]
+
+
+def test_canceled_states_upgrade_renames_stored_states_and_the_active_index() -> None:
+    """Schema 46 spells the stored cancel states ``canceling`` and ``canceled``: existing
+    preparations and imports are converted, nothing else changes, and a canceling
+    preparation still holds its playlist while a canceled one lets it start again."""
+    migrations = load_migrations(
+        Path(__file__).parents[2] / "src" / "shijhon" / "store" / "migrations"
+    )
+    conn = _conn()
+    assert apply_migrations(conn, migrations[:45]) == 45
+    conn.execute("INSERT INTO audio_owners VALUES ('owner','admin','saved-auth','generation',1)")
+    batch = (
+        "INSERT INTO audio_batches"
+        " (id,owner,generation,library_id,playlist_id,title,snapshot,created,state,error)"
+        " VALUES (?,'owner','generation',1,?,'Handmade','[\"song\"]',1,?,'')"
+    )
+    for ident, playlist, state in (
+        ("stopping", "list-a", "cancelling"),
+        ("stopped", "list-b", "cancelled"),
+        ("working", "list-c", "running"),
+        ("resting", "list-b", "paused"),
+    ):
+        conn.execute(batch, (ident, playlist, state))
+    job = (
+        "INSERT INTO music_import_jobs"
+        " (id,owner_id,library_id,root_id,config_id,request_key,state,created)"
+        " VALUES (?,'owner','1','root','binding',?,?,1)"
+    )
+    for ident, state in (("job-stopped", "cancelled"), ("job-done", "done")):
+        conn.execute(job, (ident, ident, state))
+    batches_before = conn.execute("SELECT * FROM audio_batches ORDER BY id").fetchall()
+    jobs_before = conn.execute("SELECT * FROM music_import_jobs ORDER BY id").fetchall()
+    assert apply_migrations(conn, migrations[:46]) == 46
+    renamed = {"cancelling": "canceling", "cancelled": "canceled"}
+    state_at = 8
+    batches = conn.execute("SELECT * FROM audio_batches ORDER BY id").fetchall()
+    assert batches == [
+        (*row[:state_at], renamed.get(row[state_at], row[state_at]), *row[state_at + 1 :])
+        for row in batches_before
+    ]
+    jobs_state_at = 6
+    jobs = conn.execute("SELECT * FROM music_import_jobs ORDER BY id").fetchall()
+    assert jobs == [
+        (
+            *row[:jobs_state_at],
+            renamed.get(row[jobs_state_at], row[jobs_state_at]),
+            *row[jobs_state_at + 1 :],
+        )
+        for row in jobs_before
+    ]
+    index = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE name='audio_active_playlist'"
+    ).fetchone()[0]
+    assert "'canceling'" in index and "cancelling" not in index
+    with pytest.raises(sqlite3.IntegrityError):  # the canceling one still holds list-a
+        conn.execute(batch, ("again-a", "list-a", "queued"))
+    with pytest.raises(sqlite3.IntegrityError):  # the running one still holds list-c
+        conn.execute(batch, ("again-c", "list-c", "queued"))
+    # The index is per owner: another owner may prepare list-a meanwhile.
+    conn.execute("INSERT INTO audio_owners VALUES ('other','guest','saved-auth','generation',1)")
+    conn.execute(
+        "INSERT INTO audio_batches"
+        " (id,owner,generation,library_id,playlist_id,title,snapshot,created,state,error)"
+        " VALUES ('other-a','other','generation',1,'list-a','Handmade','[\"song\"]',1,"
+        "'queued','')"
+    )
+    conn.execute(batch, ("again-b", "list-b", "queued"))  # canceled: list-b may start again

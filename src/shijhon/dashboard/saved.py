@@ -64,6 +64,9 @@ SECTIONS: Final = (
 PLAYLIST_KEYS: Final = ("allow_private_api",)
 APPEARANCE: Final = "appearance"  # dashboard only: not in the configuration file
 ADDONS: Final = "addons"  # the add-on list's owner (see above)
+# What a new installation's administrator has done, for the Add-ons page's first steps:
+# "test_song" once a test song played.
+FIRST_STEPS: Final = "first-steps"
 # In the saved catalog section: the kind whose adapter's settings are saved there (written
 # with them). They are that adapter's alone: with another kind in use they are not applied,
 # shown or kept, so a token saved for one catalog never reaches another.
@@ -566,7 +569,7 @@ def _secret(section: str, key: str, owner: str | None = None) -> bool:
 
 def effective_from_database(configured: Settings, database: Path) -> Settings:
     """The settings that apply with the values saved in ``database`` (read only), for
-    commands that run beside or instead of Shijhon (``fills-undo``'s fill policy). Trouble
+    commands that run beside or instead of Shijhon (the cleanup's report). Trouble
     reading it raises (sqlite3.Error): a command must not fall back to other values
     silently."""
     import sqlite3
@@ -583,14 +586,19 @@ def effective_from_database(configured: Settings, database: Path) -> Settings:
 
 
 def list_saved(database: Path) -> str:
-    """The saved values, one a line; secrets as "(secret)"."""
+    """The saved values, one a line; secrets as "(secret)". The token epochs of accounts'
+    sign-ins (``dashboard.auth.EPOCHS``) are kept there too, but are no setting: they are
+    neither listed nor cleared here."""
     import sqlite3
+
+    from shijhon.dashboard.auth import EPOCHS
 
     uri = f"{database.resolve().as_uri()}?mode=ro"
     with sqlite3.connect(uri, uri=True) as conn:
         rows = conn.execute(
             "SELECT section, key, value, saved_at, saved_by FROM saved_settings"
-            " ORDER BY section, key"
+            " WHERE section != ? ORDER BY section, key",
+            [EPOCHS],
         ).fetchall()
     if not rows:
         return "no values saved in the dashboard"
@@ -610,8 +618,12 @@ def list_saved(database: Path) -> str:
 
 
 def clear_saved(database: Path, names: list[str]) -> int:
-    """Remove saved values: a whole section, or ``section.key``."""
+    """Remove saved values: a whole section, or ``section.key``. The token epochs of
+    accounts' sign-ins are not settings and stay (``list_saved``): clearing them would let
+    the next sign-in after a password change keep the sessions from before it."""
     import sqlite3
+
+    from shijhon.dashboard.auth import EPOCHS
 
     if not database.exists():
         raise FileNotFoundError(f"no database at {database}")
@@ -619,6 +631,8 @@ def clear_saved(database: Path, names: list[str]) -> int:
     with sqlite3.connect(database) as conn:
         for name in names:
             section, _, key = name.partition(".")
+            if section == EPOCHS:
+                continue
             if not key:
                 cursor = conn.execute("DELETE FROM saved_settings WHERE section = ?", [section])
                 removed += cursor.rowcount

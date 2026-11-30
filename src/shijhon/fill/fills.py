@@ -1,88 +1,80 @@
-"""Filling partially owned albums: an owned album that a catalog release
-completes gets placeholders for its missing tracks, tagged from an owned file so that they
-join the album - one album, whose owned tracks stay as they are.
+"""Completing partially owned albums: an owned album that a catalog release completes is
+shown complete in apps, and the missing tracks are added to the library - as placeholders
+tagged from an owned file, so that they join the album - only when someone uses one of
+them. One album, whose owned tracks stay as they are.
 
-**Complete on first view**: an owned album a matched release completes
-is shown complete before it is filled - its missing tracks as catalog songs
-(``views/complete.py``, from ``view``) - and filled on the first action on it or on one of
-those songs (``first_use``, ``fill_album``: a play's report, a star, a rating, a playlist,
-the saved queue's current song, a download...). A view never fills by itself, in JSON or
-XML; an album the fill policy allows is filled automatically afterwards, in the paced
-background queue - but not while the library pass is a dry run (``auto_fill`` off):
-then views, searches, artist pages and syncs match albums and record what they would fill
-as the dry run's plans, and only first use fills. A saved match answers a view at once,
-and its plan is followed also while the catalog rests; an album never matched is matched
-on its view, waiting up to a budget (the match then goes on in the background); a client
-viewing many never-matched albums in a short time (a sync) gets the library's answers for
-those, which are queued for background matching instead.
+**Shown complete, added when used**: an owned album a matched release completes is shown
+complete (``deferred``, with the release as its plan): its missing tracks as catalog songs
+(``views/complete.py``, from ``view``). It is filled - its missing tracks added - on the
+first action on it or on one of those songs (``first_use``, ``fill_album``: a play's
+report, a star, a rating, a playlist, the saved queue's current song, a download...), and
+by nothing else: views, searches, artist pages, syncs and the paced background check over
+the whole library (``library_pass.py``) only match. A saved match answers a view at once,
+also while the catalog rests; an album never matched is matched on its view, waiting up
+to a budget (the match then goes on in the background); a client viewing many
+never-matched albums in a short time (a sync) gets the library's answers for those,
+which are queued for background matching instead.
 
 Priorities: albums a search result or an artist page shows are matched in the background,
-one at a time with a pause in between, ahead of the paced pass over the whole library
-(``library_pass.py``), which waits for them; a client whose pages show many albums in a
-short time gets no more of them queued for a while.
+one at a time with a pause in between, ahead of the background check, which waits for
+them; a client whose pages show many albums in a short time gets no more of them queued
+for a while.
 
-Each album's outcome is kept per catalog and region in
-``album_matches``: ``filled``, ``complete``, ``review`` (the review list), ``none``,
-``failed`` (tried again later, waiting twice as long each time) or ``kept`` (the owner
-chose to keep it as it is). Only negative matches expire: after a matcher revision,
-changed owned metadata, or seven days. Fresh negatives never query the catalog again.
-A dry run records what it would do as a plan (``planned``)
-without writing anything; acting on the album later follows the plan without asking the
-catalog again, unless the owned songs changed (their IDs, positions, titles, lengths or
-totals). Albums that are catalog releases, and
-albums already filled, are left alone - also after a switch to another catalog, whose
-matches are kept apart (the scope): filled albums are reused, never refilled. A release
-already in the library as another album goes to review.
+Each album's outcome is kept per catalog and region in ``album_matches``: ``deferred``
+(shown complete, nothing added yet), ``filled`` (its missing tracks added), ``complete``
+(nothing to add), ``none`` (not completed: no release fits), ``failed`` (tried again
+later, waiting twice as long each time), ``review`` (needs a look: completing it would
+mix two albums, or Navidrome kept the added songs apart) or ``kept`` (an administrator
+chose not to complete it). Only negative matches expire: after a matcher revision,
+changed owned metadata, or seven days. Fresh negatives never query the catalog again. A
+plan is followed without asking the catalog again, unless the owned songs changed (their
+IDs, positions, titles, lengths or totals). Albums that are catalog releases, and albums
+already filled, are left alone - also after a switch to another catalog, whose matches
+are kept apart (the scope): filled albums are reused, never refilled. A release already in
+the library as another album needs a look.
 
-The review list's actions: fill an album from a release the owner chose (refused when an
-owned track is not on it, a new track would take an owned track's position, or the owned
-files say the album is complete), keep it as it is, or match it again.
+When several releases fit an album equally well, or the one that fits numbers its tracks
+differently from the owned files, the most likely one is picked (``matching/matcher.py``)
+and recorded as picked (``picked``: why several could fit). Its tracks keep the release's
+numbering, also where an owned song has the same disc and number.
 
-**Another release for a filled album** (``change``): the owner's choice when the fill is
-the wrong edition. The songs the fill added are taken out as the cleanup takes a release
-out - only when nobody has used any of them, by its rule and its checks; without the
-cleanup's record of it, so its old IDs never bring it back. The same transaction makes the
-chosen release the album's plan - with the album's parts and their owned recordings as
-that release has them - and writes the replacement's own record (``replacements.py``): the
-old songs' IDs, and what is left to finish. From then on the album is shown complete with
-the chosen release, and it is filled from it at once through the ordinary fill. A stop or
-a failure in between leaves the plan and the record: Shijhon finishes the replacement
-itself at its next start, and a few times after a failure (``finish_change``); when that
-keeps failing, the album is filled on its next use - never by the fill policy. A use of
-one of the old songs that reaches Shijhon meanwhile waits, and afterwards goes on only
-where a song has that ID again. A fill that anyone has used stays as it is, whole.
-
-**Automatic picks** (``auto_pick``, on by default): an album the matcher would send to
-review for several plausible editions, or for a release numbered differently from the
-owned files, is matched with the most likely release instead (``matching/matcher.py``),
-recorded as picked (``picked``: the reason it settled), and shown and filled like any
-match. Its tracks keep the release's numbering, also where an owned song has the same disc
-and number. A review row for one of those reasons is matched again while picks are on - by
-the library pass, a view, or a search or artist page that shows the album. The review list
-lists the picks too, with the same actions to change them while they are not filled.
-
-**Fill policy**: automatic fills - the library pass, albums a search, an
-artist page or a view shows - only for albums of which the owner has at least ``min_songs``
-songs (3) or a share (a quarter) of the release; the others are matched and kept as
-``deferred``, with their plan: shown complete, and filled on first use. While the
-library pass is a dry run nothing is filled automatically: every album a view, search,
-artist page or sync matches is kept as ``deferred``.
+**Until a song is used, the edition can change** (``change_edition``) or the album can be
+left with its own songs (``dont_complete``): while nothing is added, only the album's
+match changes. Once songs were added, they are taken out first as the cleanup takes a
+release out - only when nobody has used any of them, by its rule and its checks, under
+its locks; without the cleanup's record of it, so its old IDs never bring it back. A
+filled album anyone has used stays as it is, whole. The same transaction writes the
+album's new match - for an edition change the chosen release as its plan, with the
+album's parts and their owned recordings as that release has them - and retires the old
+songs' IDs (``replacements.py``): a use of one that reaches Shijhon waits for the removal,
+and afterwards goes on only where a song has that ID again. Nothing of the chosen release
+is written ahead of use: its songs are added on the album's next use, as any album shown
+complete. Records of releases the cleanup took out of the album before are retired the
+same way (but the chosen release's own). A replacement left unfinished by an earlier
+version, which filled the album at once, is still finished by Shijhon itself at its next
+start, and a few times after a failure (``finish_change``); when that keeps failing, the
+album is filled on its next use.
 
 **Never two albums of one name**: a catalog release first used while an owned album of
 its name is the same album (``matching/albums.py``) but has a recording the release does
 not - so no fill - adds the release's songs that album lacks into it, at the release's
 numbers, instead of an album beside it (``first_use``); an album of the release's very
 name that is complete takes a bigger edition's other songs the same way on their first use
-(automatic fills never pad a complete album); where that album
-cannot take them, the use is refused.
+(nothing else pads a complete album); where that album cannot take them, the use is
+refused. The catalog's albums of the name of an album that is completed, complete or left
+with its own songs by an administrator are not shown beside it (``unsettled``).
 
 **One release, one album**: owned files of one release can form several albums (a
 song tagged "Album", five tagged "Album (Remastered)"). When a release fills an
 album, the other owned albums of the same artist and title (edition words aside) whose
 songs are all on it are its parts: the album with the closest title, then the most owned
 songs, gets the fill - whatever order they are matched in - and the release's tracks owned
-in the parts play the owned files there (owned-recording backing); the parts go to the
-review list ("part of …").
+in the parts play the owned files there (owned-recording backing); the parts are recorded
+as such ("part of …").
+
+**Whose addition it is**: songs added to complete an owned album on its first use are the
+installation's own additions, never counted against the daily limit of the account whose
+use it was (``placeholders/daily_cap.py``).
 """
 
 from __future__ import annotations
@@ -95,7 +87,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
 from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -105,8 +97,10 @@ import mutagen
 
 from shijhon.catalog.base import CatalogError
 from shijhon.catalog.model import (
+    CREDIT_FIELDS,
     CatalogRef,
     CatalogRelease,
+    CatalogTrack,
     artwork_url,
     release_data,
     release_from_data,
@@ -119,7 +113,6 @@ from shijhon.matching.albums import Album, Song, pairs, same_album, same_name
 from shijhon.matching.matcher import (
     INCOMPLETE,
     MATCH_REVISION,
-    PICKABLE,
     Match,
     Matcher,
     Outcome,
@@ -136,7 +129,7 @@ from shijhon.matching.matcher import (
 )
 from shijhon.matching.normalize import core_title, credit_names, fold, same_artist, title_key
 from shijhon.navidrome.client import NavidromeError, NavidromeService
-from shijhon.placeholders.daily_cap import DailyLimitReached
+from shijhon.placeholders.daily_cap import DailyLimitReached, adding_for
 from shijhon.placeholders.engine import (
     ApprovalRefused,
     MaterializeError,
@@ -152,10 +145,24 @@ Spawn = Callable[[Callable[[], Coroutine[Any, Any, None]]], None]
 MAX_QUEUED = 200  # exposed albums waiting for a match
 PER_ANSWER = 5  # albums of one search result or artist page queued
 MAX_RETRY = 30 * 86400.0  # the longest wait before a failed album is tried again
-IDLE_POLL = 0.5  # seconds: how often the library pass checks whether it is its turn
-IN_LIBRARY = "the release is in the library as another album"  # a review reason
-CHOSEN = "chosen from the review list"
-CHANGED = "chosen in place of the release it was filled from"
+IDLE_POLL = 0.5  # seconds: how often the background check asks whether it is its turn
+IN_LIBRARY = "the release is in the library as another album"  # needs a look
+# Navidrome kept the added songs apart from the album (its scan made them an album of their
+# own, or put them into another): the write was undone, and the album needs a look.
+SPLIT = "the added songs did not join the album"
+# (The engine's words for it: ``PlaceholderEngine._verify_new``.)
+_SPLIT_WORDS = (
+    "the album split",
+    "the placeholders joined another album",
+    "the placeholders were split across several albums",
+)
+CHANGED = "chosen in place of the release it was shown with"
+# A completed album whose own files no longer fit the songs added to it: a song of its own
+# they were matched with is gone from it. It needs a look; the added songs stay as they are.
+FILES_CHANGED = "its own files changed after songs were added to it"
+NOT_COMPLETED = "an administrator chose not to complete it"
+# Another owned album of the group has a settled match: this one was not matched with it.
+GROUP_SETTLED = "another owned album in this group has a settled match"
 # Takes one fill out now if nobody uses it (``Cleanup.take_out_now``): the release, and
 # statements for the removal's transaction.
 TakeOut = Callable[[str, Statements], Awaitable[Removal]]
@@ -172,21 +179,9 @@ LOOKUP_NAMES = 8  # credited names it searches at most (more: refused)
 _OUTCOMES = {
     Outcome.FILL: "filled",
     Outcome.COMPLETE: "complete",
-    Outcome.REVIEW: "review",
+    Outcome.RETRY: "failed",
     Outcome.NONE: "none",
 }
-
-
-@dataclass(frozen=True)
-class FillPolicy:
-    """Which albums are filled automatically: at least ``min_songs`` owned songs, or
-    ``min_share`` of the release's tracks. ``min_songs`` 1: every album."""
-
-    min_songs: int = 3
-    min_share: float = 0.25
-
-    def allows(self, owned: int, tracks: int) -> bool:
-        return owned >= self.min_songs or (tracks > 0 and owned >= self.min_share * tracks)
 
 
 @dataclass(frozen=True)
@@ -202,7 +197,7 @@ class Shown:
 
 
 class ChoiceRefused(Exception):
-    """A release the owner chose from the review list cannot fill the album; ``reason``."""
+    """An administrator's action, or a use, cannot be carried out for the album; ``reason``."""
 
     def __init__(self, reason: str, *, category: str = "owned_fill") -> None:
         super().__init__(reason)
@@ -211,8 +206,8 @@ class ChoiceRefused(Exception):
 
 
 class Changed(ChoiceRefused):
-    """The album's match is no longer the one the owner was shown when the action was
-    chosen (``match_state``): nothing was done."""
+    """The album's match is no longer the one the administrator was shown when the action
+    was chosen (``match_state``): nothing was done."""
 
     def __init__(self) -> None:
         super().__init__("its match has changed since the page was loaded")
@@ -225,47 +220,34 @@ class Unauthorized(ChoiceRefused):
 
 def match_state(row: Any, filled: bool) -> str:
     """A fingerprint of an album's match as a page shows it and its actions depend on it:
-    its outcome, release, reason, listed releases, pick and plan flag, and whether the
-    album is filled. An action chosen from a page names the state it saw, and is carried
-    out only while the match is still in it (``Fills._expect``)."""
+    its outcome, release, reason, listed releases and pick, and whether the album is
+    filled. An action chosen from a page names the state it saw, and is carried out only
+    while the match is still in it (``Fills._expect``)."""
     shown = [
         str(row["outcome"]),
         str(row["release_ref"] or ""),
         str(row["reason"] or ""),
         str(row["candidates"] or ""),
         str(row["picked"] or ""),
-        bool(row["planned"]),
         filled,
     ]
     return hashlib.sha256(json.dumps(shown).encode()).hexdigest()[:20]
 
 
 class InUse(ChoiceRefused):
-    """A filled album keeps its release: someone has used a song the fill added
-    (``uses``: the cleanup's reasons). Nothing was changed."""
+    """A filled album keeps its release: someone has used a song added to it (``uses``:
+    the cleanup's reasons). Nothing was changed."""
 
     def __init__(self, uses: list[str]) -> None:
-        super().__init__("songs its fill added are in use: " + ", ".join(uses))
+        super().__init__("songs added to it are in use: " + ", ".join(uses))
         self.uses = uses
-
-
-class FillPending(Exception):
-    """A filled album's old release is out and the chosen one is its plan, but the fill
-    from it did not happen now (``reason``): the album is shown complete with the chosen
-    release, and Shijhon finishes the replacement itself (``Fills.finish_change``) - only
-    when that keeps failing is the album left to be filled on its next use."""
-
-    def __init__(self, reason: str, removed: int) -> None:
-        super().__init__(reason)
-        self.reason = reason
-        self.removed = removed
 
 
 @dataclass
 class Decision:
-    """What happens to one album: from a match, or from a dry run's plan. ``outcome`` is
-    ``filled`` (a release fills it; in a dry run: would fill it), ``complete``, ``review``,
-    ``none`` or ``failed``."""
+    """What happens to one album: from a match, or from its plan. ``outcome`` is
+    ``filled`` (a release fills it), ``deferred`` (it is shown complete with it, nothing
+    added), ``complete``, ``review``, ``none``, ``failed`` or ``kept``."""
 
     outcome: str
     reason: str
@@ -276,8 +258,7 @@ class Decision:
     # Tracks owned in other albums of the release (its parts): they play those files.
     backing: dict[CatalogRef, str] = field(default_factory=dict)
     parts: list[OwnedAlbum] = field(default_factory=list)
-    planned: bool = False  # recorded as a dry run's plan (automatic fills are off)
-    picked: str = ""  # the review reason an automatic pick settled ("": not picked)
+    picked: str = ""  # why several releases could fit, when one was picked ("": not picked)
     # A track the fill adds may take a disc and number an owned song of the album has: a
     # picked release keeps its numbering, and a fill taken out is added back as it was.
     shares: bool = False
@@ -285,8 +266,10 @@ class Decision:
 
     @classmethod
     def of(cls, match: Match) -> Decision:
-        ref = str(match.release.ref) if match.release is not None else None
         outcome = _OUTCOMES[match.outcome]
+        if match.unfilled:  # (the most likely release, which cannot complete it: not kept)
+            return cls(outcome, match.reason, None, {}, match.candidates, None)
+        ref = str(match.release.ref) if match.release is not None else None
         decision = cls(
             outcome, match.reason, match.release, dict(match.links), match.candidates, ref
         )
@@ -318,10 +301,6 @@ class Decision:
             text += f" + {len(self.backing)} from {others}"
         return f"{text}, of {self.tracks}"
 
-    @property
-    def deferred(self) -> bool:
-        return self.outcome == "deferred"
-
 
 class Fills:
     def __init__(
@@ -339,9 +318,6 @@ class Fills:
         exposures: Bursts | None = None,
         pause_seconds: float = 5.0,
         rest_seconds: float = 60.0,
-        policy: FillPolicy | None = None,
-        auto_fill: bool = True,
-        auto_pick: bool = True,
         clock: Callable[[], float] = time.time,
         negative_seconds: float = NEGATIVE_SECONDS,
         replacements: Replacements | None = None,
@@ -355,7 +331,7 @@ class Fills:
         self.replacements.finish = self.finish_change
         self.matcher = matcher
         self.scope = scope  # catalog and region the matches belong to
-        # Who an owner's action is carried out for, asked again before each decision
+        # Who an administrator's action is carried out for, asked again before each decision
         # (``guard_decisions``): the task's own, as the engine's write guards are.
         self._decision_guards: ContextVar[tuple[Callable[[], Awaitable[None]], ...]] = ContextVar(
             "album_decision_guards", default=()
@@ -369,13 +345,6 @@ class Fills:
         self.exposures = exposures or Bursts(20, 60.0)  # clients shown many albums
         self.pause = pause_seconds  # between background matches (about 1 request/s)
         self.rest_seconds = rest_seconds
-        self.policy = policy or FillPolicy()
-        # Automatic fills at all (views, searches, artist pages, syncs, the pass): off while
-        # the library pass is a dry run - only first use fills then.
-        self.auto_fill = auto_fill
-        # Several plausible editions, or a release numbered differently from the owned
-        # files: the most likely release is picked, instead of the review list.
-        self.auto_pick = auto_pick
         self.resting_until = 0.0  # after the catalog failed
         self._rest_noted = 0.0  # the rest a view's log line named
         self._locks = KeyedLocks()
@@ -387,6 +356,10 @@ class Fills:
         # The plans of albums shown complete in lists, by row: the most recently listed kept.
         self._shown_plans: OrderedDict[tuple[str, float], Shown | None] = OrderedDict()
         self.lookup_limit = LOOKUP_LIMIT
+        # Albums found complete that the background check may read from Navidrome again in
+        # this run, to see whether their songs changed (``_complete_stale``): set by each
+        # run, so that a library of many complete albums is looked at over many runs.
+        self.complete_reads = 0
         self.fills = 0  # observable in tests
 
     # --- views and first use ------------------------------------------------------
@@ -394,26 +367,18 @@ class Fills:
     async def viewable(self, album_id: str) -> bool:
         """Whether a view of this album may have something to add (no work, one or two
         small queries): not a catalog album, not filled, and a plan that fills it (checked
-        against the owned songs then), no match yet, a negative that may be stale, a failure
-        whose wait is over, or a review an automatic pick may settle now. No native I/O
-        before authentication. Fresh dry-run negatives add nothing; a view leaves those
-        plans to the library pass."""
+        against the owned songs then), no match yet, a negative that may be stale, or a
+        failure whose wait is over. No native I/O before authentication."""
         if not album_id or "." in album_id or await self._filled(album_id):
             return False
         row = await self._row(album_id)
-        return (
-            row is None
-            or _has_plan(row)
-            or row["outcome"] == "none"
-            or self._retry_due(row)
-            or self._repick(row)
-        )
+        return row is None or _has_plan(row) or row["outcome"] == "none" or self._retry_due(row)
 
     async def view(self, album_id: str, client: Client) -> tuple[Decision | None, str | None]:
         """(What to show the owned album complete with, why not): the release whose missing
         tracks are shown as catalog songs, or None - Navidrome's answer as it is - with
-        the reason worth a log line, if any. Never fills; an album the fill policy allows
-        is filled in the background afterwards. The caller checked the credentials."""
+        the reason worth a log line, if any. Never fills. The caller checked the
+        credentials."""
         row = await self._row(album_id)
         if row is not None and _has_plan(row):
             decision = await self._shown(album_id)
@@ -438,9 +403,9 @@ class Fills:
                 self._enqueue([album_id])
                 return None, None  # logged once per sync
         if self.spawn is None:  # no background: the answer waits for the whole match
-            await self.fill(album_id, hold=True)
+            await self.fill(album_id)
         else:
-            done = self._start(album_id, hold=True)
+            done = self._start(album_id)
             with anyio.move_on_after(self.budget):
                 await done.wait()
             if not done.is_set():
@@ -454,8 +419,7 @@ class Fills:
 
     async def _shown(self, album_id: str) -> Decision | None:
         """The album's saved plan, when it still fits the owned songs and a release fills
-        it; an album the fill policy allows is then filled in the background (not while
-        the library pass is a dry run)."""
+        it."""
         row = await self._row(album_id)
         if row is None or not _has_plan(row):
             return None
@@ -465,8 +429,6 @@ class Fills:
         decision = await self._planned(album_id, owned)
         if decision is None or decision.outcome != "filled" or decision.release is None:
             return None
-        if self.auto_fill and self.policy.allows(decision.owned, decision.tracks):
-            self._enqueue([album_id])  # filled automatically, in the paced queue
         return decision
 
     async def owner(self, release_ref: str) -> str | None:
@@ -474,7 +436,7 @@ class Fills:
         when its fill failed (the plan is kept): the release's songs never become a second,
         catalog copy of it."""
         rows = await self.store.fetchall(
-            "SELECT album_id, outcome, planned, plan FROM album_matches"
+            "SELECT album_id, outcome, plan FROM album_matches"
             " WHERE scope = ? AND release_ref = ? AND plan IS NOT NULL",
             [self.scope, release_ref],
         )
@@ -491,6 +453,14 @@ class Fills:
         row = await self._row(album_id)
         return row is not None and _has_plan(row) and not await self._filled(album_id)
 
+    def any_shown_known(self) -> bool | None:
+        """``any_shown`` as it is kept, without asking the database: None when it is not
+        known now (never asked, out of date or forgotten after a match)."""
+        kept = self._any_shown
+        if kept is None or self.clock() - kept[0] > ANY_SHOWN_SECONDS:
+            return None
+        return kept[1]
+
     async def any_shown(self) -> bool:
         """Whether any owned album may be shown complete (a list has nothing to count
         otherwise): one small query, reused a few seconds and redone after a match."""
@@ -498,7 +468,7 @@ class Fills:
         if self._any_shown is None or now - self._any_shown[0] > ANY_SHOWN_SECONDS:
             row = await self.store.fetchone(
                 "SELECT 1 FROM album_matches WHERE scope = ? AND plan IS NOT NULL"
-                " AND (outcome = 'deferred' OR (planned = 1 AND outcome = 'filled')) LIMIT 1",
+                " AND outcome = 'deferred' LIMIT 1",
                 [self.scope],
             )
             self._any_shown = (now, row is not None)
@@ -516,8 +486,7 @@ class Fills:
             rows = await self.store.fetchall(
                 "SELECT album_id, checked_at FROM album_matches m"  # noqa: S608
                 f" WHERE scope = ? AND album_id IN ({','.join('?' * len(chunk))})"
-                " AND plan IS NOT NULL"
-                " AND (outcome = 'deferred' OR (planned = 1 AND outcome = 'filled'))"
+                " AND plan IS NOT NULL AND outcome = 'deferred'"
                 " AND NOT EXISTS (SELECT 1 FROM releases WHERE album_id = m.album_id)"
                 " AND NOT EXISTS (SELECT 1 FROM releases WHERE owned_album_id = m.album_id)",
                 [self.scope, *chunk],
@@ -544,12 +513,14 @@ class Fills:
         return found
 
     async def unsettled(self, album_ids: Iterable[str]) -> set[str]:
-        """The owned albums among ``album_ids`` that no release completes: in review (unless
-        for a release that fills or completes another album, or is in the library - a part
-        of that album's release, say), without a match, or kept as they are by the owner -
-        not filled. Search
-        results and artist pages show the catalog's editions of these beside them. Albums
-        not matched yet are not among them (their match is under way)."""
+        """The owned albums among ``album_ids`` that no release completes and that an
+        administrator did not leave with their own songs: those without a match, and those
+        that need a look (unless for a release that fills, completes or was chosen not to
+        complete another album, or is in the library - a part of that album's release, say)
+        - not filled. Search results and artist pages show the catalog's editions of these
+        beside them. Albums not matched yet are not among them (their match is under way),
+        nor albums an administrator chose not to complete: apps never show two albums of
+        one name (owner's decision 2026-11-26)."""
         wanted = sorted({a for a in album_ids if a and "." not in a})
         found: set[str] = set()
         for start in range(0, len(wanted), 500):
@@ -557,17 +528,69 @@ class Fills:
             rows = await self.store.fetchall(
                 "SELECT album_id FROM album_matches m"  # noqa: S608
                 f" WHERE scope = ? AND album_id IN ({','.join('?' * len(chunk))})"
-                " AND (outcome IN ('none', 'kept') OR (outcome = 'review' AND ("
+                " AND (outcome = 'none' OR (outcome = 'review' AND ("
                 " release_ref IS NULL OR NOT ("
                 " EXISTS (SELECT 1 FROM releases WHERE ref = m.release_ref)"
                 " OR EXISTS (SELECT 1 FROM album_matches o WHERE o.scope = m.scope"
                 " AND o.release_ref = m.release_ref AND o.album_id != m.album_id"
-                " AND o.outcome IN ('filled', 'deferred', 'complete'))))))"
+                " AND o.outcome IN ('filled', 'deferred', 'complete', 'kept'))))))"
                 " AND NOT EXISTS (SELECT 1 FROM releases WHERE owned_album_id = m.album_id)",
                 [self.scope, *chunk],
             )
             found.update(str(r["album_id"]) for r in rows)
         return found
+
+    async def excluded(self, album_ids: Iterable[str]) -> set[str]:
+        """The owned albums among ``album_ids`` an administrator chose not to complete
+        (Don't complete): search results and artist pages show no catalog album of their
+        name beside them, whatever its edition. One small query per 500 albums."""
+        wanted = sorted({a for a in album_ids if a and "." not in a})
+        found: set[str] = set()
+        for start in range(0, len(wanted), 500):
+            chunk = wanted[start : start + 500]
+            rows = await self.store.fetchall(
+                "SELECT album_id FROM album_matches"  # noqa: S608
+                f" WHERE scope = ? AND album_id IN ({','.join('?' * len(chunk))})"
+                " AND outcome = 'kept'",
+                [self.scope, *chunk],
+            )
+            found.update(str(r["album_id"]) for r in rows)
+        return found
+
+    async def completing(
+        self, album_ids: Iterable[str], release_refs: Iterable[str] = ()
+    ) -> dict[str, str]:
+        """The owned albums shown complete (``deferred``) among ``album_ids``, or completed
+        from one of ``release_refs``, with the release each is completed from - as it is
+        now, also right after Change edition: search results and artist pages hide that
+        release's card, not the one an earlier match chose. One small query per 500 of
+        each."""
+        albums = sorted({a for a in album_ids if a and "." not in a})
+        refs = sorted({r for r in release_refs if r})
+        found: dict[str, str] = {}
+        for start in range(0, max(len(albums), len(refs)), 500):
+            chunks = [("album_id", albums[start : start + 500]),
+                      ("release_ref", refs[start : start + 500])]  # fmt: skip
+            where = " OR ".join(
+                f"{column} IN ({','.join('?' * len(chunk))})" for column, chunk in chunks if chunk
+            )
+            rows = await self.store.fetchall(
+                "SELECT album_id, release_ref FROM album_matches"  # noqa: S608
+                f" WHERE scope = ? AND outcome = 'deferred' AND plan IS NOT NULL"
+                f" AND release_ref IS NOT NULL AND ({where})",
+                [self.scope, *(value for _, chunk in chunks for value in chunk)],
+            )
+            found.update((str(r["album_id"]), str(r["release_ref"])) for r in rows)
+        return found
+
+    async def not_completed(self) -> list[tuple[str, str]]:
+        """The name and artist of every owned album an administrator chose not to complete
+        (few: each is a person's choice), for lists that have no album entries to ask by."""
+        rows = await self.store.fetchall(
+            "SELECT title, artist FROM album_matches WHERE scope = ? AND outcome = 'kept'",
+            [self.scope],
+        )
+        return [(str(r["title"] or ""), str(r["artist"] or "")) for r in rows]
 
     async def backed(self, release_ref: str, track: CatalogRef) -> str | None:
         """The owned song (of another album of the release) that plays for a track of
@@ -597,40 +620,14 @@ class Fills:
         caller commits the release as its own album - unless Navidrome could put its songs
         into one of those owned albums (``_would_group``): refused before anything is
         written. Once an album is claimed, every refusal propagates: the caller must never
-        retry it as a standalone catalog album.
+        retry it as a standalone catalog album. The songs added to a claimed album are the
+        installation's own addition: they never count against the daily limit of the
+        account whose use it is.
         """
         ref = str(release.ref)
-        album_id = await self.owner(ref)
-        if album_id is not None and await self._owned(album_id) is None:
-            album_id = None  # a saved plan outlived its owned files
+        album_id = await self._claim(release)
         if album_id is None:
-            found = await self._same_title(release)
-            compatible = [o for _, o in found if confirm(o, release) is not None]
-            if len(compatible) > 1:
-                raise ChoiceRefused(
-                    "the exact release fits several owned albums", category="owned_ambiguous"
-                )
-            if compatible:
-                album_id = compatible[0].id
-            else:
-                same = [o for _, o in found if await self._same_album(o, release)]
-                if same:
-                    # Several albums of one name (already in the library): the fullest.
-                    album_id = max(same, key=lambda o: (len(o.songs), o.id)).id
-                    log.info("first use of %s: the same album as %s, its songs added there",
-                             ref, _named(next(o for o in same if o.id == album_id)))  # fmt: skip
-                else:
-                    grouped = next((o for e, o in found if _would_group(e, release)), None)
-                    if grouped is not None:
-                        # Navidrome keeps a rolled-back placeholder as a missing song of
-                        # the album it joined: refused before writing, not undone after.
-                        log.info("first use of %s refused: its songs would join %s",
-                                 ref, _named(grouped))  # fmt: skip
-                        raise ChoiceRefused(
-                            "the release's songs would join an owned album",
-                            category="album_collision",
-                        )
-                    return None  # no owned album fits: the release is an album of its own
+            return None  # no owned album fits: the release is an album of its own
         group = await self._group_key(album_id)
         # Same order as ordinary fills/choices/keep; never hold the engine lock first.
         async with self._locks.hold(group), self._locks.hold(album_id):
@@ -652,33 +649,54 @@ class Fills:
                     "the owned album changed during preparation", category="owned_plan"
                 )
             row = await self._row(album_id)
+            outcome = str(row["outcome"]) if row is not None else ""
+            if outcome in ("kept", "review"):
+                # An administrator chose not to complete it, or completing it would mix two
+                # albums: whatever its files say now, nothing completes it here.
+                raise ChoiceRefused(
+                    "the owned album has a settled match or owner decision",
+                    category="owned_decision",
+                )
+            # An edition of its own (a saved plan, also one a failed fill kept): only that
+            # edition completes it, whatever its files say now.
+            edition = row is not None and bool(row["plan"]) and outcome in ("deferred", "failed")
             # An album of the release's very name that its files or a match found complete
             # takes the bigger edition's other songs on their first use (a star, a playlist
-            # entry), never a second album beside it; automatic fills still never pad it.
+            # entry), never a second album beside it; nothing else pads it.
             named = same_name(album_facts(owned), release_facts(release))
-            completing = named and (
-                complete_by_tags(owned) or (row is not None and row["outcome"] == "complete")
+            completing = (
+                named and not edition and (complete_by_tags(owned) or outcome == "complete")
             )
             if row is not None:
-                settled = row["outcome"] not in ("none", "deferred", "failed")
-                if settled and not _has_plan(row) and not completing:
+                settled = outcome not in ("none", "deferred", "failed")
+                if settled and not completing:
                     raise ChoiceRefused(
                         "the owned album has a settled match or owner decision",
                         category="owned_decision",
                     )
-                if row["outcome"] == "failed" and not self._retry_due(row):
+                if outcome == "failed" and not self._retry_due(row):
                     raise ChoiceRefused(
                         "the owned album is waiting after a failed fill", category="owned_retry"
                     )
             # A saved plan still fits while the owned songs are as it saw them and each is
-            # still its track's recording (``_planned``), as views and the library pass ask:
+            # still its track's recording (``_planned``), as views ask:
             # a new year, or an ISRC that does not contradict the release, keeps the album
             # shown complete and fillable. Every owned recording is checked again below.
             if await self._part_of(owned) is not None:
                 raise ChoiceRefused(
                     "the owned album is part of an existing filled release", category="owned_plan"
                 )
-            if complete_by_tags(owned) and not completing:
+            # (Completing: the match that found the album complete is no plan to keep.) A
+            # saved plan is looked at first: its own release completes the album, as the
+            # album's use does, whatever the files' track totals say by now; any other
+            # release never does.
+            planned = None if completing else await self._planned(album_id, owned, recover=True)
+            if planned is not None and planned.release is not None:
+                if _release_identity(planned.release) != _release_identity(release):
+                    raise ChoiceRefused(
+                        "the exact release differs from the owned album plan", category="owned_plan"
+                    )
+            elif complete_by_tags(owned) and not completing:
                 raise ChoiceRefused(
                     "the owned files' track totals say every track is there",
                     category="owned_complete",
@@ -699,13 +717,7 @@ class Fills:
                         category="owned_incompatible",
                     )
                 links = joined_links(owned, release)
-            # (Completing: the match that found the album complete is no plan to keep.)
-            planned = None if completing else await self._planned(album_id, owned, recover=True)
             if planned is not None and planned.release is not None:
-                if _release_identity(planned.release) != _release_identity(release):
-                    raise ChoiceRefused(
-                        "the exact release differs from the owned album plan", category="owned_plan"
-                    )
                 # (Joining: the plan the cleanup left when it took this release's songs
                 # out of the album - they come back as they were.)
                 decision = planned
@@ -735,23 +747,77 @@ class Fills:
                     category="owned_complete",
                 )
             try:
-                await self._materialize(album_id, owned, decision, trigger)
+                # Completing the person's own album: never counted against their daily
+                # limit of added releases (owner's decision 2026-11-26).
+                with adding_for(None):
+                    await self._materialize(album_id, owned, decision, trigger)
             except (ApprovalRefused, DailyLimitReached):
-                # A playlist's or collection's own approval, or the account's daily cap on
-                # adding: the album's fill did not fail (no wait before it is filled, by
-                # this operation or another).
+                # A playlist's or collection's own approval: the album's fill did not fail
+                # (no wait before it is filled, by this operation or another).
                 raise
-            except (CatalogError, NavidromeError, MaterializeError):
-                # Preserve the old plan/ref and ordinary failure backoff for recovery.
-                await self._record(
-                    album_id, Decision("failed", "the owned album fill failed"), owned, begun=True
-                )
+            except (CatalogError, NavidromeError, MaterializeError) as exc:
+                # Preserve the old plan/ref and ordinary failure backoff for recovery -
+                # unless Navidrome kept the songs apart from the album: that needs a look.
+                failed = _failure(exc, ref) or Decision("failed", "the owned album fill failed")
+                await self._record(album_id, failed, owned, begun=True)
                 raise
             if decision.outcome != "filled":
                 raise ChoiceRefused("the owned album could not be filled from the exact release")
             await self._record(album_id, decision, owned, begun=True)
-            await self._record_parts(owned, decision, planned=False, begun=True)
+            await self._record_parts(owned, decision, begun=True)
             return album_id
+
+    async def _claim(self, release: CatalogRelease, *, quiet: bool = False) -> str | None:
+        """The owned album a first use of the exact release would complete (``first_use``,
+        before its locks), None when it is an album of its own; ``ChoiceRefused`` when it
+        is refused before anything is written. ``quiet``: nothing logged (a look)."""
+        ref = str(release.ref)
+        album_id = await self.owner(ref)
+        if album_id is not None and await self._owned(album_id) is None:
+            album_id = None  # a saved plan outlived its owned files
+        if album_id is not None:
+            return album_id
+        found = await self._same_title(release)
+        compatible = [o for _, o in found if confirm(o, release) is not None]
+        if len(compatible) > 1:
+            raise ChoiceRefused(
+                "the exact release fits several owned albums", category="owned_ambiguous"
+            )
+        if compatible:
+            return compatible[0].id
+        same = [o for _, o in found if await self._same_album(o, release)]
+        if same:
+            # Several albums of one name (already in the library): the fullest.
+            album_id = max(same, key=lambda o: (len(o.songs), o.id)).id
+            if not quiet:
+                log.info("first use of %s: the same album as %s, its songs added there",
+                         ref, _named(next(o for o in same if o.id == album_id)))  # fmt: skip
+            return album_id
+        grouped = next((o for e, o in found if _would_group(e, release)), None)
+        if grouped is not None:
+            # Navidrome keeps a rolled-back placeholder as a missing song of the album it
+            # joined: refused before writing, not undone after.
+            if not quiet:
+                log.info("first use of %s refused: its songs would join %s",
+                         ref, _named(grouped))  # fmt: skip
+            raise ChoiceRefused(
+                "the release's songs would join an owned album", category="album_collision"
+            )
+        return None
+
+    async def claims(self, release: CatalogRelease) -> bool:
+        """Whether a first use of the exact release would go to an owned album rather than
+        add it as an album of its own (a look, nothing written): its songs then complete
+        the person's own album, for nobody's daily limit - also before the background check
+        saved that album's match - or the use is refused without writing. ``first_use``
+        decides again under the album's locks; a release added as an album of its own after
+        all is counted at its write. Navidrome not answering: False."""
+        try:
+            return await self._claim(release, quiet=True) is not None
+        except ChoiceRefused:
+            return True  # (refused without writing: nothing to count)
+        except NavidromeError:
+            return False
 
     async def _same_title(self, release: CatalogRelease) -> list[tuple[dict[str, Any], OwnedAlbum]]:
         """(Navidrome's album entry, the owned album) for every owned album of the
@@ -888,12 +954,11 @@ class Fills:
     async def matched_release(self, release: CatalogRelease) -> CatalogRelease | None:
         """An existing, still-valid owned-album plan for this title and artist.
 
-        This lookup is read-only: unlike showing a complete album, it never
-        queues an automatic fill. A preview may prefer this edition's recordings.
+        This lookup is read-only. A preview may prefer this edition's recordings.
         """
         rows = await self.store.fetchall(
             "SELECT album_id FROM album_matches WHERE scope=? AND plan IS NOT NULL"
-            " AND json_valid(plan) AND outcome IN ('filled','deferred')"
+            " AND json_valid(plan) AND outcome = 'deferred'"
             " AND json_extract(plan, '$.release.title')=?"
             " AND json_extract(plan, '$.release.artist')=? ORDER BY album_id",
             [self.scope, release.title, release.artist],
@@ -907,17 +972,24 @@ class Fills:
                 return decision.release
         return None
 
-    async def fill_album(self, album_id: str, trigger: str) -> Decision | None:
-        """Fill an owned album shown complete, on its first use."""
-        decision = await self.fill(album_id, trigger=trigger)
+    async def fill_album(
+        self, album_id: str, trigger: str, *, release_ref: str | None = None
+    ) -> Decision | None:
+        """Fill an owned album shown complete, on its first use (``trigger``: the use).
+        The installation's own addition: never counted against the daily limit of the
+        account whose use it is. ``release_ref``: the use was of that release's song (an
+        old ID of a fill the cleanup took out) - the album is filled only while that
+        release is its plan, checked under its locks; else nothing is done (None)."""
+        with adding_for(None):
+            decision = await self.fill(album_id, trigger=trigger, release_ref=release_ref)
         if decision is not None and decision.outcome == "failed":
             log.info("fill on first use (%s) failed: %s", trigger, decision.reason)
         return decision
 
     def exposed(self, client: tuple[str, str], album_ids: Iterable[str]) -> None:
         """Albums a search result or an artist page shows to ``client``: the first few are
-        matched in the background, in the order they came, ahead of the (later) library
-        pass - unless the client has been shown many in a short time (walking pages)."""
+        matched in the background, in the order they came, ahead of the (later) background
+        check - unless the client has been shown many in a short time (walking pages)."""
         wanted = [a for a in album_ids if a and "." not in a][:PER_ANSWER]
         kept = [a for a in wanted if self.exposures.note(client, a) is Burst.NO]
         self._enqueue(kept)
@@ -940,11 +1012,8 @@ class Fills:
             while self._queue:
                 album_id = self._queue.pop(0)
                 try:
-                    if await self._candidate(album_id, auto=True):
-                        await self._start(album_id, auto=True).wait()
-                        if await self._candidate(album_id, auto=True):
-                            # A view's match (which fills nothing) had the album meanwhile.
-                            await self._start(album_id, auto=True).wait()
+                    if await self._candidate(album_id, background=True):
+                        await self._start(album_id, background=True).wait()
                         await anyio.sleep(self.pause)
                 except Exception as exc:  # the next album still gets its turn
                     log.warning("background match failed: %s", type(exc).__name__)
@@ -953,10 +1022,9 @@ class Fills:
         finally:
             self._working = False
 
-    def _start(self, album_id: str, *, auto: bool = False, hold: bool = False) -> anyio.Event:
-        """The album's fill, started once (in the background when possible). ``auto``: an
-        automatic fill (the fill policy applies); ``hold``: a view's match, which fills
-        nothing."""
+    def _start(self, album_id: str, *, background: bool = False) -> anyio.Event:
+        """The album's match, started once (in the background when possible); it fills
+        nothing. ``background``: a background match (a deferred album is left as it is)."""
         running = self._running.get(album_id)
         if running is not None:
             return running
@@ -964,15 +1032,7 @@ class Fills:
 
         async def run() -> None:
             try:
-                decision = await self.fill(album_id, auto=auto, hold=hold)
-                if (
-                    hold
-                    and self.auto_fill
-                    and decision is not None
-                    and decision.deferred
-                    and self.policy.allows(decision.owned, decision.tracks)
-                ):
-                    self._enqueue([album_id])  # filled automatically, paced
+                await self.fill(album_id, background=background)
             except Exception as exc:  # recorded as failed by fill(); never in the way
                 log.warning("fill of an album failed: %s", type(exc).__name__)
             finally:
@@ -983,11 +1043,11 @@ class Fills:
         self.spawn(run)
         return done
 
-    # --- the library pass's turn ------------------------------------------------------------
+    # --- the background check's turn ---------------------------------------------------------
 
     async def wait_idle(self) -> None:
-        """Until the pass may go on: opened and shown albums go first, and nothing is asked
-        while the catalog rests after failing."""
+        """Until the background check may go on: opened and shown albums go first, and
+        nothing is asked while the catalog rests after failing."""
         # Several conditions, one of them a time: checked twice a second.
         while self._busy():  # noqa: ASYNC110
             await anyio.sleep(IDLE_POLL)
@@ -1006,24 +1066,21 @@ class Fills:
         self,
         album_id: str,
         *,
-        dry_run: bool = False,
         mind_rest: bool = True,
-        auto: bool = False,
-        songs: int = 0,
+        background: bool = False,
         owned: OwnedAlbum | None = None,
-        act_negative_plan: bool = False,
         navidrome_errors: bool = True,
+        songs: int | None = None,
     ) -> bool:
-        """Worth matching: not a catalog release, not filled, not matched, or a stale
-        negative (a failure is tried again after a while, a review an automatic pick
-        settles once picks are on);
-        not while the catalog rests after failing (unless
-        ``mind_rest`` is off: the caller waits for the rest itself). A dry run's plan is
-        acted on (``dry_run``: it is already planned). A deferred album is filled on first
-        use (not ``auto``), and automatically (``auto``) only once the fill policy allows
-        it (``songs``: how many it has now, when the caller knows). With automatic fills off
-        (a dry run of the library pass) nothing saved is acted on automatically: only new
-        matches, stale negatives and failures whose wait is over."""
+        """Worth matching (or, on its first use, filling): not a catalog release, not
+        filled, and not matched, a stale negative, a failure whose wait is over, an album
+        found complete whose files changed since (``_complete_stale``; ``songs``: its
+        number of songs now, when known), or an album shown complete - by a view (its plan
+        may no longer fit the owned songs) or its first use, never by a ``background``
+        match; not while the catalog rests after failing (unless ``mind_rest`` is off: the
+        caller waits for the rest itself). Albums that need a look, or that an
+        administrator chose not to complete, are decided: nothing matches them again by
+        itself."""
         if not album_id or "." in album_id or (mind_rest and self.resting):
             return False  # nothing, a catalog ID, or resting
         if await self._filled(album_id):
@@ -1031,32 +1088,58 @@ class Fills:
         row = await self._row(album_id)
         if row is None:
             return True
-        if auto and row["cleaned_at"] is not None:
-            return False  # its fill was taken out as unused: its next use fills it
         if row["outcome"] == "none":
             try:
-                stale = await self._negative_stale(album_id, row, owned)
+                return await self._negative_stale(album_id, row, owned)
             except NavidromeError:
                 if not navidrome_errors:
                     raise
                 return False  # an outage is not new metadata or a negative match
-            # Switching the pass on settles a fresh dry-run negative without another
-            # catalog query. Views still leave plans with nothing to add to the pass.
-            return stale or (
-                act_negative_plan
-                and bool(row["planned"])
-                and not dry_run
-                and (not auto or self.auto_fill)
-            )
         if row["outcome"] == "deferred":
-            owned_count = max(int(row["owned_songs"]), songs)
-            allowed = self.auto_fill and self.policy.allows(owned_count, int(row["release_tracks"]))
-            return not dry_run and (not auto or allowed)
+            return not background
         if row["outcome"] == "failed":
             return self._retry_due(row)
-        if self._repick(row):
-            return True  # matched again under the automatic pick, also by a dry run
-        return bool(row["planned"]) and not dry_run and (not auto or self.auto_fill)
+        if row["outcome"] == "complete":
+            try:
+                return await self._complete_stale(album_id, row, owned, songs)
+            except NavidromeError:
+                if not navidrome_errors:
+                    raise
+                return False
+        return False
+
+    async def _complete_stale(
+        self, album_id: str, row: Any, owned: OwnedAlbum | None, songs: int | None
+    ) -> bool:
+        """Whether an album found complete - by its files' track totals, by a release
+        that has nothing more, or as perhaps a whole standard edition - is to be matched
+        again because its files changed: another number of songs than then (``songs``:
+        Navidrome's count now, from the background check's list, no request), or, a week
+        after it was found complete, other owned songs than then (one request, within the
+        run's ``complete_reads``; the same ones: not asked again for a week)."""
+        if songs is None and owned is not None:
+            songs = len(owned.songs)
+        if songs is not None and songs != int(row["owned_songs"] or 0):
+            return True
+        if self.clock() - float(row["checked_at"]) < self.negative_seconds:
+            return False
+        if owned is None:
+            if self.complete_reads <= 0:
+                return False  # (a later run looks)
+            self.complete_reads -= 1
+        owned = owned if owned is not None else await self._owned(album_id)
+        if owned is None:
+            return False
+        now = owned_fingerprint(owned)
+        if row["owned_fingerprint"] and row["owned_fingerprint"] != now:
+            return True
+        # As they were (or not seen then, by an earlier version): looked at again in a week.
+        await self.store.execute(
+            "UPDATE album_matches SET checked_at = ?, owned_fingerprint = ?"
+            " WHERE album_id = ? AND scope = ? AND outcome = 'complete'",
+            [self.clock(), now, album_id, self.scope],
+        )
+        return False
 
     async def _filled(self, album_id: str) -> bool:
         """Filled already, or a catalog album."""
@@ -1067,15 +1150,11 @@ class Fills:
 
     async def _row(self, album_id: str) -> Any:
         return await self.store.fetchone(
-            "SELECT outcome, reason, attempts, checked_at, planned, plan, owned_songs,"
-            " release_tracks, cleaned_at, match_revision, owned_fingerprint, release_ref"
+            "SELECT outcome, reason, attempts, checked_at, plan, owned_songs, release_tracks,"
+            " match_revision, owned_fingerprint, release_ref, candidates"
             " FROM album_matches WHERE album_id = ? AND scope = ?",
             [album_id, self.scope],
         )
-
-    def _repick(self, row: Any) -> bool:
-        """A review an automatic pick settles, while picks are on: matched again."""
-        return self.auto_pick and row["outcome"] == "review" and row["reason"] in PICKABLE
 
     async def _negative_stale(
         self, album_id: str, row: Any, owned: OwnedAlbum | None = None
@@ -1099,37 +1178,12 @@ class Fills:
         wait = min(MAX_RETRY, self.retry_seconds * 2 ** max(0, int(row["attempts"]) - 1))
         return bool(self.clock() - float(row["checked_at"]) > wait)
 
-    async def would_fill(self, albums: set[str] | None = None) -> int:
-        """Albums with a plan that an automatic fill would fill now: a dry run's plans and
-        albums kept to fill on first use, that the fill policy allows now (it may have
-        changed since they were matched) - the pass switched on fills them, a view while it
-        is off. Not those whose fill the cleanup took out, nor ones no longer in the
-        library (``albums``: those it has)."""
-        rows = await self.store.fetchall(
-            "SELECT album_id, owned_songs, release_tracks FROM album_matches WHERE scope = ?"
-            " AND (outcome = 'deferred' OR (outcome = 'filled' AND planned = 1))"
-            " AND cleaned_at IS NULL AND album_id NOT IN (SELECT owned_album_id FROM releases"
-            " WHERE owned_album_id IS NOT NULL)",  # filled already (another catalog's)
-            [self.scope],
-        )
-        return sum(
-            1
-            for row in rows
-            if (albums is None or row["album_id"] in albums)
-            and self.policy.allows(int(row["owned_songs"] or 0), int(row["release_tracks"] or 0))
-        )
-
-    async def due(self, album_id: str, *, dry_run: bool = False, songs: int = 0) -> bool:
-        """Whether the library pass has anything to do for this album (a rest of the
-        catalog aside: the pass waits for it)."""
+    async def due(self, album_id: str, *, songs: int | None = None) -> bool:
+        """Whether the background check has anything to do for this album (a rest of the
+        catalog aside: the check waits for it). ``songs``: its number of songs now, as the
+        check's list of albums has it."""
         return await self._candidate(
-            album_id,
-            dry_run=dry_run,
-            mind_rest=False,
-            auto=True,
-            songs=songs,
-            act_negative_plan=True,
-            navidrome_errors=False,
+            album_id, mind_rest=False, background=True, navidrome_errors=False, songs=songs
         )
 
     async def fill(
@@ -1137,19 +1191,19 @@ class Fills:
         album_id: str,
         *,
         matcher: Matcher | None = None,
-        dry_run: bool = False,
         navidrome_errors: bool = True,
-        auto: bool = False,
-        hold: bool = False,
+        background: bool = False,
         trigger: str | None = None,
+        release_ref: str | None = None,
     ) -> Decision | None:
-        """Match the album and fill it if a release completes it; the outcome is kept. A
-        dry run only records what it would do. None: nothing to do (not a candidate, or not
-        an owned album). ``navidrome_errors`` off: a Navidrome error is raised rather than
-        recorded as the album's failure (the library pass stops instead). ``auto``: an
-        automatic fill, which the fill policy may defer to the album's first use; ``hold``:
-        a view's match, kept as ``deferred`` whatever the policy (the view then starts an
-        automatic fill if the policy allows it). ``trigger``: what the fill is for (logged).
+        """Match the album, and fill it on its first use (``trigger``: what the use is,
+        also logged) if a release completes it; the outcome is kept. ``release_ref``: only
+        from that release, while it is the album's saved plan (``fill_album``). Without a use, an
+        album a release completes is kept as shown complete (``deferred``): nothing else
+        fills. None: nothing to do (not a candidate, or not an owned album).
+        ``navidrome_errors`` off: a Navidrome error is raised rather than recorded as the
+        album's failure (the background check stops instead). ``background``: a background
+        match, which leaves an album shown complete as it is.
 
         The owned albums of one release (the same artist and title apart from edition
         words) are handled together, one at a time: the release comes from the one
@@ -1166,11 +1220,10 @@ class Fills:
                 members=members,
                 group=group,
                 matcher=matcher,
-                dry_run=dry_run,
                 navidrome_errors=navidrome_errors,
-                auto=auto,
-                hold=hold,
+                background=background,
                 trigger=trigger,
+                release_ref=release_ref,
             )
 
     async def _fill_held(
@@ -1180,21 +1233,22 @@ class Fills:
         members: AsyncExitStack,
         group: str,
         matcher: Matcher | None = None,
-        dry_run: bool = False,
         navidrome_errors: bool = True,
-        auto: bool = False,
-        hold: bool = False,
+        background: bool = False,
         trigger: str | None = None,
         recheck: bool = False,
+        release_ref: str | None = None,
     ) -> Decision | None:
-        """The ordinary match/fill with the group and album locks held."""
+        """The ordinary match/fill with the group and album locks held. ``recheck``: an
+        administrator's Check again - matched now, whatever is saved. ``release_ref``:
+        filled only from that release, while it is the album's saved plan."""
         # A saved plan is followed also while the catalog rests (it needs no catalog
         # request); a new match waits for the rest to end.
         owned: OwnedAlbum | None = None
         target: OwnedAlbum | None = None
         written = False  # files may have been written: what follows records, never asks
         row = await self._row(album_id)
-        if row is not None and row["outcome"] == "none":
+        if row is not None and row["outcome"] in ("none", "complete"):
             try:
                 owned = await self._owned(album_id)
             except NavidromeError:
@@ -1205,11 +1259,9 @@ class Fills:
                 return None
         if not recheck and not await self._candidate(
             album_id,
-            dry_run=dry_run,
-            auto=auto,
+            background=background,
             mind_rest=False,
             owned=owned,
-            act_negative_plan=not hold,
             navidrome_errors=navidrome_errors,
         ):
             return None
@@ -1223,13 +1275,20 @@ class Fills:
             member_states: dict[str, dict[str, Any] | None] = {}
             part = await self._part_of(owned)
             if part is not None:
-                # Its songs are on a filled album's release: matched again (the
-                # review list's "Match again"), another edition of that release would
-                # put the same songs in two albums.
+                # Its songs are on a filled album's release: another edition of that
+                # release would put the same songs in two albums.
                 as_part = Decision("review", part[0], None, {}, [part[2]], part[2])
-                await self._record(album_id, as_part, owned, planned=dry_run)
+                await self._record(album_id, as_part, owned)
                 return as_part
-            decision = None if dry_run or recheck else await self._planned(album_id, owned)
+            decision = None if recheck else await self._planned(album_id, owned)
+            if release_ref is not None and (
+                decision is None
+                or decision.release is None
+                or str(decision.release.ref) != release_ref
+            ):
+                # (An old ID of that release: its use is no use of another edition, nor of
+                # a plan that no longer fits the album.)
+                return None
             fresh = decision is None  # matched now (not a saved plan)
             if decision is None:
                 if self.resting:
@@ -1244,60 +1303,40 @@ class Fills:
                 await self._check_member_states(member_states)
                 if target.id != album_id and await self._filled(target.id):
                     return None  # recovery filled the target while the match waited
-                if auto and target.id != album_id:
-                    chosen = await self._row(target.id)
-                    if chosen is not None and chosen["cleaned_at"] is not None:
-                        # The release's album is one whose fill the cleanup took out:
-                        # only its own use fills it again, never automatically.
-                        # This album is its part (not matched again at each occasion).
-                        held = Decision("deferred", "", release_ref=decision.release_ref)
-                        held.parts = decision.parts
-                        await self._record_parts(target, held, planned=dry_run)
-                        return None
             if (
                 decision.outcome == "filled"
                 and decision.release is not None
                 and decision.release.incomplete
             ):
-                # A track of it could not be read: filling would leave a gap for good.
-                decision.outcome = "review"
-                decision.reason = INCOMPLETE
+                # A track of it could not be read: filling would leave a gap for good. It
+                # is tried again later.
+                decision = Decision("failed", INCOMPLETE, release_ref=decision.release_ref)
             if decision.outcome == "filled" and await self._in_library(decision.release_ref):
                 # Committed as a catalog album (or filling another owned album):
                 # filling this one too would show the release twice.
                 decision.outcome = "review"
                 decision.reason = IN_LIBRARY
-            if decision.outcome == "filled":
-                allowed = self.policy.allows(decision.owned, decision.tracks)
-                if allowed and not self.auto_fill and not dry_run and (hold or auto):
-                    # While the pass is a dry run: recorded as its plan (it would fill
-                    # the album), shown complete, filled on first use.
-                    decision.planned = True
-                elif hold or (auto and not allowed):
-                    decision.outcome = "deferred"
-                    decision.reason = f"{decision.owned_text}: " + (
-                        "filled automatically" if allowed
-                        else "shown complete, filled on first use"
-                    )  # fmt: skip
-            planned = dry_run or decision.planned
+            if decision.outcome == "filled" and trigger is None:
+                # Shown complete; its missing songs are added when one of them is used.
+                decision.outcome = "deferred"
+                decision.reason = f"{decision.owned_text}: shown complete, added when used"
             if fresh and decision.picked and decision.outcome in ("filled", "deferred"):
                 others = len(set(decision.candidates) - {decision.release_ref})
                 log.info(
                     "album matched by an automatic pick: %s (%d owned): %s, %d other"
-                    " release(s) plausible (%s)%s",
+                    " release(s) plausible (%s)",
                     _named(target),
                     len(target.songs),
                     decision.release_ref,
                     others,
                     decision.picked,
-                    " (dry run)" if planned else "",
                 )
-            if decision.outcome == "filled" and not planned:
+            if decision.outcome == "filled":
                 written = True
                 await self._materialize(target.id, target, decision, trigger)
-            elif decision.outcome == "review" and not planned:
+            elif decision.outcome == "review":
                 log.info(
-                    "album match needs review: %s (%d owned): %s",
+                    "album match needs a look: %s (%d owned): %s",
                     _named(target),
                     len(target.songs),
                     decision.reason,
@@ -1306,30 +1345,28 @@ class Fills:
             if isinstance(exc, NavidromeError) and not navidrome_errors:
                 raise
             if isinstance(exc, DailyLimitReached):
-                # The daily cap of the account whose use this fill is: nothing was written
-                # and the album's fill did not fail (it stays shown complete, with no
-                # wait before its next fill).
+                # Nothing was written and the album's fill did not fail (it stays shown
+                # complete, with no wait before its next fill).
                 raise
             reason = getattr(exc, "reason", None) or str(exc)
             named = f" for {_named(owned)}" if owned is not None else ""
             if isinstance(exc, CatalogError) and NEEDS_SIGN_IN in exc.reason:
                 # The catalog's add-on needs its operator to sign in (owner's decision
                 # 2026-11-12): no failure recorded, so the album stays due and is matched
-                # once it answers, with no wait doubled; and no rest, the pass goes on.
+                # once it answers, with no wait doubled; and no rest, the check goes on.
                 log.debug("album match waits for the catalog's sign-in%s", named)
                 return None
             if isinstance(exc, CatalogError) and exc.kind != "not_found":
                 self.resting_until = self.clock() + self.rest_seconds
             log.info("album match failed%s: %s", named, reason)
-            await self._record(
-                album_id, Decision("failed", reason), owned, planned=dry_run, begun=written
-            )
-            return Decision("failed", reason)
-        planned = dry_run or decision.planned
+            written_ref = decision.release_ref if written and decision is not None else None
+            failed = _failure(exc, written_ref) or Decision("failed", reason)
+            await self._record(album_id, failed, owned, begun=written)
+            return failed
         await self._check_member_states(member_states)
-        await self._record(target.id, decision, target, planned=planned, begun=written)
+        await self._record(target.id, decision, target, begun=written)
         if decision.outcome in ("filled", "deferred", "complete"):
-            await self._record_parts(target, decision, planned=planned, begun=written)
+            await self._record_parts(target, decision, begun=written)
         return decision
 
     async def _materialize(
@@ -1338,13 +1375,13 @@ class Fills:
         assert decision.release is not None
         started = time.monotonic()
         ref = str(decision.release.ref)
-        # One fill of a release at a time - the review list's choice, the pass, a view's fill
-        # and a commit of it alike (the release's lock): the second sees the first's result.
+        # One fill of a release at a time - a first use, an edition change and a commit of
+        # it alike (the release's lock): the second sees the first's result.
         async with self.engine.lock_for(ref):
             if await self._in_library(ref):
                 decision.outcome = "review"
                 decision.reason = IN_LIBRARY
-                log.info("album match needs review: %s (%d owned): %s (filled meanwhile)",
+                log.info("album match needs a look: %s (%d owned): %s (filled meanwhile)",
                          _named(owned), len(owned.songs), IN_LIBRARY)  # fmt: skip
                 return
             result, planned, linked = await self.engine.materialize_held(
@@ -1354,10 +1391,11 @@ class Fills:
                 share_positions=decision.shares,
             )
         await self.engine.back_placeholders(decision.release, result, planned, linked)
+        await self.replacements.landed(album_id)  # (old IDs that are songs again)
         self.fills += 1
         if result.album_id != album_id:
             decision.outcome = "review"
-            decision.reason = "the placeholders did not join the album"
+            decision.reason = SPLIT
         backed = 0
         for track, song in decision.backing.items():
             placeholder = result.created.get(track)
@@ -1409,7 +1447,6 @@ class Fills:
         the album of the group with the closest title (then the most songs), the others'
         songs playing for their tracks there, and they become its parts. Otherwise the
         album is matched as it is."""
-        pick = self.auto_pick
         others = await self._group(owned)
         # The title lock is already held. Keep every compatible member locked through
         # matching, materialization and recording, including a target other than owned.
@@ -1424,25 +1461,19 @@ class Fills:
             # settled while this album's negative was cached. Leave that decision intact.
             for other in others:
                 settled = await self._row(other.id)
-                if (
-                    settled is not None
-                    and settled["outcome"] != "none"
-                    and not self._repick(settled)
-                ):
-                    return owned, Decision(
-                        "review", "another owned album in this group has a settled match"
-                    )
+                if settled is not None and settled["outcome"] != "none":
+                    return owned, Decision("review", GROUP_SETTLED)
         if not others:
-            return owned, Decision.of(await matcher.match(owned, pick=pick))
+            return owned, Decision.of(await matcher.match(owned))
         members = [owned, *others]
         anchor = max(members, key=lambda o: (len(o.songs), o.id))
-        decision = Decision.of(await matcher.match(anchor, pick=pick))
+        decision = Decision.of(await matcher.match(anchor))
         release = decision.release
         if decision.outcome not in ("filled", "complete") or release is None:
             if anchor.id == owned.id:
                 return owned, decision
             # Nothing shared found.
-            return owned, Decision.of(await matcher.match(owned, pick=pick))
+            return owned, Decision.of(await matcher.match(owned))
         confirmed = [(anchor, decision.links)] + [
             (m, links)
             for m in members
@@ -1450,7 +1481,7 @@ class Fills:
         ]
         if owned.id not in {m.id for m, _ in confirmed}:
             # Not part of the release.
-            return owned, Decision.of(await matcher.match(owned, pick=pick))
+            return owned, Decision.of(await matcher.match(owned))
         if decision.outcome == "complete":  # the anchor owns every track: the rest are parts
             decision.parts = [m for m, _ in confirmed if m.id != anchor.id]
             return anchor, decision
@@ -1460,7 +1491,7 @@ class Fills:
             # (A pick keeps the release's numbering: a clash leaves the closest title - unless
             # two of the tracks it would add there share a place.)
             (clashes(best, release, links) and not decision.shares)
-            or (decision.shares and doubled(release, links))
+            or doubled(release, links)
             or complete_by_tags(best)
             # (A release without track numbers of its own: only an album numbered like its
             # order is filled - the anchor is, the matcher saw to it.)
@@ -1484,12 +1515,13 @@ class Fills:
             row = await self._row(album_id)
             if (dict(row) if row is not None else None) != before:
                 raise ChoiceRefused(
-                    "the album group changed; retry after checking Library", category="owned_plan"
+                    "the album group changed meanwhile; try again", category="owned_plan"
                 )
 
     async def _group(self, owned: OwnedAlbum) -> list[OwnedAlbum]:
         """The other owned albums of the same album artist and title (edition words aside):
-        filled ones, catalog albums and those the owner keeps as they are aside."""
+        filled ones, catalog albums and those an administrator chose not to complete
+        aside."""
         wanted = title_key(owned.title)
         answer = await self.navidrome.subsonic(
             "search3",
@@ -1527,39 +1559,31 @@ class Fills:
         owner: OwnedAlbum,
         decision: Decision,
         *,
-        planned: bool,
         conn: aiosqlite.Connection | None = None,
         begun: bool = False,
     ) -> None:
         """The matches of the release's parts - written, or, with ``conn``, as statements of
-        the caller's transaction."""
-        how = {"filled": "filled there", "deferred": "filled with it on first use"}.get(
+        the caller's transaction. An album an administrator chose not to complete stays
+        so."""
+        how = {"filled": "completed there", "deferred": "shown complete there"}.get(
             decision.outcome, "complete there"
         )
         reason = f"part of {_named(owner)} (album {owner.id}): {how}"
-        query = (
-            "SELECT outcome, planned, reason FROM album_matches WHERE album_id = ? AND scope = ?"
-        )
+        query = "SELECT outcome FROM album_matches WHERE album_id = ? AND scope = ?"
         for part in decision.parts:
             if conn is None:
                 row = await self.store.fetchone(query, [part.id, self.scope])
             else:
                 async with conn.execute(query, [part.id, self.scope]) as cursor:
                     row = await cursor.fetchone()
-            # The owner's choice, or a real outcome a dry run leaves alone - not a review an
-            # automatic pick settles (it would be matched again at every pass).
-            real = planned and not row["planned"] if row is not None else False
-            if row is not None and (row["outcome"] == "kept" or (real and not self._repick(row))):
+            if row is not None and row["outcome"] == "kept":
                 continue
             part_decision = Decision(
                 "review", reason, None, {}, [str(decision.release_ref)], decision.release_ref
             )
-            await self._record(
-                part.id, part_decision, part, planned=planned, conn=conn, begun=begun
-            )
-            if not planned:
-                log.info("album match needs review: %s (%d owned): %s",
-                         _named(part), len(part.songs), reason)  # fmt: skip
+            await self._record(part.id, part_decision, part, conn=conn, begun=begun)
+            log.info("album is part of another: %s (%d owned): %s",
+                     _named(part), len(part.songs), reason)  # fmt: skip
 
     async def _part_of(self, owned: OwnedAlbum) -> tuple[str, str, str] | None:
         """(the part reason, the album's name, the release) of an owned album that is a part
@@ -1588,7 +1612,7 @@ class Fills:
             if confirm(owned, release) is None:
                 continue  # a song of its own: an album of its own
             name = f"{artist or '?'} - {title}"
-            reason = f"part of {name} (album {row['owned_album_id']}): filled there"
+            reason = f"part of {name} (album {row['owned_album_id']}): completed there"
             return reason, name, str(row["ref"])
         return None
 
@@ -1601,19 +1625,19 @@ class Fills:
     async def _planned(
         self, album_id: str, owned: OwnedAlbum, *, recover: bool = False
     ) -> Decision | None:
-        """A dry run's plan for the album, as long as its owned songs are as they were then
-        (a retag - track totals, numbers, titles - can change what the album needs)."""
+        """The plan of an album shown complete (``recover``: also one a failed fill kept),
+        as long as its owned songs are as they were then (a retag - track totals, numbers,
+        titles - can change what the album needs). Its outcome is ``filled``: what its use
+        does."""
         row = await self.store.fetchone(
             "SELECT outcome, reason, release_ref, candidates, plan, picked, checked_at,"
             " match_revision, owned_fingerprint FROM album_matches"
-            " WHERE album_id = ? AND scope = ? AND (outcome != 'failed' OR ?)"
-            " AND (planned = 1 OR outcome = 'deferred' OR (outcome = 'failed' AND ?))",
-            [album_id, self.scope, recover, recover],
+            " WHERE album_id = ? AND scope = ?"
+            " AND (outcome = 'deferred' OR (outcome = 'failed' AND ?))",
+            [album_id, self.scope, recover],
         )
-        if row is None or not row["plan"] or self._repick(row):
-            return None  # (a dry run's review a pick may settle now: matched again)
-        if await self._negative_stale(album_id, row, owned):
-            return None  # a dry run's old negative must not bypass the freshness gate
+        if row is None or not row["plan"]:
+            return None
         try:
             plan = json.loads(row["plan"])
             if plan["owned"] != _fingerprint(owned):
@@ -1641,33 +1665,32 @@ class Fills:
             # track's. Matched again; so is a plan saved without the ISRCs it saw. A new
             # year, or an ISRC where none was known, keeps the plan.
             return None
-        # A deferred album is filled now (its first use; an automatic fill or a view defers
-        # it again), without the reason it was deferred for.
-        deferred = row["outcome"] in ("deferred", "failed")
-        outcome = "filled" if deferred else row["outcome"]
-        if outcome == "filled" and release is None:
+        # Filled now on its first use (a match without a use keeps it shown complete), without
+        # the reason it was shown complete for.
+        if release is None or doubled(release, links):
+            # (Two songs it would add share a place: a plan saved before that was refused
+            # everywhere is matched again.)
             return None
         candidates = [c for c in str(row["candidates"]).split(",") if c]
-        reason = "" if deferred else row["reason"]
-        decision = Decision(outcome, reason, release, links, candidates, row["release_ref"])
+        decision = Decision("filled", "", release, links, candidates, row["release_ref"])
         decision.backing = backing
         decision.picked = str(row["picked"] or "")
         decision.shares = shares or bool(decision.picked)
         return decision
 
-    # --- the review list's actions --------------------------------------------------------
+    # --- an administrator's actions -----------------------------------------------------
 
     @contextmanager
     def guard_decisions(self, authorize: Callable[[], Awaitable[None]]) -> Iterator[None]:
-        """Carry out this task's owner actions (``choose``, ``keep``, ``rematch`` and the
-        match that follows, ``recheck``) only while ``authorize`` agrees: it is asked again
-        after the action's waits - for locks, Navidrome, the catalog - immediately before
-        a decision is deleted or recorded, and refuses by raising; the action then ends
-        with ``Unauthorized`` and that decision stays as it was. What records a write
-        already begun (a fill's result, its failure) never asks: a refusal must not
-        leave the library and its records apart. For someone acting through another's
-        authority - an agent - whose authority can end while the action waits; the
-        dashboard's own actions set none."""
+        """Carry out this task's administrator actions (``change_edition``,
+        ``dont_complete``, ``check_again``, ``complete_again``) only while ``authorize``
+        agrees: it is asked again after the action's waits - for locks, Navidrome, the
+        catalog - immediately before a decision is recorded, and refuses by raising; the
+        action then ends with ``Unauthorized`` and that decision stays as it was. What
+        records a write already begun (a fill's result, its failure, a removal's
+        transaction) never asks: a refusal must not leave the library and its records
+        apart. For someone acting through another's authority - an agent - whose authority
+        can end while the action waits; the dashboard's own actions set none."""
         token = self._decision_guards.set((*self._decision_guards.get(), authorize))
         try:
             yield
@@ -1685,91 +1708,59 @@ class Fills:
                 raise Unauthorized(str(reason)) from None
 
     async def _expect(self, album_id: str, expected: str | None) -> None:
-        """Under the album's locks: its match is still in the state the owner was shown
-        (``expected``; None: whatever it is now), else ``Changed``."""
+        """Under the album's locks: its match is still in the state the administrator was
+        shown (``expected``; None: whatever it is now), else ``Changed``."""
         if expected is None:
             return
         row = await self.store.fetchone(
-            "SELECT outcome, release_ref, reason, candidates, picked, planned FROM album_matches"
+            "SELECT outcome, release_ref, reason, candidates, picked FROM album_matches"
             " WHERE album_id = ? AND scope = ?",
             [album_id, self.scope],
         )
         if row is None or match_state(row, await self._filled(album_id)) != expected:
             raise Changed
 
-    async def choose(
-        self, album_id: str, release_ref: str, *, expected: str | None = None
-    ) -> Decision:
-        """Fill the album from a release the owner chose (the review list). Raises
-        ``ChoiceRefused`` when the release cannot fill it, ``Changed`` when its match is no
-        longer in the state the owner was shown (``expected``)."""
+    def _chosen_ref(self, release_ref: str) -> CatalogRef:
         try:
             ref = CatalogRef.parse(release_ref)
         except ValueError:
             raise ChoiceRefused("not a catalog release") from None
-        catalog = self.matcher.catalog
-        if ref.catalog != catalog.key:
+        if ref.catalog != self.matcher.catalog.key:
             raise ChoiceRefused("a release of another catalog")
-        group = await self._group_key(album_id)
-        # The group's lock, then the album's, as a fill takes them (the pass may be filling
-        # this album from the group's release at this moment).
-        async with self._locks.hold(group), self._locks.hold(album_id):
-            await self._expect(album_id, expected)
-            filled = await self.store.fetchone(
-                "SELECT 1 FROM releases WHERE album_id = ? OR owned_album_id = ?",
-                [album_id, album_id],
+        return ref
+
+    async def _fitting(
+        self, owned: OwnedAlbum, ref: CatalogRef
+    ) -> tuple[CatalogRelease, dict[CatalogRef, str], bool]:
+        """(The chosen release as the catalog has it, catalog track -> owned song, whether a
+        track it adds takes an owned song's disc and number): every owned song is on it,
+        and it can complete the album - else ``ChoiceRefused`` with why not."""
+        if complete_by_tags(owned):
+            raise ChoiceRefused("the owned files' track totals say every track is there")
+        try:
+            release = await self.matcher.catalog.album(ref.id)
+        except CatalogError as exc:
+            if exc.kind == "not_found":
+                raise ChoiceRefused("the catalog has no such release") from None
+            raise
+        if release.incomplete:
+            raise ChoiceRefused("the catalog's track list of this release is incomplete")
+        links = confirm(owned, release)
+        if links is None:
+            raise ChoiceRefused("an owned track is not on this release")
+        # (Like a pick, the chosen release keeps its numbering; never two added songs at
+        # one place.)
+        shares = clashes(owned, release, links)
+        if doubled(release, links):
+            raise ChoiceRefused("the release has two tracks to add at one disc and track number")
+        if not release.numbered and displaced(owned, release, links):
+            raise ChoiceRefused(
+                "the catalog lists this release's tracks without numbers, and the"
+                " owned files are numbered differently from its order"
             )
-            if filled is not None:
-                raise ChoiceRefused("the album is already filled (or a catalog album)")
-            owned = await self._owned(album_id)
-            if owned is None:
-                raise ChoiceRefused("not an owned album")
-            if (part := await self._part_of(owned)) is not None:
-                raise ChoiceRefused(f"its songs are part of {part[1]}, filled already")
-            if complete_by_tags(owned):
-                raise ChoiceRefused("the owned files' track totals say every track is there")
-            try:
-                release = await catalog.album(ref.id)
-            except CatalogError as exc:
-                if exc.kind == "not_found":
-                    raise ChoiceRefused("the catalog has no such release") from None
-                raise
-            if release.incomplete:
-                # A track of it could not be read: filling would leave a gap for good.
-                raise ChoiceRefused("the catalog's track list of this release is incomplete")
-            links = confirm(owned, release)
-            if links is None:
-                raise ChoiceRefused("an owned track is not on this release")
-            shares = clashes(owned, release, links)
-            if shares and not self.auto_pick:
-                raise ChoiceRefused("a track it would add takes an owned track's position")
-            if shares and doubled(release, links):
-                raise ChoiceRefused(
-                    "the release has two tracks to add at one disc and track number"
-                )
-            if not release.numbered and displaced(owned, release, links):
-                raise ChoiceRefused(
-                    "the catalog lists this release's tracks without numbers, and the"
-                    " owned files are numbered differently from its order"
-                )
-            if await self._in_library(str(release.ref)):
-                raise ChoiceRefused(IN_LIBRARY)
-            chosen = str(release.ref)
-            # The releases the match considered stay listed: another can be chosen later.
-            considered = await self._considered(album_id, chosen)
-            decision = Decision("filled", CHOSEN, release, links, considered, chosen)
-            decision.shares = shares
-            written = False
-            if len(links) == len(release.tracks):
-                decision.outcome = "complete"
-            else:
-                await self._decidable()  # (and the engine asks its own guards as it writes)
-                written = True
-                await self._materialize(album_id, owned, decision)
-                if decision.reason == IN_LIBRARY:
-                    raise ChoiceRefused(IN_LIBRARY)  # filled meanwhile, elsewhere
-            await self._record(album_id, decision, owned, begun=written)
-            return decision
+        if await self._in_library(str(release.ref)):
+            raise ChoiceRefused(IN_LIBRARY)
+        return release, links, shares
 
     async def _considered(self, album_id: str, *first: str) -> list[str]:
         """The releases the album's match lists, ``first`` leading them."""
@@ -1783,193 +1774,243 @@ class Fills:
             found += [ref for ref in listed if ref and ref not in found]
         return list(dict.fromkeys(found))
 
-    async def change(self, album_id: str, release_ref: str, take_out: TakeOut) -> Decision:
-        """Fill a filled album from another release the owner chose (the wrong edition was
-        filled). The chosen release must fit the album as a review choice must
-        (``ChoiceRefused``). Then the songs the fill added are taken out by ``take_out`` -
-        the cleanup's removal of one release: nothing anyone used goes (``InUse``: the
-        album stays as it is) - with the album's match written in the removal's own
-        transaction as the chosen release's plan, and the album is filled from it. When
-        that fill does not happen now (``FillPending``), the plan and the replacement's
-        record stay: the album is shown complete with the chosen release, and Shijhon
-        finishes the replacement itself (``finish_change``). The decision
-        says how many songs went (``removed``); its outcome is ``filled``, ``complete``
-        (the chosen release adds nothing) or ``review`` (its songs did not join the album,
-        or it was added to the library as an album of its own meanwhile)."""
-        try:
-            ref = CatalogRef.parse(release_ref)
-        except ValueError:
-            raise ChoiceRefused("not a catalog release") from None
-        catalog = self.matcher.catalog
-        if ref.catalog != catalog.key:
-            raise ChoiceRefused("a release of another catalog")
+    async def _with_parts(
+        self,
+        owned: OwnedAlbum,
+        decision: Decision,
+        links: dict[CatalogRef, str],
+        held: AsyncExitStack,
+        album_id: str,
+    ) -> list[str]:
+        """One release, one album: the group's other albums whose songs are all on the
+        decision's release become its parts - their songs play for its tracks here - (held
+        locked); returns those that were parts of the album and are not on this release:
+        parts no longer, matched again as albums of their own."""
+        assert decision.release is not None
+        others = await self._group(owned)
+        for other in sorted(others, key=lambda album: album.id):
+            await held.enter_async_context(self._locks.hold(other.id))
+        for member in others:
+            member_links = confirm(member, decision.release)
+            if member_links is None:
+                continue
+            decision.parts.append(member)
+            for track, song in member_links.items():
+                if track not in links and track not in decision.backing:
+                    decision.backing[track] = song
+        parts = {part.id for part in decision.parts}
+        return [
+            member.id
+            for member in others
+            if member.id not in parts and await self._is_part_of(member.id, album_id)
+        ]
+
+    async def change_edition(
+        self,
+        album_id: str,
+        release_ref: str,
+        take_out: TakeOut | None,
+        *,
+        expected: str | None = None,
+    ) -> Decision:
+        """Complete the album from another release an administrator chose (Shijhon picked
+        the wrong edition). The chosen release must fit the album (``ChoiceRefused``).
+
+        Nothing of the chosen release is written here: the album is shown complete with it
+        (``deferred``; ``complete`` when the release adds nothing), and its songs are added
+        on the album's next use, as any album shown complete. Songs added from the old
+        release are taken out first by ``take_out`` - the cleanup's removal of one release:
+        nothing anyone used goes (``InUse``: the album stays as it is) - with the album's
+        new match and the old songs' retired IDs written in the removal's own transaction.
+        Records of releases the cleanup took out of the album before go too (their old IDs
+        must not add another edition back); the chosen release's own record stays while its
+        songs and their places agree with the new plan (``record_fits``), so its old IDs
+        still add it back as it was - one saved with another track list goes too. The
+        decision says how many songs went (``removed``). ``Changed``: the album's match is
+        no longer as the administrator was shown it."""
+        ref = self._chosen_ref(release_ref)
         group = await self._group_key(album_id)
         # The group's lock, then the album's, as every fill of it takes them: nothing
         # matches, fills or decides the album between its old release and its new one. The
         # group's other albums are held too, as a match of the group holds them: which of
         # them are parts of the chosen release is decided here.
         async with self._locks.hold(group), self._locks.hold(album_id), AsyncExitStack() as held:
+            await self._expect(album_id, expected)
             filling = await self.store.fetchall(
                 "SELECT ref FROM releases WHERE owned_album_id = ?", [album_id]
             )
-            if not filling:
-                raise ChoiceRefused("the album is not filled")
-            if len(filling) > 1:
-                raise ChoiceRefused("the album is filled from more than one release")
-            current = str(filling[0]["ref"])
+            if filling:
+                return await self._change_filled(album_id, ref, filling, take_out, held)
+            if await self._filled(album_id):
+                raise ChoiceRefused("a catalog album")
+            row = await self._row(album_id)
+            if row is None or row["outcome"] != "deferred":
+                raise ChoiceRefused("the album is not completed")
+            current = str(row["release_ref"] or "")
             if current == str(ref):
-                raise ChoiceRefused("the album is filled from this release")
+                raise ChoiceRefused("the album is completed from this release")
             owned = await self._owned(album_id)
             if owned is None:
                 raise ChoiceRefused("not an owned album")
-            if complete_by_tags(owned):
-                raise ChoiceRefused("the owned files' track totals say every track is there")
-            try:
-                release = await catalog.album(ref.id)
-            except CatalogError as exc:
-                if exc.kind == "not_found":
-                    raise ChoiceRefused("the catalog has no such release") from None
-                raise
-            if release.incomplete:
-                raise ChoiceRefused("the catalog's track list of this release is incomplete")
-            links = confirm(owned, release)
-            if links is None:
-                raise ChoiceRefused("an owned track is not on this release")
-            shares = clashes(owned, release, links)
-            if shares and not self.auto_pick:
-                raise ChoiceRefused("a track it would add takes an owned track's position")
-            if shares and doubled(release, links):
-                raise ChoiceRefused(
-                    "the release has two tracks to add at one disc and track number"
-                )
-            if not release.numbered and displaced(owned, release, links):
-                raise ChoiceRefused(
-                    "the catalog lists this release's tracks without numbers, and the"
-                    " owned files are numbered differently from its order"
-                )
+            release, links, shares = await self._fitting(owned, ref)
             chosen = str(release.ref)
-            if await self._in_library(chosen):
-                raise ChoiceRefused(IN_LIBRARY)
             considered = await self._considered(album_id, chosen, current)
-            decision = Decision("filled", CHANGED, release, links, considered, chosen)
-            decision.shares = shares
-            # One release, one album: the group's other albums whose songs are all on the
-            # chosen release are its parts - their songs play for its tracks here - and
-            # those that were the old release's parts and are not on this one are parts no
-            # longer (matched again, as albums of their own).
-            others = await self._group(owned)
-            for other in sorted(others, key=lambda album: album.id):
-                await held.enter_async_context(self._locks.hold(other.id))
-            for member in others:
-                member_links = confirm(member, release)
-                if member_links is None:
-                    continue
-                decision.parts.append(member)
-                for track, song in member_links.items():
-                    if track not in links and track not in decision.backing:
-                        decision.backing[track] = song
-            parts = {part.id for part in decision.parts}
-            were_parts = [
-                member.id
-                for member in others
-                if member.id not in parts and await self._is_part_of(member.id, album_id)
-            ]
             complete = len(links) == len(release.tracks)
-            # The album's match once its old release is out, in the removal's transaction:
-            # complete with the chosen release when it adds nothing; else its plan.
-            planned = Decision(
+            decision = Decision(
                 "complete" if complete else "deferred",
-                CHANGED if complete else f"{decision.owned_text}: {CHANGED}",
+                CHANGED if complete else f"{len(links)} owned, of {len(release.tracks)}: {CHANGED}",
                 release,
                 links,
                 considered,
                 chosen,
             )
-            planned.shares, planned.backing, planned.parts = (
-                shares,
-                decision.backing,
-                decision.parts,
-            )
-            songs = [
-                str(row["song_id"])
-                for row in await self.store.fetchall(
-                    "SELECT song_id FROM placeholders WHERE release_ref = ?", [current]
-                )
-            ]
-            replacements = self.replacements
-
-            async def also(conn: aiosqlite.Connection) -> None:
-                """With the old release's rows, in one transaction: the album's new match
-                (a plan only this replacement or the album's next use fills, never the fill
-                policy), its parts, and the replacement's record."""
-                await self._record(album_id, planned, owned, conn=conn)
-                await conn.execute(
-                    "UPDATE album_matches SET cleaned_at = ? WHERE album_id = ? AND scope = ?"
-                    " AND outcome = 'deferred'",
-                    [self.clock(), album_id, self.scope],
-                )
-                await self._record_parts(owned, planned, planned=False, conn=conn)
-                for part in were_parts:
-                    await conn.execute(
-                        "DELETE FROM album_matches WHERE album_id = ? AND scope = ?"
-                        " AND outcome = 'review' AND reason LIKE 'part of %'",
-                        [part, self.scope],
+            decision.shares = shares
+            were_parts = await self._with_parts(owned, decision, links, held, album_id)
+            await self._decidable()  # (the transaction's statements do not ask)
+            retired: dict[str, list[str]] = {}
+            try:
+                async with self.store.transaction() as conn:
+                    await self._record(album_id, decision, owned, conn=conn)
+                    await self._record_parts(owned, decision, conn=conn)
+                    for part in were_parts:
+                        await conn.execute(
+                            "DELETE FROM album_matches WHERE album_id = ? AND scope = ?"
+                            " AND outcome = 'review' AND reason LIKE 'part of %'",
+                            [part, self.scope],
+                        )
+                    # (Another edition's songs the cleanup took out: their old IDs must not
+                    # add them back to an album completed from this one - nor this one's,
+                    # unless its record agrees with the album's new plan.)
+                    retired = await self.engine.retire_records(
+                        conn, album_id, keep=release, links=links
                     )
-                await replacements.record(
-                    conn, album_id, self.scope, current, chosen, songs, unfinished=not complete
-                )
-
-            # From here until the album is filled - or that failed - a use of one of the
-            # old songs that reaches Shijhon waits (``Replacements``).
-            async with replacements.under_way(album_id, songs):
-                try:
-                    taken = await take_out(current, also)
-                except Exception:
-                    # A failure once the removal's transaction was done (its last steps)
-                    # does not undo it: the replacement goes on from its record.
-                    if await self._in_library(current):
-                        raise  # nothing went: as it was
-                    taken = Removal(removed=len(songs))
-                finally:
-                    # Whatever became of it - also a stop right after its transaction -
-                    # what it wrote is known to the requests that look IDs up.
+                    if retired:
+                        await self.replacements.retire(conn, album_id, retired)
+            finally:
+                if retired:
                     with anyio.CancelScope(shield=True):
-                        await replacements.recorded(album_id)
-                if taken.refused:
-                    raise ChoiceRefused(taken.refused)
-                if taken.kept:
-                    raise InUse(taken.kept)
-                if not taken.removed:
-                    raise ChoiceRefused(
-                        "the release it is filled from added no songs that could be taken out"
-                    )
-                log.info(
-                    "%s: %d song(s) of %s taken out for another release the owner chose (%s)",
-                    _named(owned),
-                    taken.removed,
-                    current,
-                    chosen,
+                        await self.engine.forget_records(retired)
+                        await self.replacements.recorded(album_id)
+            log.info(
+                "%s: shown complete with %s in place of %s (an administrator's choice)",
+                _named(owned),
+                chosen,
+                current or "its earlier release",
+            )
+            return decision
+
+    async def _change_filled(
+        self,
+        album_id: str,
+        ref: CatalogRef,
+        filling: list[Any],
+        take_out: TakeOut | None,
+        held: AsyncExitStack,
+    ) -> Decision:
+        """``change_edition`` of an album songs were added to, with its locks held: the
+        added songs are taken out (nobody used any of them), and in the removal's own
+        transaction the chosen release becomes the album's plan and the old songs' IDs
+        are retired. Nothing of the chosen release is written here: its songs are added
+        on the album's next use, as any album shown complete."""
+        if len(filling) > 1:
+            raise ChoiceRefused("the album is filled from more than one release")
+        current = str(filling[0]["ref"])
+        if current == str(ref):
+            raise ChoiceRefused("the album is filled from this release")
+        owned = await self._owned(album_id)
+        if owned is None:
+            raise ChoiceRefused("not an owned album")
+        if take_out is None:
+            raise ChoiceRefused("songs added to it cannot be taken out here")
+        release, links, shares = await self._fitting(owned, ref)
+        chosen = str(release.ref)
+        considered = await self._considered(album_id, chosen, current)
+        complete = len(links) == len(release.tracks)
+        # The album's match once its old release is out, in the removal's transaction:
+        # complete with the chosen release when it adds nothing; else its plan.
+        planned = Decision(
+            "complete" if complete else "deferred",
+            CHANGED if complete else f"{len(links)} owned, of {len(release.tracks)}: {CHANGED}",
+            release,
+            links,
+            considered,
+            chosen,
+        )
+        planned.shares = shares
+        were_parts = await self._with_parts(owned, planned, links, held, album_id)
+        if not complete:
+            planned.reason = f"{planned.owned_text}: {CHANGED}"
+        # (The songs as they are now; the removal retires those it takes out, read under
+        # the release's lock - also a track a reading adds before it takes the lock.)
+        songs = [
+            str(row["song_id"])
+            for row in await self.store.fetchall(
+                "SELECT song_id FROM placeholders WHERE release_ref = ?", [current]
+            )
+        ]
+        replacements = self.replacements
+        retired: dict[str, list[str]] = {}
+        went: list[str] = []
+
+        async def also(conn: aiosqlite.Connection) -> None:
+            """With the old release's rows, in one transaction: the album's new match
+            (a plan its next use fills), its parts, and the IDs of the songs this removal
+            takes out retired (its own rows, read in it) - the records of other releases
+            the cleanup took out of it too (the chosen one's stays while it agrees with the
+            new plan: its old IDs add it back as it was)."""
+            async with conn.execute(
+                "SELECT song_id FROM placeholders WHERE release_ref = ?", [current]
+            ) as cursor:
+                went[:] = [str(r["song_id"]) for r in await cursor.fetchall()]
+            waiting(went)  # (uses of them wait until their record is read)
+            await self._record(album_id, planned, owned, conn=conn)
+            await self._record_parts(owned, planned, conn=conn)
+            for part in were_parts:
+                await conn.execute(
+                    "DELETE FROM album_matches WHERE album_id = ? AND scope = ?"
+                    " AND outcome = 'review' AND reason LIKE 'part of %'",
+                    [part, self.scope],
                 )
-                decision.removed = taken.removed
-                if complete:
-                    decision.outcome = "complete"
-                    return decision
-                try:
-                    await self._materialize(album_id, owned, decision)
-                except Exception as exc:
-                    # Whatever went wrong, the old release is out and the plan is written:
-                    # said as that, never as a change that did not happen.
-                    known = isinstance(exc, (CatalogError, NavidromeError, MaterializeError))
-                    reason = (getattr(exc, "reason", None) or str(exc)) if known else ""
-                    reason = reason or f"unexpected {type(exc).__name__}"
-                    log.warning("%s is not filled from %s now: %s", _named(owned), chosen, reason)
-                    await replacements.failed(album_id, reason)
-                    raise FillPending(reason, taken.removed) from exc
-                await self._record(album_id, decision, owned)
-                if decision.outcome == "filled":
-                    await self._record_parts(owned, decision, planned=False)
-                await replacements.finished(album_id)
-                return decision
+            retired.update(
+                await self.engine.retire_records(conn, album_id, keep=release, links=links)
+            )
+            await replacements.retire(conn, album_id, {current: went, **retired})
+
+        await self._decidable()  # (the removal's statements do not ask)
+        # Until the removal ends, a use of one of the old songs that reaches Shijhon waits
+        # (``Replacements``) - of those read here, and of any the removal takes out of the
+        # old release; afterwards it is not found, unless a song has its ID again.
+        async with replacements.under_way(album_id, songs, ref=current) as waiting:
+            try:
+                taken = await take_out(current, also)
+            except Exception:
+                # A failure once the removal's transaction was done (its last steps)
+                # does not undo it: the album is the chosen release's plan.
+                if await self._in_library(current):
+                    raise  # nothing went: as it was
+                taken = Removal(removed=len(went or songs))
+            finally:
+                # Whatever became of it - also a stop right after its transaction -
+                # what it wrote is known to the requests that look IDs up.
+                with anyio.CancelScope(shield=True):
+                    await replacements.recorded(album_id)
+                    await self.engine.forget_records(retired)
+        if taken.refused:
+            raise ChoiceRefused(taken.refused)
+        if taken.kept:
+            raise InUse(taken.kept)
+        if not taken.removed:
+            raise ChoiceRefused("no song added to it could be taken out")
+        log.info(
+            "%s: %d song(s) of %s taken out for another release an administrator chose (%s), %s",
+            _named(owned),
+            taken.removed,
+            current,
+            chosen,
+            "which adds nothing" if complete else "its songs added when one is used",
+        )
+        planned.removed = taken.removed
+        return planned
 
     async def _is_part_of(self, part_id: str, album_id: str) -> bool:
         """Whether the album's saved match says it is a part of ``album_id``."""
@@ -1982,10 +2023,10 @@ class Fills:
         return reason.startswith("part of ") and f"(album {album_id})" in reason
 
     async def finish_change(self, album_id: str) -> str:
-        """Finish a replacement a stop or a failed fill left (``change``): the album is
-        filled from the chosen release, by the plan its removal wrote. Returns "filled",
+        """Finish a replacement a stop or a failed fill left (``change_edition``): the album
+        is filled from the chosen release, by the plan its removal wrote. Returns "filled",
         or "gone" when nothing is left to finish - the album is filled, or its match is no
-        longer that plan (the owner decided otherwise, its files changed). Any failure is
+        longer that plan (an administrator decided otherwise, its files changed). Any failure is
         raised: the caller counts it (``Replacements.settle``: tried again later, a few
         times; then only the album's next use, or the next start, fills it)."""
         replacements = self.replacements
@@ -2017,149 +2058,270 @@ class Fills:
             await replacements.finished(album_id)
             return "filled" if decision.outcome == "filled" else "gone"
 
-    async def keep(self, album_id: str, *, expected: str | None = None) -> None:
-        """The owner keeps the album as it is: it is not matched again (in this scope).
-        Raises ``ChoiceRefused`` for an album that is filled, a catalog album, or not an
-        owned album; ``Changed`` when its match is no longer as the owner was shown it."""
+    async def dont_complete(
+        self, album_id: str, take_out: TakeOut | None, *, expected: str | None = None
+    ) -> Decision:
+        """Leave the album with only its own songs (an administrator's choice): it is not
+        matched again in this scope until Complete again (``complete_again``), and the
+        catalog's albums of its name are not shown beside it. Songs added to it are taken
+        out first by ``take_out``, as the cleanup takes a release out - only when nobody
+        has used any of them (``InUse``: the album stays as it is) - with the album's match
+        written in the removal's own transaction, and without the cleanup's record of them,
+        so their old IDs never bring them back. The decision says how many songs went
+        (``removed``). Raises ``ChoiceRefused`` for a catalog album, an album that is not
+        owned, is complete or is left so already; ``Changed`` when its match is no longer
+        as the administrator was shown it. Its parts stay its parts."""
         group = await self._group_key(album_id)
         async with self._locks.hold(group), self._locks.hold(album_id):
             await self._expect(album_id, expected)
-            filled = await self.store.fetchone(
-                "SELECT 1 FROM releases WHERE album_id = ? OR owned_album_id = ?",
-                [album_id, album_id],
+            filling = await self.store.fetchall(
+                "SELECT ref FROM releases WHERE owned_album_id = ?", [album_id]
             )
-            if filled is not None:
-                raise ChoiceRefused("the album is already filled (or a catalog album)")
+            if not filling and await self._filled(album_id):
+                raise ChoiceRefused("a catalog album")
+            if len(filling) > 1:
+                raise ChoiceRefused("the album is filled from more than one release")
             owned = await self._owned(album_id)
             if owned is None:
                 raise ChoiceRefused("not an owned album")
-            row = await self.store.fetchone(
-                "SELECT release_ref, candidates FROM album_matches"
-                " WHERE album_id = ? AND scope = ?",
-                [album_id, self.scope],
-            )
+            row = await self._row(album_id)
+            if row is not None and row["outcome"] == "kept" and not filling:
+                raise ChoiceRefused("it is left with its own songs already")
+            if row is not None and row["outcome"] == "complete" and not filling:
+                raise ChoiceRefused("the album is complete: nothing would be added to it")
             candidates = [c for c in str(row["candidates"] if row else "").split(",") if c]
-            release = row["release_ref"] if row else None
-            decision = Decision(
-                "kept", "kept as it is (review list)", None, {}, candidates, release
+            release = (row["release_ref"] if row else None) or None
+            decision = Decision("kept", NOT_COMPLETED, None, {}, candidates, release)
+            retired: dict[str, list[str]] = {}
+            if not filling:
+                await self._decidable()  # (the transaction's statements do not ask)
+                try:
+                    async with self.store.transaction() as conn:
+                        await self._record(album_id, decision, owned, conn=conn)
+                        # (Songs the cleanup took out of it: their old IDs add nothing back.)
+                        retired = await self.engine.retire_records(conn, album_id)
+                        if retired:
+                            await self.replacements.retire(conn, album_id, retired)
+                finally:
+                    if retired:
+                        with anyio.CancelScope(shield=True):
+                            await self.engine.forget_records(retired)
+                            await self.replacements.recorded(album_id)
+                log.info("%s: not completed (an administrator's choice)", _named(owned))
+                return decision
+            if take_out is None:
+                raise ChoiceRefused("songs added to it cannot be taken out here")
+            current = str(filling[0]["ref"])
+
+            async def also(conn: aiosqlite.Connection) -> None:
+                """With the release's rows, in one transaction: the album's match, and the
+                records of releases the cleanup took out of it before retired."""
+                await self._record(album_id, decision, owned, conn=conn)
+                retired.update(await self.engine.retire_records(conn, album_id))
+                if retired:
+                    await self.replacements.retire(conn, album_id, retired)
+
+            await self._decidable()  # (the removal's statements do not ask)
+            try:
+                taken = await take_out(current, also)
+            finally:
+                if retired:
+                    with anyio.CancelScope(shield=True):
+                        await self.engine.forget_records(retired)
+                        await self.replacements.recorded(album_id)
+            if taken.refused:
+                raise ChoiceRefused(taken.refused)
+            if taken.kept:
+                raise InUse(taken.kept)
+            if not taken.removed:
+                raise ChoiceRefused("no song added to it could be taken out")
+            decision.removed = taken.removed
+            log.info(
+                "%s: %d song(s) of %s taken out, not completed (an administrator's choice)",
+                _named(owned),
+                taken.removed,
+                current,
             )
-            await self._record(album_id, decision, owned)
+            return decision
 
     async def taken_out(
         self, album_id: str, release_ref: str
     ) -> Callable[[aiosqlite.Connection], Awaitable[None]] | None:
         """The album's match once the cleanup takes its fill out: as a deferred album
-        with the fill's plan - shown complete again, filled on its next use, never
-        automatically. Statements for the removal's transaction; None when the album or its
+        with the fill's plan - shown complete again, filled on its next use. Statements for
+        the removal's transaction, which build the plan from the removal's own record of the
+        release (written just before them in that transaction, under the release's lock):
+        the same track list and rows as the record whose old IDs add it back - also when a
+        track list's reading added a track since this was asked. None when the album or its
         release is not there as a fill (then it is not taken out)."""
         release = await self.store.fetchone(
-            "SELECT data, owned_album_id FROM releases WHERE ref = ?", [release_ref]
+            "SELECT owned_album_id FROM releases WHERE ref = ?", [release_ref]
         )
         if release is None or release["owned_album_id"] != album_id:
             return None
         owned = await self._owned(album_id)
         if owned is None:
             return None
-        links = {
-            str(r["track_ref"]): str(r["song_id"])
-            for r in await self.store.fetchall(
-                "SELECT track_ref, song_id FROM track_links WHERE release_ref = ? AND owned = 1",
-                [release_ref],
-            )
-        }
-        backing = {
-            str(r["track_ref"]): str(r["backing_song_id"])
-            for r in await self.store.fetchall(
-                "SELECT track_ref, backing_song_id FROM placeholders"
-                " WHERE release_ref = ? AND backing_song_id IS NOT NULL",
-                [release_ref],
-            )
-        }
-        data = json.loads(release["data"])
-        plan: dict[str, Any] = {
-            "owned": _fingerprint(owned),
-            "release": data,
-            "links": links,
-            "backing": backing,
-            "evidence": _evidence(owned, {CatalogRef.parse(k): v for k, v in links.items()}),
-        }
-        # Added back as it was: where a track shares a disc and number with an owned song
-        # (a picked release keeps its numbering), it shares them again.
-        owned_at = {(song.disc, song.number) for song in owned.songs}
-        placed = await self.store.fetchall(
-            "SELECT disc, track FROM placeholders WHERE release_ref = ?", [release_ref]
-        )
-        if any((int(r["disc"]), int(r["track"])) in owned_at for r in placed):
-            plan["shares"] = True
-        now = self.clock()
-        reason = (
-            f"its fill was taken out as unused ({time.strftime('%Y-%m-%d', time.localtime(now))}):"
-            " shown complete, filled on its next use"
-        )
 
         async def write(conn: aiosqlite.Connection) -> None:
+            async with conn.execute(
+                "SELECT record FROM removed_releases WHERE ref = ?", [release_ref]
+            ) as cursor:
+                kept = await cursor.fetchone()
+            if kept is None:  # (the removal keeps no record: nothing to plan from)
+                raise MaterializeError("the removal of a fill keeps no record of it")
+            record = json.loads(kept["record"])
+            if record["release"]["owned_album_id"] != album_id:
+                raise MaterializeError("the fill taken out is another album's")
+            data = json.loads(record["release"]["data"])
+            links = {str(r["track_ref"]): str(r["song_id"]) for r in record["links"] if r["owned"]}
+            placed = record["placeholders"]
+            # Every song the record keeps is a track of the plan (one a song's commit added
+            # from a later listing is not in the release's saved data): the record agrees
+            # with the plan, and its old IDs add each back as it was.
+            saved = release_from_data(data)
+            listed = {str(track.ref) for track in saved.tracks}
+            more = [
+                _placed_track(r, saved.ref) for r in placed if str(r["track_ref"]) not in listed
+            ]
+            if more:
+                tracks = sorted((*saved.tracks, *more), key=lambda t: (t.disc, t.number))
+                data = release_data(replace(saved, tracks=tuple(tracks)))
+            backing = {
+                str(r["track_ref"]): str(r["backing_song_id"])
+                for r in placed
+                if r["backing_song_id"]
+            }
+            plan: dict[str, Any] = {
+                "owned": _fingerprint(owned),
+                "release": data,
+                "links": links,
+                "backing": backing,
+                "evidence": _evidence(owned, {CatalogRef.parse(k): v for k, v in links.items()}),
+            }
+            # Added back as it was: where a track shares a disc and number with an owned
+            # song (a picked release keeps its numbering), it shares them again.
+            owned_at = {(song.disc, song.number) for song in owned.songs}
+            if any((int(r["disc"]), int(r["track"])) in owned_at for r in placed):
+                plan["shares"] = True
+            now = self.clock()
+            reason = (
+                "its added songs were taken out as unused"
+                f" ({time.strftime('%Y-%m-%d', time.localtime(now))}): shown complete, added"
+                " again when used"
+            )
             await conn.execute(
                 "INSERT INTO album_matches (album_id, scope, outcome, release_ref, reason,"
-                " checked_at, plan, title, artist, owned_songs, release_tracks, cleaned_at)"
-                " VALUES (?, ?, 'deferred', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " checked_at, plan, title, artist, owned_songs, release_tracks)"
+                " VALUES (?, ?, 'deferred', ?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT (album_id, scope) DO UPDATE SET outcome = 'deferred',"
                 " release_ref = excluded.release_ref, reason = excluded.reason, attempts = 0,"
-                " checked_at = excluded.checked_at, planned = 0, plan = excluded.plan,"
+                " checked_at = excluded.checked_at, plan = excluded.plan,"
                 " title = excluded.title, artist = excluded.artist,"
-                " owned_songs = excluded.owned_songs, release_tracks = excluded.release_tracks,"
-                " cleaned_at = excluded.cleaned_at",
+                " owned_songs = excluded.owned_songs, release_tracks = excluded.release_tracks",
                 [album_id, self.scope, release_ref, reason, now, json.dumps(plan), owned.title,
-                 owned.artist, len(links) + len(backing), len(data.get("tracks") or ()), now],
+                 owned.artist, len(links) + len(backing), len(data.get("tracks") or ())],
             )  # fmt: skip
             self._any_shown = None  # asked again at the next list
 
         return write
 
-    async def recheck(self, album_id: str, *, expected: str | None = None) -> Decision | None:
-        """Recheck only a current negative, without filling or scheduling a fill.
+    async def files_changed(self, album_id: str, release_ref: str) -> bool:
+        """Whether a completed album's own files no longer fit the songs added to it: a
+        song of its own that they were matched with is gone from it (removed, or moved to
+        another album). One request to Navidrome."""
+        rows = await self.store.fetchall(
+            "SELECT song_id FROM track_links WHERE release_ref = ? AND owned = 1", [release_ref]
+        )
+        linked = {str(r["song_id"]) for r in rows}
+        if not linked:
+            return False
+        present = {
+            str(s["id"])
+            for s in await self.navidrome.songs_of_album(album_id)
+            if not s.get("missing")
+        }
+        return not linked <= present
 
-        A concurrent keep, positive match, fill or cleanup wins unchanged. This action
-        does not delete the old row/plan, so failures retain normal recovery provenance.
-        """
+    async def note_files(self, album_id: str, release_ref: str, changed: bool) -> bool:
+        """Record what the track list's reading found of a completed album's own files
+        (``files_changed``): changed, it needs a look (``FILES_CHANGED``) - the songs added
+        to it stay as they are, with their IDs, and nothing more is added to it -; in step
+        again, it is a completed album again. Returns whether it needs a look."""
+        group = await self._group_key(album_id)
+        async with self._locks.hold(group), self._locks.hold(album_id):
+            return await self._note_files_held(album_id, release_ref, changed)
+
+    async def _note_files_held(self, album_id: str, release_ref: str, changed: bool) -> bool:
+        row = await self._row(album_id)
+        flagged = row is not None and row["outcome"] == "review" and row["reason"] == FILES_CHANGED
+        filling = await self.store.fetchone(
+            "SELECT data FROM releases WHERE ref = ? AND owned_album_id = ?",
+            [release_ref, album_id],
+        )
+        if filling is None or changed == flagged:
+            return flagged and filling is not None
+        try:
+            release: CatalogRelease | None = release_from_data(json.loads(filling["data"]))
+        except (ValueError, KeyError, TypeError):
+            release = None
+        owned = await self._owned(album_id)
+        candidates = [c for c in str(row["candidates"] if row else "").split(",") if c]
+        outcome, reason = ("review", FILES_CHANGED) if changed else ("filled", "")
+        decision = Decision(outcome, reason, release, {}, candidates or [release_ref])
+        decision.release_ref = release_ref
+        await self._record(album_id, decision, owned, begun=True)
+        name = _named(owned) if owned is not None else f"album {album_id}"
+        if changed:
+            log.info("album needs a look: %s: %s (the added songs stay)", name, FILES_CHANGED)
+        else:
+            log.info("%s: its own files fit the songs added to it again", name)
+        return changed
+
+    async def check_again(
+        self, album_id: str, *, matcher: Matcher | None = None, expected: str | None = None
+    ) -> Decision | None:
+        """Match the album again now (an administrator's Check again): one without a match,
+        one whose match failed, or one that needs a look - never one that is filled, shown
+        complete, complete, or left with its own songs (``complete_again``). Adds no files:
+        an album a release completes is shown complete. None: it could not be matched now
+        (the catalog rests, Navidrome did not answer); its match stays as it was.
+        ``ChoiceRefused``: the album is not such an album (now)."""
+        return await self._again(album_id, ("none", "failed", "review"), matcher, expected)
+
+    async def complete_again(
+        self, album_id: str, *, matcher: Matcher | None = None, expected: str | None = None
+    ) -> Decision | None:
+        """Undo Don't complete: the album is matched again now, as Check again does."""
+        return await self._again(album_id, ("kept",), matcher, expected)
+
+    async def _again(
+        self,
+        album_id: str,
+        outcomes: tuple[str, ...],
+        matcher: Matcher | None,
+        expected: str | None,
+    ) -> Decision | None:
         group = await self._group_key(album_id)
         async with self._locks.hold(group), self._locks.hold(album_id), AsyncExitStack() as members:
             await self._expect(album_id, expected)
             row = await self._row(album_id)
-            if row is None or row["outcome"] != "none" or await self._filled(album_id):
-                return None
-            if row["cleaned_at"] is not None:
+            if row is None or row["outcome"] not in outcomes:
+                raise ChoiceRefused("its match has changed")
+            if await self._filled(album_id):
+                if row["outcome"] != "review" or row["reason"] != FILES_CHANGED:
+                    raise ChoiceRefused("its match has changed")
+                # Songs were added: its own files are looked at against them again, nothing
+                # is matched or added.
+                ref = str(row["release_ref"] or "")
+                changed = await self.files_changed(album_id, ref)
+                await self._note_files_held(album_id, ref, changed)
+                return Decision("review" if changed else "filled", FILES_CHANGED if changed else "")
+            if self.resting:
                 return None
             return await self._fill_held(
-                album_id, members=members, group=group, hold=True, recheck=True
+                album_id, members=members, group=group, matcher=matcher, recheck=True
             )
-
-    async def rematch(self, album_id: str, *, expected: str | None = None) -> None:
-        """Forget the current match for a later view/pass, serialized with owner actions.
-
-        A decision changed while this action waited is never erased - nor one changed
-        since the owner was shown it (``expected``: ``Changed``). Filled albums and their
-        recovery records stay as they are.
-        """
-        before = await self._row(album_id)
-        group = await self._group_key(album_id)
-        async with self._locks.hold(group), self._locks.hold(album_id), AsyncExitStack() as held:
-            await self._expect(album_id, expected)
-            row = await self._row(album_id)
-            if row is not None and row["release_ref"]:
-                # Cleanup/restoration owns this release lock, without taking group locks.
-                # Wait in the same group -> album -> release order as a normal fill.
-                await held.enter_async_context(self.engine.lock_for(str(row["release_ref"])))
-                row = await self._row(album_id)
-            if await self._filled(album_id):
-                return
-            if (dict(row) if row else None) != (dict(before) if before else None):
-                raise ChoiceRefused("the album match changed; reload Library before matching again")
-            await self._decidable()  # after the waits for the locks, before it is forgotten
-            await self.store.execute(
-                "DELETE FROM album_matches WHERE album_id = ? AND scope = ?",
-                [album_id, self.scope],
-            )
-            self._any_shown = None
 
     async def _owned(self, album_id: str) -> OwnedAlbum | None:
         try:
@@ -2191,7 +2353,6 @@ class Fills:
         decision: Decision,
         owned: OwnedAlbum | None,
         *,
-        planned: bool = False,
         conn: aiosqlite.Connection | None = None,
         begun: bool = False,
     ) -> None:
@@ -2199,14 +2360,15 @@ class Fills:
         transaction. ``begun``: the decision records a write already begun (a fill, or its
         failure): it is recorded whatever the task's decision guards say
         (``guard_decisions``), and so is a statement of a caller's transaction, which
-        belongs to a write under way."""
+        belongs to a write under way. An album shown complete keeps its release as its
+        plan."""
         if not begun and conn is None:
             await self._decidable()
         self._any_shown = None  # asked again at the next list
         plan: str | None = None
-        if (planned or decision.outcome == "deferred") and owned is not None:
+        if decision.outcome == "deferred" and owned is not None:
             data: dict[str, Any] = {"owned": _fingerprint(owned)}
-            if decision.outcome in ("filled", "deferred") and decision.release is not None:
+            if decision.release is not None:
                 data["release"] = release_data(decision.release)
                 data["links"] = {str(k): v for k, v in decision.links.items()}
                 data["backing"] = {str(k): v for k, v in decision.backing.items()}
@@ -2217,9 +2379,9 @@ class Fills:
         execute = self.store.execute if conn is None else conn.execute
         await execute(
             "INSERT INTO album_matches (album_id, scope, outcome, release_ref, reason,"
-            " candidates, attempts, checked_at, planned, plan, title, artist, owned_songs,"
+            " candidates, attempts, checked_at, plan, title, artist, owned_songs,"
             " release_tracks, picked, match_revision, owned_fingerprint) VALUES"
-            " (?, ?, ?, ?, ?, ?, CASE WHEN ? = 'failed' THEN 1 ELSE 0 END, ?, ?, ?, ?, ?, ?, ?,"
+            " (?, ?, ?, ?, ?, ?, CASE WHEN ? = 'failed' THEN 1 ELSE 0 END, ?, ?, ?, ?, ?, ?,"
             " ?, ?, ?) ON CONFLICT (album_id, scope) DO UPDATE SET outcome = excluded.outcome,"
             # A failure keeps the release and plan the album had (it is still shown with
             # them after the wait, and their songs never become a catalog copy).
@@ -2228,7 +2390,6 @@ class Fills:
             " ELSE excluded.release_ref END,"
             " reason = excluded.reason,"
             " candidates = excluded.candidates, checked_at = excluded.checked_at,"
-            " planned = excluded.planned,"
             " plan = CASE WHEN excluded.outcome = 'failed' THEN album_matches.plan"
             " ELSE excluded.plan END,"
             " picked = CASE WHEN excluded.outcome = 'failed' THEN album_matches.picked"
@@ -2241,11 +2402,7 @@ class Fills:
             " owned_fingerprint = CASE WHEN excluded.outcome = 'failed'"
             " THEN album_matches.owned_fingerprint ELSE excluded.owned_fingerprint END,"
             " attempts = CASE WHEN excluded.outcome = 'failed'"
-            " THEN album_matches.attempts + 1 ELSE 0 END,"
-            # A fill taken out as unused is not filled automatically until it is
-            # filled (or the album's match is decided otherwise).
-            " cleaned_at = CASE WHEN excluded.outcome IN ('deferred', 'failed')"
-            " OR excluded.planned = 1 THEN album_matches.cleaned_at ELSE NULL END",
+            " THEN album_matches.attempts + 1 ELSE 0 END",
             [
                 album_id,
                 self.scope,
@@ -2255,7 +2412,6 @@ class Fills:
                 ",".join(decision.candidates),
                 decision.outcome,
                 self.clock(),
-                1 if planned else 0,
                 plan,
                 owned.title if owned is not None else "",
                 owned.artist if owned is not None else "",
@@ -2270,19 +2426,26 @@ class Fills:
 
 def _owned_count(decision: Decision, owned: OwnedAlbum | None) -> int:
     """The owned songs a match row notes: the release's tracks the owner has (its parts'
-    too, as the fill policy counts them) for fills and deferred albums, else the album's."""
+    too) for fills and albums shown complete, else the album's."""
     if decision.outcome in ("filled", "deferred") and decision.release is not None:
         return decision.owned
     return len(owned.songs) if owned is not None else 0
 
 
 def _has_plan(row: Any) -> bool:
-    """A match row whose saved plan a view shows, and first use fills: a deferred album,
-    or a dry run's plan to fill it."""
-    outcome = row["outcome"]
-    return bool(row["plan"]) and (
-        outcome == "deferred" or (bool(row["planned"]) and outcome == "filled")
-    )
+    """A match row whose saved plan a view shows, and first use fills: an album shown
+    complete."""
+    return bool(row["plan"]) and row["outcome"] == "deferred"
+
+
+def _failure(exc: BaseException, release_ref: str | None) -> Decision | None:
+    """A write that Navidrome kept apart from the album (its scan made the added songs an
+    album of their own, or put them into another; the engine undid it): the album needs a
+    look, never another try by itself. None: an ordinary failure."""
+    reason = getattr(exc, "reason", None) or ""
+    if isinstance(exc, MaterializeError) and any(w in reason for w in _SPLIT_WORDS):
+        return Decision("review", SPLIT, release_ref=release_ref)
+    return None
 
 
 def _shown(plan: str) -> Shown | None:
@@ -2303,8 +2466,22 @@ def _printable(text: str) -> str:
     return "".join(ch if ch.isprintable() else "?" for ch in text[:64])
 
 
+def _placed_track(row: Any, album: CatalogRef) -> CatalogTrack:
+    """A track as a removed fill's record of its placeholder keeps it."""
+    return CatalogTrack(
+        ref=CatalogRef.parse(str(row["track_ref"])),
+        title=str(row["title"]),
+        artist=str(row["artist"]),
+        duration_ms=int(row["duration_ms"]),
+        disc=int(row["disc"]),
+        number=int(row["track"]),
+        isrc=row["isrc"] or None,
+        album=album,
+    )
+
+
 def _named(owned: OwnedAlbum) -> str:
-    """An album as log lines and the review list name it: artist - title."""
+    """An album as log lines and the Library page name it: artist - title."""
     return f"{owned.artist or '?'} - {owned.title}"
 
 
@@ -2330,6 +2507,8 @@ def _release_identity(release: CatalogRelease) -> dict[str, Any]:
     """The approved release contents; artwork locations do not identify recordings."""
     data = release_data(release)
     data.pop("artwork_template", None)
+    for name in CREDIT_FIELDS:  # (they credit the release: no part of what it holds)
+        data.pop(name, None)
     for track in data["tracks"]:
         track.pop("artwork_template", None)
     return data

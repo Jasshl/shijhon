@@ -634,7 +634,7 @@ def test_unreadable_detected_reference_is_skipped_and_own_playlist_is_not_a_refe
     anyio.run(run)
 
 
-def test_sound_pools_join_labelled_bounded_and_without_reference_songs(tmp_path: Path) -> None:
+def test_sound_pools_join_labeled_bounded_and_without_reference_songs(tmp_path: Path) -> None:
     sound = FakeSound(
         similar=["ref-2", "sound-1", "sound-2", "missing", "sound-3"],
         search=["own-bright", "sound-1", "sound-2", "sound-3"],

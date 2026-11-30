@@ -7,13 +7,21 @@ import json
 import re
 import secrets
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import aiosqlite
 import anyio
 from pydantic import SecretStr
 
-from shijhon.playlists.model import AIModels, AIPreferences, Connection, Definition, PlaylistError
+from shijhon.playlists.model import (
+    DOWNLOADS_DISCONNECTED,
+    AIModels,
+    AIPreferences,
+    Connection,
+    Definition,
+    PlaylistError,
+)
 from shijhon.store import Store
 
 AI_FIELDS = ("backend", "endpoint", "model", "api_key")
@@ -77,15 +85,48 @@ class Repository:
             [AI_PREFERENCES_SECTION, owner, preferences.model_dump_json(), time.time(), owner],
         )
 
-    async def disconnect(self, owner: str) -> None:
+    async def disconnect(self, owner: str, username: str) -> None:
+        """Forget the account's playlist settings and its saved sign-in, and disconnect its
+        Downloads: until **Connect downloads**, also when they were never used (a row of no
+        authorization, which a later sign-in does not fill), and also when the account has
+        no saved sign-in here. ``owner`` and ``username``: the signed-in account's ID and
+        name as Navidrome verified them. Unfinished preparation pauses. The trigger
+        ``audio_playlist_owner_disconnect`` does the same for a Downloads row that exists;
+        this comes first, so that its own message is not the one shown."""
         async with self.store.transaction() as db:
             await db.execute(
                 "DELETE FROM saved_settings WHERE section=? AND key=?",
                 [AI_PREFERENCES_SECTION, owner],
             )
+            await db.execute(
+                "INSERT OR IGNORE INTO audio_owners(id,username,authorization,generation,"
+                "library_id) VALUES (?,?,NULL,'',0)",
+                [owner, username],
+            )
+            await db.execute(
+                "UPDATE audio_owners SET authorization=NULL,generation=? WHERE id=?",
+                [secrets.token_hex(16), owner],
+            )
+            await db.execute(
+                "UPDATE audio_batches SET state='paused',error=?"
+                " WHERE owner=? AND state IN ('queued','running')",
+                [DOWNLOADS_DISCONNECTED, owner],
+            )
+            await db.execute(
+                "UPDATE audio_items SET state='paused' WHERE state='queued' AND batch IN"
+                " (SELECT id FROM audio_batches WHERE owner=?)",
+                [owner],
+            )
             await db.execute("DELETE FROM playlist_owners WHERE id=?", [owner])
 
-    async def connect(self, connection: Connection) -> None:
+    async def connect(
+        self,
+        connection: Connection,
+        *,
+        also: Callable[[aiosqlite.Connection], Awaitable[object]] | None = None,
+    ) -> None:
+        """Save the account's connection. ``also`` joins its transaction (a sign-in's
+        token epoch and the sessions it ends: ``dashboard.auth.signed_in_with``)."""
         old = await self.connection(connection.user_id)
         if connection.use_shared_ai:
             # Keep a reference, not copies of host credentials in personal profiles.
@@ -148,6 +189,8 @@ class Repository:
                     generation,
                 ],
             )
+            if also is not None:
+                await also(db)
 
     async def mixes(self, owner: str) -> list[dict[str, Any]]:
         rows = await self.store.fetchall(

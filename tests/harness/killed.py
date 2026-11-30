@@ -8,8 +8,10 @@ address, the library, Shijhon's database, the step to die at and the write:
 to fill, its songs linked by track number>, "only": [track numbers]}``,
 ``{"action": "restore", "ref": <a release taken out>}``,
 ``{"action": "change", "album": <a filled album>, "title": ..., "from": [key, songs],
-"to": [key, songs], "navidrome_db": <Navidrome's database>}`` (the album filled from
+"to": [key, songs], "navidrome_db": <Navidrome's database>}`` (the album changed to
 another edition, ``tests.harness.engine.edition_with``, through the cleanup's own removal),
+``{"action": "finish", "album": ..., "title": ..., "from": [key, songs], "to": [key,
+songs]}`` (Shijhon finishing a replacement an earlier version left unfinished),
 ``{"action": "replace", "song": ..., "delivered": <path>}``,
 ``{"action": "revert", "song": ...}``, ``{"action": "recover", "song": ...}`` (the
 startup's repair of a swap a stop interrupted), ``{"action": "retag", "song": ..., "key": ...,
@@ -118,7 +120,15 @@ async def run(spec: dict[str, Any]) -> None:
         fills = fills_for(engine, store, service, *editions)
         usage = UsageSource(Path(spec["navidrome_db"]), export=False)
         cleanup = Cleanup(engine, database=Path(spec["database"]), usage=usage, filler=fills)
-        await fills.change(spec["album"], str(editions[1].ref), cleanup.take_out_now)
+        await fills.change_edition(spec["album"], str(editions[1].ref), cleanup.take_out_now)
+    elif action == "finish":
+        editions = [
+            edition_with(key, spec["title"], {int(n): at for n, at in songs.items()})
+            for key, songs in (spec["from"], spec["to"])
+        ]
+        fills = fills_for(engine, store, service, *editions)
+        await fills.replacements.load()
+        await fills.finish_change(spec["album"])
     elif action == "replace":
         await engine.replace_with_delivered(spec["song"], Path(spec["delivered"]))
     elif action == "revert":
@@ -132,7 +142,7 @@ async def run(spec: dict[str, Any]) -> None:
         await engine.retag(spec["song"], track, release)
     elif action == "track_lists":
         lists = await track_lists_for(engine, store, service, listed_later(release))
-        await lists.run(dry_run=False, run_seconds=6 * 3600)
+        await lists.run(run_seconds=6 * 3600)
     else:
         raise ValueError(action)
 

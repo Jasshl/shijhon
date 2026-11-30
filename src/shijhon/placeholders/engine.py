@@ -18,7 +18,8 @@ the files out again.
 Replacing a placeholder with delivered audio and reverting it follow the same rule:
 targeted scan, then the song ID must be unchanged, else roll back.
 
-Taking a release out again (the cleanup, ``fills-undo``) is marked first, then its
+Taking a release out again (the cleanup, an administrator's edition change or Don't
+complete) is marked first, then its
 files go and a targeted scan confirms it; a failure, or a use found at the last check,
 puts it back (a stop in the middle: at the next start). A release the cleanup took out is
 kept as a record: a use of one of its old IDs, or a commit or fill of it, adds it
@@ -48,7 +49,6 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import (
-    AbstractAsyncContextManager,
     AsyncExitStack,
     asynccontextmanager,
     contextmanager,
@@ -72,7 +72,7 @@ from shijhon.catalog.model import (
     release_from_data,
 )
 from shijhon.collection.retention import KEPT_RELEASE
-from shijhon.locks import KeyedLocks
+from shijhon.locks import KeyedLocks, Pause
 from shijhon.navidrome.client import NavidromeError, NavidromeService
 from shijhon.navidrome.scans import ScanCoordinator
 from shijhon.navidrome.usage import used_before
@@ -208,6 +208,11 @@ class PlaceholderEngine:
         self.store = store
         self.clock = clock
         self._locks = KeyedLocks()
+        # Covers set aside by removals, and the sweep of those left over: one at a time.
+        self._covers = anyio.Lock()
+        # Every write of the placeholder folder runs under one of these locks; a backup
+        # pauses them all for the moment it notes what the stores hold (``backups``).
+        self.pause = Pause()
         # A task-local approval check for a caller publishing a reviewed selection.
         # Concurrent normal commits retain their own context and are unaffected.
         self._approval: ContextVar[Callable[[CatalogRelease], None] | None] = ContextVar(
@@ -257,8 +262,13 @@ class PlaceholderEngine:
         # kill the process there).
         self.step: Callable[[str], Awaitable[None]] | None = None
 
-    def lock_for(self, key: str) -> AbstractAsyncContextManager[None]:
-        return self._locks.hold(key)
+    @asynccontextmanager
+    async def lock_for(self, key: str, *, fence: bool = True) -> AsyncIterator[None]:
+        """The key's lock - and, for a write (``fence``), the backup fence: a backup's
+        moment waits for it, and it waits for that moment. A reader that only settles a
+        song before it serves it (``fence`` off) never waits for a backup."""
+        async with self.pause.working() if fence else nullcontext(), self._locks.hold(key):
+            yield
 
     async def _at(self, step: str) -> None:
         if self.step is not None:
@@ -671,6 +681,7 @@ class PlaceholderEngine:
                 keep_ids=True,
                 anew=anew,
                 share_positions=share_positions,
+                plan=(release, links) if owned_album_id else None,
             )
             try:
                 return await self._materialize(
@@ -697,7 +708,8 @@ class PlaceholderEngine:
         in (``numbered`` off) while the album's songs - the owned ones it is linked to, the
         placeholders it has there - sit elsewhere; and a new track whose disc and number
         another song of the album has (with ``share_positions``: another placeholder of
-        the release, or another new track). ``linked``: track -> the song it is."""
+        the release) or another new track has, whoever asks. ``linked``: track -> the
+        song it is."""
         if release.incomplete:
             raise MaterializeError(
                 "the catalog's track list of the release is incomplete: nothing is added"
@@ -730,8 +742,7 @@ class PlaceholderEngine:
                     f"{track.title!r} would take another song's place in the owned album"
                     " (its disc and number): nothing is added"
                 )
-            if share_positions:  # never two new tracks on one place either
-                taken.add((track.disc, track.number))
+            taken.add((track.disc, track.number))  # never two new tracks on one place
 
     async def refused(self) -> str | None:
         """Why the library may not be written now, or None - asked of Navidrome now, never
@@ -1036,6 +1047,28 @@ class PlaceholderEngine:
                 names.add(Path(str(path)).with_suffix(".flac").name.casefold())
         return names
 
+    async def coming_tags(self, release: CatalogRelease, ref: CatalogRef) -> str | None:
+        """The tags the placeholder of the release's track ``ref`` gets when the release
+        is committed as a catalog album, as its row has them (JSON): the release's own
+        album tags once it has placeholders, else the catalog's (``_materialize``), and
+        the track's (``tagging.placeholder_tags``). For a play that begins before the
+        commit, in the form its file will have. None: the release does not list it."""
+        track = next((t for t in release.tracks if t.ref == ref), None)
+        if track is None:
+            return None
+        existing = await self.store.fetchone(
+            "SELECT album_tags FROM releases WHERE ref = ?", [str(release.ref)]
+        )
+        album_tags: dict[str, list[str]] = (
+            json.loads(existing["album_tags"])
+            if existing is not None
+            else tagging.catalog_album_tags(release)
+        )
+        comments = tagging.placeholder_tags(album_tags, track, release)
+        if self.tag_hook is not None:
+            self.tag_hook(comments)
+        return json.dumps(comments)
+
     async def _album_tags(
         self, release: CatalogRelease, owned: OwnedAlbum | None
     ) -> dict[str, list[str]]:
@@ -1308,7 +1341,9 @@ class PlaceholderEngine:
         puts it back (a stop in the middle: ``repair_removals`` at the next start). Then, in
         one transaction,
         Shijhon's rows go - kept as a record (``record``) under which its old IDs add it
-        back - with ``also``'s statements."""
+        back - with ``also``'s statements, which run before the rows go: they read the very
+        rows the removal takes out (its songs are marked as being taken out from before
+        their files go, ``removing``)."""
         await self._writable()
         async with self.lock_for(ref):
             await self._settle_left(ref)
@@ -1363,11 +1398,11 @@ class PlaceholderEngine:
                             raise _InUse(why)
                         if record:
                             await self._keep_record(conn, release, links, rows)
+                        if also is not None:  # (they can read the rows this removes)
+                            await also(conn)
                         await conn.execute("DELETE FROM placeholders WHERE release_ref = ?", [ref])
                         await conn.execute("DELETE FROM track_links WHERE release_ref = ?", [ref])
                         await conn.execute("DELETE FROM releases WHERE ref = ?", [ref])
-                        if also is not None:
-                            await also(conn)
                 except BaseException as exc:
                     with anyio.CancelScope(shield=True):
                         back = await self._put_back(release, bound=_bound(exc))
@@ -1420,6 +1455,15 @@ class PlaceholderEngine:
                 found,
             )
 
+    async def known_uses(self, refs: Iterable[str]) -> dict[str, list[str]]:
+        """The uses of each release Shijhon knows of without asking Navidrome - a stream
+        or download it served, delivered or imported audio, a collection's save, a use an
+        earlier check saw in Navidrome's records - by release; those with none known are
+        left out. Read only, for a page: the cleanup's own check reads Navidrome's records
+        too, under its locks, before anything is taken out."""
+        async with self.store.snapshot() as conn:
+            return await known_uses_in(conn, refs)
+
     async def _release_rows(self, ref: str) -> list[Any]:
         return await self.store.fetchall(
             "SELECT * FROM placeholders WHERE release_ref = ? ORDER BY disc, track, song_id", [ref]
@@ -1452,7 +1496,9 @@ class PlaceholderEngine:
                 target.rmdir()
             durable.sync_dirs(target, target.parent, self.layout.staging)
 
-        await anyio.to_thread.run_sync(remove)
+        # (Never beside the sweep of covers set aside: it decides which are left over.)
+        async with self._covers:
+            await anyio.to_thread.run_sync(remove)
         paths = {str(r["path"]) for r in rows}
 
         async def gone() -> bool:
@@ -1582,18 +1628,22 @@ class PlaceholderEngine:
                 undo = stored is not None and stored["restoring_at"] is not None
                 if undo and not await self.refused():
                     repaired += await self._undo_restore(stored)
-        still = await self.store.fetchall(
-            "SELECT folder FROM releases WHERE removing_at IS NOT NULL"
-        )
-        kept = {self._cover_aside(str(r["folder"])).name for r in still}
+        # (The sweep removes files of the placeholder folder: inside the backup fence.)
+        # Its decision and its removals in one go, never beside a removal setting a cover
+        # aside (``_take_out``): a cover a removal may still put back is never taken.
+        async with self.pause.working(), self._covers:
+            still = await self.store.fetchall(
+                "SELECT folder FROM releases WHERE removing_at IS NOT NULL"
+            )
+            kept = {self._cover_aside(str(r["folder"])).name for r in still}
 
-        def stale_covers() -> None:
-            staging = self.layout.staging
-            for path in staging.glob("removing-*.jpg") if staging.exists() else []:
-                if path.name not in kept:
-                    path.unlink(missing_ok=True)
+            def stale_covers() -> None:
+                staging = self.layout.staging
+                for path in staging.glob("removing-*.jpg") if staging.exists() else []:
+                    if path.name not in kept:
+                        path.unlink(missing_ok=True)
 
-        await anyio.to_thread.run_sync(stale_covers)
+            await anyio.to_thread.run_sync(stale_covers)
         return repaired
 
     async def _undo_restore(self, stored: Any) -> bool:
@@ -1780,6 +1830,7 @@ class PlaceholderEngine:
         keep_ids: bool = False,
         anew: Callable[[], Awaitable[None]] | None = None,
         share_positions: bool = False,
+        plan: tuple[CatalogRelease, Mapping[CatalogRef, str]] | None = None,
     ) -> str | None:
         """``_restore_counted`` with the daily cap's place: a release added back for an
         account under a cap is refused here (``MaterializeError``), before its record is
@@ -1800,6 +1851,7 @@ class PlaceholderEngine:
                 keep_ids=keep_ids,
                 anew=anew,
                 share_positions=share_positions,
+                plan=plan,
                 hold=hold,
             )
         finally:
@@ -1816,6 +1868,7 @@ class PlaceholderEngine:
         keep_ids: bool = False,
         anew: Callable[[], Awaitable[None]] | None = None,
         share_positions: bool = False,
+        plan: tuple[CatalogRelease, Mapping[CatalogRef, str]] | None = None,
         hold: Hold | None = None,
     ) -> str | None:
         """``restore_release`` under the release's lock. ``added_as`` (a commit or a fill of
@@ -1824,7 +1877,9 @@ class PlaceholderEngine:
         is added anew); so too when a track it had a placeholder for is owned now
         (``owned_now``: the tracks the album owns), and when a song of the album sits where
         one of its placeholders was (the album was renumbered or gained a song meanwhile) -
-        unless the fill shares positions with owned songs (``share_positions``).
+        unless the fill shares positions with owned songs (``share_positions``) -, and when
+        it does not agree with the album's ``plan`` (the release as chosen now and its
+        owned links: ``record_fits``).
         A record is dropped only where the release's tracks can be added anew instead:
         ``anew`` raises when they do not fit the album (``_fits_owned``), and the record
         then stays, with its old IDs. (The album is looked at again when they are added:
@@ -1868,8 +1923,10 @@ class PlaceholderEngine:
                         "the restoration's recording tags differ from the approved preview"
                     )
         owned = {str(t) for t in owned_now or ()}
-        if (added_as is not None and (added_as[0] or None) != recorded) or any(
-            str(r["track_ref"]) in owned for r in rows
+        if (
+            (added_as is not None and (added_as[0] or None) != recorded)
+            or any(str(r["track_ref"]) in owned for r in rows)
+            or (plan is not None and not record_fits(record, *plan))
         ):
             if anew is not None:
                 await anew()
@@ -2040,6 +2097,55 @@ class PlaceholderEngine:
             )  # fmt: skip
         await conn.execute("DELETE FROM removed_releases WHERE ref = ?", [release["ref"]])
 
+    async def retire_records(
+        self,
+        conn: aiosqlite.Connection,
+        album_id: str,
+        *,
+        keep: CatalogRelease | None = None,
+        links: Mapping[CatalogRef, str] | None = None,
+    ) -> dict[str, list[str]]:
+        """Statements for the transaction of an administrator's decision on an owned album:
+        the records of its fills the cleanup took out go, so that no use of their old IDs
+        adds them back (the album was left with its own songs, or is to be completed from
+        another release) - all but the record of ``keep``, the release chosen now, when it
+        agrees with the album's new plan (``record_fits``, with the plan's owned
+        ``links``): its old IDs add it back as it was. Returns their old song IDs, by
+        release; the caller forgets them here once its transaction is done
+        (``forget_records``). A record being added back now stays (its repair decides)."""
+        async with conn.execute(
+            "SELECT ref, record FROM removed_releases WHERE owned_album_id = ?"
+            " AND restoring_at IS NULL",
+            [album_id],
+        ) as cursor:
+            rows = list(await cursor.fetchall())
+        retired: dict[str, list[str]] = {}
+        for row in rows:
+            ref = str(row["ref"])
+            try:
+                record = json.loads(row["record"])
+                placed = record["placeholders"]
+                retired[ref] = [str(r["song_id"]) for r in placed]
+            except (ValueError, KeyError, TypeError):
+                record, retired[ref] = None, []
+            if (
+                keep is not None
+                and ref == str(keep.ref)
+                and record is not None
+                and record_fits(record, keep, links or {})
+            ):
+                del retired[ref]
+                continue
+            await conn.execute("DELETE FROM removed_releases WHERE ref = ?", [ref])
+        return retired
+
+    async def forget_records(self, refs: Iterable[str]) -> None:
+        """The records ``retire_records`` took out of the database, out of memory too (only
+        those whose rows are gone: a transaction that did not happen leaves them)."""
+        for ref in refs:
+            if await self.removed_record(ref) is None:
+                await self._forget_removed(ref, in_database=False)
+
     async def _forget_removed(
         self, ref: str, *, in_database: bool = True, in_memory: bool = True
     ) -> None:
@@ -2109,11 +2215,12 @@ class PlaceholderEngine:
             return True
 
     async def correct_length(self, song_id: str, duration_ms: int) -> bool:
-        """A silent placeholder's length corrected in place (the library pass's reading of
+        """A silent placeholder's length corrected in place (the background check's reading of
         its release's track list): silence of the new length under the same name, with the
         tags it has - its title, credits, ISRC, position, the recording that plays for it
         and its song ID stay (checked as a retag's are). Returns whether it changed;
-        delivered audio is left as it is (``ReplaceError``)."""
+        delivered audio is left as it is (``ReplaceError``): only a song with no audio yet
+        gets a corrected length, as its row shows under its lock."""
         async with self.lock_for(f"song:{song_id}"):
             await self._recover(song_id)  # a swap of it a stop interrupted, first
             row = await self._placeholder(song_id)
@@ -2281,6 +2388,7 @@ class PlaceholderEngine:
         suffix: str | None = None,
         pin: str | None = None,
         fits: Callable[[Any], Awaitable[str | None]] | None = None,
+        prepared: Any = None,
     ) -> str:
         """Put delivered audio where the placeholder is, keeping the delivered format.
         Returns the new library-relative path. On any failure before the row says so, the
@@ -2291,7 +2399,15 @@ class PlaceholderEngine:
         that import (``revert_to_placeholder``). ``fits``: asked with the song's row as it
         is now, under the song's lock, before anything is touched - why the audio is not
         this song's after all (its row changed while the audio was fetched: a length
-        corrected since), or None; refused, the placeholder stays as it is."""
+        corrected since), or None; refused, the placeholder stays as it is.
+        ``prepared`` (``delivery.finalform.Handed``): ``delivered`` is the song's final
+        form already, as its plays were sent it - its tags written with a tag space of its
+        own. Its bytes go into the library as they are, through every step here: not a
+        byte changes while its tags are the row's still; tags changed since are written
+        into its tag space, where its size and audio offsets stay; only when neither can
+        be (the tags need more room, a FLAC file of the silent file's size) is it tagged
+        as any delivery is (``finalform.settled``). How it went in is told back in
+        ``prepared`` once the swap is done."""
         async with self.lock_for(f"song:{song_id}"):
             await self._recover(song_id)  # a swap of it a stop interrupted, first
             row = await self._placeholder(song_id)
@@ -2325,9 +2441,26 @@ class PlaceholderEngine:
                     assert delivered is not None
                     await anyio.to_thread.run_sync(shutil.copyfile, delivered, staged)
                 size = source.stat().st_size if new == old else None
-                await anyio.to_thread.run_sync(
-                    lambda: tagging.write_delivered(staged, comments, not_size=size)
-                )
+                how: str | None = None
+                if prepared is not None and delivered is not None:
+                    from shijhon.delivery import finalform  # (it reads the tags module)
+
+                    how = await anyio.to_thread.run_sync(
+                        finalform.settled, staged, delivered, prepared.prepared, comments, size
+                    )
+                    log.info(
+                        "the audio of %s goes into the library %s",
+                        song_id,
+                        {
+                            "as served": "as it was served",
+                            "in its tag space": "as it was served, its tags changed since"
+                            " written into its tag space",
+                        }.get(how or "", "tagged anew: it cannot go in as it was served"),
+                    )
+                if how is None:
+                    await anyio.to_thread.run_sync(
+                        lambda: tagging.write_delivered(staged, comments, not_size=size)
+                    )
                 await anyio.to_thread.run_sync(durable.sync_file, staged)
             except BaseException as exc:
                 staged.unlink(missing_ok=True)
@@ -2359,6 +2492,8 @@ class PlaceholderEngine:
                 unconfirmed="the song ID changed; the placeholder was restored",
                 failed="replacement failed ({}); the placeholder was restored",
             )
+            if prepared is not None:
+                prepared.how = how
             return new
 
     async def redeliver(self, song_id: str, delivered: Path, *, unused_since: float) -> bool:
@@ -2699,14 +2834,22 @@ class PlaceholderEngine:
         Navidrome's confirmation is waited for a few seconds only (a request waits here),
         the minute's repair finishes it. False when the file could not be put in place -
         the library may not be written now, or it failed."""
+        if not await anyio.to_thread.run_sync(self._interrupted_swap, song_id):
+            return True  # (nothing to put right: a play never waits for a backup here)
         try:
-            await self._recover(song_id, bound=COMPENSATION_SECONDS)
+            async with self.pause.working():  # (putting it right writes the folder)
+                await self._recover(song_id, bound=COMPENSATION_SECONDS)
         except NotConfirmed as exc:
             log.warning("an interrupted swap of %s: %s", song_id, exc)
         except Exception as exc:
             log.warning("an interrupted swap of %s is not put right: %s", song_id, exc)
             return False
         return True
+
+    def _interrupted_swap(self, song_id: str) -> bool:
+        """Whether a swap of the song's file left its backup in the staging folder."""
+        staging = self.layout.staging
+        return staging.exists() and any(staging.glob(f"backup-{glob.escape(song_id)}.*"))
 
     async def recover_swap(self, song_id: str) -> int:
         """Put right a swap of a placeholder's file that a stop interrupted (its backups are
@@ -2947,6 +3090,16 @@ def used_here(rows: list[Any]) -> list[str]:
     return reasons
 
 
+async def known_uses_in(conn: aiosqlite.Connection, refs: Iterable[str]) -> dict[str, list[str]]:
+    """``Engine.known_uses`` in a read the caller holds (the Library page's one read of its
+    lists): the uses Shijhon knows of, by release; those with none are left out."""
+    found: dict[str, list[str]] = {}
+    for ref in dict.fromkeys(refs):
+        if reasons := await _used_meanwhile(conn, ref):
+            found[ref] = reasons
+    return found
+
+
 async def _used_meanwhile(conn: aiosqlite.Connection, ref: str) -> list[str]:
     """A use Shijhon recorded since the last check (in the removal's transaction): a
     stream or download it served, a use a check saw in Navidrome's records."""
@@ -3076,6 +3229,35 @@ def _row_track(row: Any) -> CatalogTrack:
         number=int(row["track"]),
         isrc=row["isrc"],
     )
+
+
+def record_fits(
+    record: Mapping[str, Any], release: CatalogRelease, links: Mapping[CatalogRef, str]
+) -> bool:
+    """Whether a removed fill's record agrees with its album's plan - the release as it is
+    chosen now (``release``) and the owned songs the plan links (``links``): each song it
+    has is a track of the release that the plan does not link to an owned song, the same
+    recording (where both know its ISRC) at the same disc and number; and each owned song
+    it linked, the plan links to the same track. A record that does not (another track
+    list saved under the same release, an older one) is never added back for the plan:
+    it would bring back songs the plan does not have, or put them elsewhere."""
+    tracks = {str(track.ref): track for track in release.tracks}
+    linked = {str(track): str(song) for track, song in links.items()}
+    try:
+        for row in record["placeholders"]:
+            track = tracks.get(str(row["track_ref"]))
+            if track is None or str(row["track_ref"]) in linked:
+                return False
+            if (int(row["disc"]), int(row["track"])) != (track.disc, track.number):
+                return False
+            if row["isrc"] and track.isrc and str(row["isrc"]) != track.isrc:
+                return False
+        for link in record["links"]:
+            if link["owned"] and linked.get(str(link["track_ref"])) != str(link["song_id"]):
+                return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    return True
 
 
 def _like_prefix(folder: str) -> str:

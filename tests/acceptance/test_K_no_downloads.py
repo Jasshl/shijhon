@@ -109,7 +109,7 @@ def test_a_download_after_a_play_from_it_goes_elsewhere(world: DeliveryWorld, fr
     world.add_source(first)
     world.add_source(other)
     song, _, audio = world.placeholder_track("nd-after-play", [first, other])
-    assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+    assert world.client().request("stream", {"id": song}).content == world.final_form(song, audio)
     assert first.requests("audio") and not other.requests("stream")
     played = len(first.requests("audio"))
     answer = world.client().request("download", {"id": song})
@@ -132,7 +132,7 @@ def test_a_play_from_it_keeps_its_file_while_the_song_is_downloaded_elsewhere(
     # The other add-on's file is another one (another tone, as long), its download slow.
     fakes[other].audio = world.audio("nd-seek-other")
     fakes[other].chunk_delay = 0.4
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     assert fakes[other].audio.read_bytes()[100:] != data[100:]
     assert world.client().request("stream", {"id": song}).content == data
     with ThreadPoolExecutor(1) as pool:
@@ -191,7 +191,7 @@ def test_plays_and_warm_ahead_still_use_it(world: DeliveryWorld, fresh: None) ->
         audios.append(world.audio(track.title))
         alone.add(FakeTrack(isrc=track.isrc, audio=audios[-1]))
     played = world.client(client="nd-player").request("stream", {"id": songs[0]})
-    assert played.content == audios[0].read_bytes()
+    assert played.content == world.final_form(songs[0], audios[0])
     deadline = time.monotonic() + 10
     while len(alone.requests("stream")) < 2 and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -202,27 +202,51 @@ def test_plays_and_warm_ahead_still_use_it(world: DeliveryWorld, fresh: None) ->
 def test_a_conversion_is_fetched_elsewhere_or_streamed_as_it_is(
     world: DeliveryWorld, fresh: None
 ) -> None:
-    """A stream in another format is download-first: its whole file comes from the other
-    add-on. Without one, the song is streamed from this one in its own format."""
-    first, other = shy(world), world.addon("Other")
-    world.add_source(first)
-    world.add_source(other)
-    song, _, _ = world.placeholder_track("nd-convert", [first, other])
-    converted = world.client().request("stream", {"id": song, "format": "mp3", "maxBitRate": 96})
-    assert converted.status_code == 200 and converted.headers["content-type"] == "audio/mpeg"
-    assert row(world, song)["state"] == "delivered"
-    assert other.requests("audio")
-    # Its first bytes told that it needs converting (a stream there, which it allows);
-    # the whole file was not read from it.
-    assert len(first.requests("audio")) <= 1
-    world.clear_sources()
-    alone = shy(world, "Alone")
+    """A stream in another format that goes download-first (none converted as it streams)
+    takes its whole file from the other add-on. Without one, the song is streamed from this
+    one in its own format."""
+    conversions = world.services.interceptor.conversions
+    assert conversions is not None
+    conversions.limit = 0
+    try:
+        first, other = shy(world), world.addon("Other")
+        world.add_source(first)
+        world.add_source(other)
+        song, _, _ = world.placeholder_track("nd-convert", [first, other])
+        converted = world.client().request(
+            "stream", {"id": song, "format": "mp3", "maxBitRate": 96}
+        )
+        assert converted.status_code == 200 and converted.headers["content-type"] == "audio/mpeg"
+        assert row(world, song)["state"] == "delivered"
+        assert other.requests("audio")
+        # Its first bytes told that it needs converting (a stream there, which it allows);
+        # the whole file was not read from it.
+        assert len(first.requests("audio")) <= 1
+        world.clear_sources()
+        alone = shy(world, "Alone")
+        world.add_source(alone)
+        single, _, audio = world.placeholder_track("nd-convert-alone", [alone])
+        answer = world.client().request("stream", {"id": single, "format": "mp3", "maxBitRate": 96})
+        assert answer.status_code == 200 and answer.content == world.final_form(single, audio)
+        assert answer.headers["content-type"] == "audio/flac"  # as it is
+        assert row(world, single)["state"] != "delivered"
+    finally:
+        conversions.limit = 4
+
+
+def test_a_conversion_streamed_as_it_arrives_is_a_play_there(
+    world: DeliveryWorld, fresh: None
+) -> None:
+    """Converted as it streams, the song is a play at the add-on that has it, as a plain
+    stream is: nothing is downloaded, and it is not kept."""
+    alone = shy(world, "Converting")
     world.add_source(alone)
-    single, _, audio = world.placeholder_track("nd-convert-alone", [alone])
-    answer = world.client().request("stream", {"id": single, "format": "mp3", "maxBitRate": 96})
-    assert answer.status_code == 200 and answer.content == audio.read_bytes()
-    assert answer.headers["content-type"] == "audio/flac"  # as it is
-    assert row(world, single)["state"] != "delivered"
+    song, _, _ = world.placeholder_track("nd-convert-streamed", [alone])
+    answer = world.client().request("stream", {"id": song, "format": "mp3", "maxBitRate": 96})
+    assert answer.status_code == 200 and answer.headers["content-type"] == "audio/mpeg"
+    assert answer.headers["accept-ranges"] == "none"
+    assert row(world, song)["state"] != "delivered"
+    assert len(alone.requests("audio")) == 1
 
 
 def test_ready_checks_go_on_and_preparation_goes_elsewhere(
@@ -237,7 +261,7 @@ def test_ready_checks_go_on_and_preparation_goes_elsewhere(
     for addon in (first, preparer, reliable):
         world.add_source(addon)
     song, _, audio = world.placeholder_track("nd-ready", [first, preparer, reliable], ready=False)
-    assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+    assert world.client().request("stream", {"id": song}).content == world.final_form(song, audio)
     deadline = time.monotonic() + 5
     while len(preparer.requests("availability")) < 2 and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -249,7 +273,7 @@ def test_ready_checks_go_on_and_preparation_goes_elsewhere(
     world.add_source(alone)
     world.add_source(reliable)
     other, _, audio = world.placeholder_track("nd-ready-alone", [alone, reliable], ready=False)
-    assert world.client().request("stream", {"id": other}).content == audio.read_bytes()
+    assert world.client().request("stream", {"id": other}).content == world.final_form(other, audio)
     time.sleep(0.5)
     assert [r["prepare"] for r in alone.requests("availability")] == [False]
 

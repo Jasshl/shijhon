@@ -10,7 +10,7 @@ from typing import Any
 
 import aiosqlite
 
-from shijhon.downloads.model import MAX_BATCHES, PreparationError
+from shijhon.downloads.model import CHANGED_MEANWHILE, MAX_BATCHES, PreparationError
 from shijhon.store import Store
 
 SHOWN_ITEMS = 50  # songs of a batch the Downloads page lists
@@ -73,6 +73,19 @@ class Repository:
             found.append(batch)
         return found
 
+    async def holding(
+        self, db: aiosqlite.Connection, owner: str, authorization: str, generation: str
+    ) -> None:
+        """Within a transaction that starts or resumes work: Downloads still hold this
+        authorization under this generation, as they did when Navidrome was asked. A
+        Forget, a disconnect or another sign-in taken up meanwhile is not undone."""
+        async with db.execute(
+            "SELECT authorization,generation FROM audio_owners WHERE id=?", [owner]
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None or (row["authorization"], row["generation"]) != (authorization, generation):
+            raise PreparationError(CHANGED_MEANWHILE)
+
     async def enqueue(
         self,
         owner: dict[str, Any],
@@ -84,12 +97,15 @@ class Repository:
         idempotency_key: str = "",
         also: Callable[[aiosqlite.Connection], Awaitable[None]] | None = None,
     ) -> str:
-        """``also`` joins the batch's transaction (its attribution, kept to record)."""
+        """``owner``: the account's ``id``, and the ``authorization`` and ``generation``
+        Downloads held when Navidrome accepted it (``holding``), with its ``library_id``.
+        ``also`` joins the batch's transaction (its attribution, kept to record)."""
         ident = secrets.token_hex(12)
         async with self.store.transaction() as db:
+            await self.holding(db, owner["id"], owner["authorization"], owner["generation"])
             async with db.execute(
                 "SELECT id FROM audio_batches WHERE owner=? AND playlist_id=?"
-                " AND state IN ('queued','running','cancelling')",
+                " AND state IN ('queued','running','canceling')",
                 [owner["id"], playlist["id"]],
             ) as cursor:
                 if await cursor.fetchone():
@@ -216,8 +232,8 @@ class Repository:
             states = dict(found) if found is not None else {}
             if states.get("active"):
                 return
-            if batch["state"] == "cancelling":
-                state = "cancelled"
+            if batch["state"] == "canceling":
+                state = "canceled"
             elif states.get("queued"):
                 return
             elif states.get("paused"):
@@ -234,9 +250,13 @@ class Repository:
             )
 
     async def pause(self, ident: str, error: str = "") -> None:
+        """A queued or running batch pauses until **Resume**, with its queued songs (a
+        batch being canceled stays so)."""
         async with self.store.transaction() as db:
             await db.execute(
-                "UPDATE audio_batches SET state='paused',error=? WHERE id=?", [error, ident]
+                "UPDATE audio_batches SET state='paused',error=?"
+                " WHERE id=? AND state IN ('queued','running')",
+                [error, ident],
             )
             await db.execute(
                 "UPDATE audio_items SET state='paused' WHERE batch=? AND state='queued'", [ident]

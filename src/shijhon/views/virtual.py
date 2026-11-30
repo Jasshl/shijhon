@@ -326,7 +326,13 @@ class VirtualViews:
                 releases = dedupe_editions(
                     await catalog.artist_releases(cid.ref.id), twins=self.twins
                 )
-                children = each(releases, lambda r: album_child(r, library=library), "album")
+                # Listed in this artist's directory: their parent is it, also where the
+                # artist is not the album's first credit.
+                children = each(
+                    releases,
+                    lambda r: album_child(r, library=library, parent=str(cid)),
+                    "album",
+                )
                 directory = {
                     "child": children,
                     "id": str(cid),

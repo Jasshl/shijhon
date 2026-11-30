@@ -18,13 +18,20 @@ from starlette.routing import Route
 from shijhon.config import LOOPBACK_HOSTS
 from shijhon.dashboard import sections
 from shijhon.dashboard.auth import Session
+from shijhon.dashboard.core import HEADERS
 from shijhon.dashboard.playlist_imports import Pages as ImportPages
 from shijhon.dashboard.playlist_requests import Pages as RequestPages
 from shijhon.dashboard.playlist_requests import edits_view
 from shijhon.dashboard.saved import PLAYLIST_KEYS
 from shijhon.dashboard.times import day
 from shijhon.playlists.edits import forget, remembered
-from shijhon.playlists.model import Connection, Definition, PlaylistError
+from shijhon.playlists.model import (
+    NO_SAVED_SIGN_IN,
+    SIGN_IN_MESSAGES,
+    Connection,
+    Definition,
+    PlaylistError,
+)
 from shijhon.playlists.repository import AI_FIELDS
 from shijhon.playlists.service import Playlists
 
@@ -41,8 +48,44 @@ AGENT_CAN = {
     "settings": "choose your AI model",
     "downloads": "prepare playlist audio",
     "add": "add albums to your library",
-    "admin": "settle the review list and read the server's status",
+    "admin": "decide how partly owned albums are completed and read the server's status",
 }
+
+
+LISTED = 100  # the account's Shijhon playlists listed, newest first
+UNFINISHED = ("queued", "generating", "publishing")  # work still running
+# A playlist's latest run, in a few words, when it says more than "it is in your apps".
+STATES = {
+    "queued": "Working on it",
+    "generating": "Working on it",
+    "publishing": "Working on it",
+    "preview": "Ready to review",
+    "failed": "Needs attention",
+    "uncertain": "Check publication",
+    "postponed": "Put off",
+}
+CADENCES = {"daily": "Refreshes every day", "weekly": "Refreshes every week"}
+
+
+def made(mode: str, creator: str | None, agent: str | None) -> str:
+    """How a playlist was made, as its tag in the list."""
+    if mode == "discovery":
+        return "Discovery mix"
+    if mode == "import":
+        return "Imported"
+    if mode == "tracks" or creator:
+        name = " ".join((agent or "").split())[:40]
+        by = f"Made by {name}" if name else "Made by your agent"
+        return by if mode == "tracks" else f"Described · {by[0].lower()}{by[1:]}"
+    return "Described"
+
+
+def address(mode: str, ident: str) -> str:
+    if mode == "discovery":
+        return f"/playlists/{ident}"
+    if mode == "import":
+        return f"/playlists/import/{ident}"
+    return f"/playlists/describe/{ident}"
 
 
 def version(value: str) -> str:
@@ -112,7 +155,7 @@ class Pages:
 
     @property
     def radio(self) -> bool:
-        """Whether similar songs and artists of catalog items are answered from Last.fm."""
+        """Whether radio and similar artists are answered from Last.fm (and ListenBrainz)."""
         services = self.dashboard.services
         return bool(services and services.catalog and services.radio and services.radio.enabled)
 
@@ -124,7 +167,11 @@ class Pages:
         return bool(listening and listening.on)
 
     async def owned_connection(self, session: Session) -> Connection:
-        connection = await self.service.connection(session.user_id)
+        """The account's saved sign-in, for this request only while its session is still
+        signed in (``Dashboard.still_signed_in``)."""
+        connection = await self.service.connection(
+            session.user_id, guard=self.dashboard.still_signed_in(session)
+        )
         if not session.user_id or connection.user_id != session.user_id:
             raise PlaylistError(
                 "These playlist settings belong to a previous account."
@@ -167,14 +214,55 @@ class Pages:
             "revoked": len(grants) - len(active),
         }
 
+    async def listing(self, owner: str) -> list[dict[str, Any]]:
+        """Every Shijhon playlist of the account in this library, newest first, however it
+        was made: as the agents' list_playlist_requests reads them."""
+        service = self.service
+        library = service.requests.library
+        rows = await service.repo.store.fetchall(
+            "SELECT m.id,m.definition,m.playlist_id,m.enabled,"
+            " coalesce(r.creator,d.creator) AS creator,g.name AS agent,"
+            " (SELECT state FROM playlist_runs WHERE mix=m.id"
+            "  ORDER BY created DESC LIMIT 1) AS state,"
+            " (SELECT json_extract(data,'$.skipped') FROM playlist_runs WHERE mix=m.id"
+            "  ORDER BY created DESC LIMIT 1) AS missing"
+            " FROM playlist_mixes m"
+            " LEFT JOIN playlist_requests r ON r.id=m.id"
+            " LEFT JOIN playlist_imports i ON i.id=m.id"
+            " LEFT JOIN playlist_discovery_requests d ON d.id=m.id"
+            " LEFT JOIN playlist_agent_tokens g ON g.id=coalesce(r.creator,d.creator)"
+            " WHERE m.owner=? AND (r.id IS NULL OR r.library=?)"
+            " AND (i.id IS NULL OR i.library=?)"
+            " ORDER BY m.rowid DESC LIMIT ?",
+            [owner, library, library, LISTED + 1],
+        )
+        shown = []
+        for row in rows:
+            spec = Definition.model_validate_json(row["definition"])
+            state = row["state"] or ""
+            missing = row["missing"] if spec.mode == "import" else 0
+            shown.append(
+                {
+                    "id": row["id"],
+                    "name": spec.name,
+                    "href": address(spec.mode, row["id"]),
+                    "made": made(spec.mode, row["creator"], row["agent"]),
+                    "count": spec.count if spec.mode != "import" else 0,
+                    "state": STATES.get(state, ""),
+                    "attention": state in ("preview", "failed", "uncertain"),
+                    "running": state in UNFINISHED,
+                    "refreshes": CADENCES.get(spec.cadence, "") if row["enabled"] else "",
+                    "missing": missing if isinstance(missing, int) and missing > 0 else 0,
+                }
+            )
+        return shown
+
     async def agents(self, request: Request, session: Session) -> Response:
         """Revoke one of the account's agents (agents connect themselves). The signed-in
         session and its form token are the authority (the route is not verified with
         Navidrome, and this uses no playlist connection), so an agent can be revoked while
         Navidrome is down or the saved playlist password is stale. So every answer is a
         redirect to the (verified) page or a plain refusal: nothing personal is shown."""
-        from shijhon.dashboard.app import HEADERS  # (app imports this module)
-
         services = self.dashboard.services
         if not services or not services.playlists:
             return PlainTextResponse("Shijhon is starting.\n", 503, headers=HEADERS)
@@ -226,12 +314,7 @@ class Pages:
                 error
                 or "A previous account's playlist settings must be forgotten before reconnecting."
             )
-        mixes = await service.repo.mixes(connection.user_id) if connection else []
-        shown = []
-        for row in mixes:
-            spec = Definition.model_validate_json(row["definition"])
-            if spec.mode == "discovery":
-                shown.append({**row, "definition": spec})
+        listed = await self.listing(connection.user_id) if connection and mix is None else []
         runs = await service.repo.runs(mix["id"]) if mix else []
         learning = (
             edits_view(
@@ -276,6 +359,8 @@ class Pages:
             session=session,
             current="playlists",
             error=error,
+            # A refused or missing saved sign-in: a new sign-in renews it.
+            sign_in_again=error in SIGN_IN_MESSAGES,
             connected=bool(connection),
             **fields,
             saved_history_source=(
@@ -283,7 +368,7 @@ class Pages:
                 if connection and connection.history_key.get_secret_value()
                 else ""
             ),
-            # The key also answers the radio of catalog items, while that is on.
+            # The key also answers radio and similar artists, while that is on.
             radio=self.radio,
             listening=self.listening,
             ai_mode=(
@@ -304,7 +389,10 @@ class Pages:
                 else None
             ),
             allowed_models="\n".join(shared.get("allowed_models", [])) if session.is_admin else "",
-            mixes=shown,
+            listed=listed[:LISTED],
+            more=len(listed) > LISTED,
+            describing=await service.describing(connection, is_admin=session.is_admin),
+            new_mix_open=rules_form is not None and mix is None,
             mix=mix,
             learning=learning,
             definition=spec,
@@ -349,6 +437,35 @@ class Pages:
             )
             return await self.render(session, error=error, rules_form=request.state.form)
 
+    async def history_key(
+        self, form: dict[str, str], old: Connection, source: str, user: str
+    ) -> SecretStr:
+        """The Last.fm API key a save keeps, from the key source chosen (``source``) and the
+        Last.fm username entered (``user``).
+
+        - A key never moves from one source to the other: a switch to Navidrome's key reads
+          it now, and a switch to an API key takes the one entered, or none.
+        - Navidrome's key is read again at each save, so a key changed in Navidrome is used.
+          When it can't be read, a switch to it or a new username is refused and the
+          previous settings stay; otherwise the key saved from Navidrome earlier stays.
+        - A blank username turns listening history off and keeps the source's key, which
+          radio and similar artists go on using.
+        """
+        switched = source != old.history_source
+        if source == "navidrome":
+            try:
+                return await self.service.client.history_key()
+            except PlaylistError:
+                if switched or user not in ("", old.history_user):
+                    raise
+                if user and not old.history_key.get_secret_value():
+                    raise
+                return old.history_key
+        entered = form.get("history_key", "")
+        if entered or switched:
+            return SecretStr(entered)
+        return old.history_key
+
     async def connect(self, request: Request, session: Session) -> Response:
         form = request.state.form
         service = self.service
@@ -358,69 +475,27 @@ class Pages:
             ):
                 raise PlaylistError("Only administrators can configure server AI.")
             async with service.changes:
-                old = await service.repo.connection(session.user_id)
-                password = form.get("password", "")
-                jwt = ""
-                if password:
-                    peer = request.client.host if request.client else ""
-                    client = self.dashboard.forwarding.client(peer, request.headers.raw)
-                    login = await service.client.login(
-                        session.username, password, str(client or "127.0.0.1")
-                    )
-                    owner_id, token, salt = (
-                        login["id"],
-                        login["subsonicToken"],
-                        login["subsonicSalt"],
-                    )
-                    if owner_id != session.user_id:
-                        raise PlaylistError("Your account changed. Sign out and sign in again.")
-                    jwt = login.get("token", "")
-                elif old:
-                    owner_id, token, salt = (
-                        old.user_id,
-                        old.token.get_secret_value(),
-                        old.salt.get_secret_value(),
-                    )
-                else:
-                    raise PlaylistError(
-                        "Enter your Navidrome password to authorize playlist refreshes."
-                    )
-                history_source = form.get(
-                    "history_source", old.history_source if old else "navidrome"
+                # The authorization is the one the dashboard sign-in saved (every sign-in
+                # renews it): this form never asks for the password.
+                old = await self.owned_connection(session)
+                owner_id, token, salt = (
+                    old.user_id,
+                    old.token.get_secret_value(),
+                    old.salt.get_secret_value(),
                 )
-                history_user = form.get("history_user", old.history_user if old else "").strip()
-                if not history_user:
-                    history_key = old.history_key if old else SecretStr("")
-                elif history_source == "navidrome":
-                    if password:
-                        history_key = await service.client.history_key(jwt)
-                    elif old and old.history_source == "navidrome":
-                        history_key = old.history_key
-                    else:
-                        raise PlaylistError(
-                            "Enter your Navidrome password to read its Last.fm API key."
-                        )
-                else:
-                    history_key = SecretStr(
-                        form.get("history_key", "")
-                        or (
-                            old.history_key.get_secret_value()
-                            if old and old.history_source == "manual"
-                            else ""
-                        )
-                    )
-                ai_mode = form.get("ai_mode", "keep" if old else "shared")
+                history_source = form.get("history_source", old.history_source)
+                history_user = form.get("history_user", old.history_user).strip()
+                history_key = await self.history_key(form, old, history_source, history_user)
+                ai_mode = form.get("ai_mode", "keep")
                 if ai_mode not in ("keep", "shared", "none"):
                     raise PlaylistError("Choose a saved AI service or no AI.")
-                shared_ai = ai_mode == "shared" or bool(
-                    ai_mode == "keep" and old and old.use_shared_ai
-                )
+                shared_ai = ai_mode == "shared" or (ai_mode == "keep" and old.use_shared_ai)
                 if session.is_admin and "backend" in form:
                     shared_ai = False
                     backend = form["backend"]
                     endpoint = form.get("endpoint", "").strip() if backend == "api" else ""
                     model = form.get("model", "").strip() if backend != "none" else ""
-                elif old and ai_mode == "keep":
+                elif ai_mode == "keep":
                     backend, endpoint, model = old.backend, old.endpoint, old.model
                 else:
                     backend, endpoint, model = "none", "", ""
@@ -438,11 +513,12 @@ class Pages:
                     endpoint=endpoint,
                     model=model,
                     use_shared_ai=shared_ai,
+                    epoch=old.epoch,
                     api_key=SecretStr(
                         (form.get("api_key", "") if backend == "api" else "")
                         or (
                             old.api_key.get_secret_value()
-                            if old and old.backend == backend == "api" and old.endpoint == endpoint
+                            if old.backend == backend == "api" and old.endpoint == endpoint
                             else ""
                         )
                     ),
@@ -451,6 +527,9 @@ class Pages:
                     raise PlaylistError("Enter a Last.fm API key.")
                 await service.save_connection(
                     connection,
+                    # Saved only while this session is still signed in: a sign-in after a
+                    # password change that ended it meanwhile stays as it saved itself.
+                    also=self.dashboard.still_signed_in(session),
                     configure_host=form.get("share_ai") == "true",
                     allowed_models=(
                         [
@@ -560,6 +639,7 @@ class Pages:
                     session.user_id,
                     form.get("preferred_model", ""),
                     use_shared_ai=mode == "shared",
+                    guard=self.dashboard.still_signed_in(session),
                 )
             return self.dashboard._see("/playlists")
         except (PlaylistError, ValidationError) as exc:
@@ -569,7 +649,7 @@ class Pages:
     async def forget(self, request: Request, session: Session) -> Response:
         service = self.service
         async with service.changes:
-            await service.repo.disconnect(session.user_id)
+            await service.repo.disconnect(session.user_id, session.username)
         return self.dashboard._see("/playlists")
 
     async def detail(self, request: Request, session: Session) -> Response:
@@ -578,7 +658,7 @@ class Pages:
             service = self.service
             connection = await service.repo.connection(session.user_id)
             if not connection:
-                raise PlaylistError("Connect your Navidrome account first.")
+                raise PlaylistError(NO_SAVED_SIGN_IN)
             if connection.user_id != session.user_id:
                 raise PlaylistError("This mix is unavailable for this account.")
             if request.method != "POST":

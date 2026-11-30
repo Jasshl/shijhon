@@ -29,13 +29,22 @@ for (const form of document.querySelectorAll("form")) {
   update();
 }
 
-// A link to a folded section (#settings) opens it.
-const reveal = () => {
-  const target = location.hash && document.getElementById(location.hash.slice(1));
-  if (target instanceof HTMLDetailsElement) target.open = true;
+// A link to a folded section (#settings, #new-mix), or to a part inside one (#server-ai),
+// opens it; so does its link clicked again after it was closed.
+const open = (id) => {
+  const target = id && document.getElementById(id);
+  if (!target) return;
+  for (let fold = target.closest("details"); fold; fold = fold.parentElement?.closest("details")) {
+    fold.open = true;
+  }
 };
+const reveal = () => open(location.hash.slice(1));
 addEventListener("hashchange", reveal);
 reveal();
+for (const link of document.querySelectorAll("[data-opens]")) {
+  document.getElementById(link.dataset.opens)?.classList.add("is-tile-folded");
+  link.addEventListener("click", () => open(link.dataset.opens));
+}
 
 // The agent address: a button copies it, where the browser offers the clipboard (a page
 // over plain HTTP does not: a click selects the whole address instead).

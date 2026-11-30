@@ -90,19 +90,40 @@ def dedupe_editions(
     """One release per album, in the order its first edition appeared; none for an album
     the ``library`` already has. ``twins``: which of a clean/explicit pair a card shows,
     or both on cards of their own."""
-    releases, library = list(releases), list(library)
+    return _cards(list(releases), list(library), twins)[0]
+
+
+def held_by_library(
+    releases: Iterable[CatalogRelease],
+    library: Iterable[LibraryAlbum],
+    *,
+    twins: Twins = Twins.EXPLICIT,
+) -> list[CatalogRelease]:
+    """The releases ``dedupe_editions`` leaves out because the ``library`` has their album:
+    those on a card a library album belongs to, in the catalog's order."""
+    releases = list(releases)
+    held = {id(r) for r in _cards(releases, list(library), twins)[1]}
+    return [r for r in releases if id(r) in held]
+
+
+def _cards(
+    releases: list[CatalogRelease], library: list[LibraryAlbum], twins: Twins
+) -> tuple[list[CatalogRelease], list[CatalogRelease]]:
+    """(One release per album the library does not have, the releases on the cards it
+    has.)"""
     if twins is not Twins.BOTH:
         return _dedupe(releases, library, twins)
     order = {id(r): i for i, r in enumerate(releases)}
     clean = _dedupe([r for r in releases if r.clean], [a for a in library if a.clean], twins)
     other = [r for r in releases if not r.clean]
-    kept = clean + _dedupe(other, [a for a in library if not a.clean], Twins.EXPLICIT)
-    return sorted(kept, key=lambda r: order[id(r)])
+    rest = _dedupe(other, [a for a in library if not a.clean], Twins.EXPLICIT)
+    kept = sorted(clean[0] + rest[0], key=lambda r: order[id(r)])
+    return kept, clean[1] + rest[1]
 
 
 def _dedupe(
     releases: list[CatalogRelease], library: list[LibraryAlbum], twins: Twins
-) -> list[CatalogRelease]:
+) -> tuple[list[CatalogRelease], list[CatalogRelease]]:
     groups: dict[Key, list[_Member]] = {}
     credits: dict[Key, set[str]] = {}
     by_title: dict[str, list[Key]] = {}
@@ -134,10 +155,13 @@ def _dedupe(
                 )
                 groups[key].append(member)
     cards: list[tuple[int, CatalogRelease]] = []
+    held: list[CatalogRelease] = []
     for members in groups.values():
         for same_album in _by_year(members):
-            cards += _by_size(same_album, twins)
-    return [release for _, release in sorted(cards, key=lambda card: card[0])]
+            chosen, owned = _by_size(same_album, twins)
+            cards += chosen
+            held += owned
+    return [release for _, release in sorted(cards, key=lambda card: card[0])], held
 
 
 def _belongs(album: LibraryAlbum, key: Key, names: set[str], credit: set[str]) -> bool:
@@ -177,10 +201,12 @@ def _album_year(year: int | None, years: list[int | None]) -> int | None:
     return max(earlier) if earlier else min(known, key=lambda y: abs(y - year))
 
 
-def _by_size(members: list[_Member], twins: Twins) -> list[tuple[int, CatalogRelease]]:
+def _by_size(
+    members: list[_Member], twins: Twins
+) -> tuple[list[tuple[int, CatalogRelease]], list[CatalogRelease]]:
     """Cards of one album: the standard edition with the editions that are at most about
     1.5 times its size, then the same for what is left (catalog editions only). A card
-    that a library album belongs to is left out."""
+    that a library album belongs to is left out (its releases: the second list)."""
     cards: list[list[_Member]] = []
     rest = [m for m in members if m.release is not None]
     while rest:
@@ -196,13 +222,15 @@ def _by_size(members: list[_Member], twins: Twins) -> list[tuple[int, CatalogRel
         same = [i for i, card in enumerate(cards) if any(m.title == album.title for m in card)]
         owned.add(same[0] if same else 0)
     chosen = []
+    held: list[CatalogRelease] = []
     for number, card in enumerate(cards):
-        if number in owned:
-            continue  # the library has this album
+        if number in owned:  # the library has this album
+            held += [m.release for m in card if m.release is not None]
+            continue
         best = max(card, key=lambda m: (_preferred(m.release, twins), m.tracks or 0))
         assert best.release is not None
         chosen.append((min(m.index for m in card), best.release))
-    return chosen
+    return chosen, held
 
 
 def _preferred(item: CatalogRelease | CatalogTrack | None, twins: Twins) -> int:

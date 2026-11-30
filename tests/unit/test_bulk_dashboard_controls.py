@@ -92,7 +92,7 @@ def test_main_controls_show_effective_defaults_and_keep_saved_overrides(tmp_path
 
 
 def test_download_routes_and_navigation_do_not_match_playlist_mix_routes(tmp_path: Path) -> None:
-    from shijhon.dashboard.app import NAV
+    from shijhon.dashboard.core import NAV
 
     dashboard = ShijhonApp(_settings(tmp_path)).dashboard
     assert ("downloads", "Downloads") in [item for _, items in NAV for item in items]

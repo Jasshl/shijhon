@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% set title = "Library" %}
-{% from "_macros.html" import setting, settings_group, more_summary, error_notice %}
+{% from "_macros.html" import setting, settings_group, more_summary, rare_settings, error_notice %}
 {% macro form_status(part) %}
 {% if flash and flash.part == part and flash.status %}
     <p class="form-status is-saved" role="status">{{ flash.status }}</p>
@@ -9,20 +9,15 @@
 {% endif %}
 {% endmacro %}
 {% block main %}
+{# A switch set by the environment is a locked row: its value as words ("On", "Off"). #}
+{% set main_on = main.checked if main.checked is defined else main.text == "On" %}
 <div class="page-head">
   <h1>Library</h1>
-  <p class="page-summary">Complete the albums you own only part of.</p>
-  <details class="page-about">
-    <summary>How albums are completed</summary>
-    <p>When the catalog has a release that matches an album you own part of, the album is shown complete in your apps: the missing songs appear as catalog songs. Filling adds them to your library as placeholders. The policy decides which albums are filled automatically; the others are filled when one of their songs is played, starred or added to a playlist.</p>
-  </details>
+  <p class="page-summary">Albums you own part of, shown complete in your apps.</p>
 </div>
 {% if notices %}
 {{ error_notice(notices) }}
 {% endif %}
-{% for job in jobs %}
-<div class="notice {{ 'notice-ok' if job.ok else 'notice-error' }}" role="{{ 'status' if job.ok else 'alert' }}"><p>{{ job.message }}</p></div>
-{% endfor %}
 {% if flash and flash.words %}
 <div class="notice notice-{{ flash.tone }}" role="{{ 'alert' if flash.tone == 'error' else 'status' }}"><p>{{ flash.words }}</p></div>
 {% endif %}
@@ -32,133 +27,40 @@
   <p>The values saved here don't fit the configuration's, so the configuration's apply: {{ problem }} Save the forms below to replace them.</p>
 </div>
 {% endif %}
+
+<section class="group" aria-labelledby="completion-title">
+  <div class="group-head"><h2 id="completion-title" class="visually-hidden">Completing albums</h2></div>
+  <div class="rows music-card">
+    <div class="row completion-row">
+      <div class="completion-words">
+        <p class="completion-title" id="completion-label">{{ main.label }}</p>
+        <p class="field-help">Completing an album means your apps show all of its songs, not only the ones you own. The songs you don't own play from your add-ons.</p>
+{% if main.restart %}
+        <p class="field-help"><span class="tag tag-restart">Applies after restart</span></p>
+{% endif %}
+      </div>
+{% if main.locked %}
+      <p class="completion-locked" id="{{ main.id }}">{{ "On" if main_on else "Off" }} <span class="tag">Set by the environment</span></p>
+{% else %}
+      <form method="post" action="{{ prefix }}/library/settings">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="form" value="main">
+        <button class="switch" id="{{ main.id }}" role="switch" aria-checked="{{ 'true' if main_on else 'false' }}" aria-labelledby="completion-label" name="enabled" value="{{ 'false' if main_on else 'true' }}">
+          <span class="switch-track" aria-hidden="true"></span><span class="switch-text" aria-hidden="true">{{ "On" if main_on else "Off" }}</span>
+        </button>
+{{ form_status("main") }}
+      </form>
+{% endif %}
+    </div>
 {% if not fills_on %}
-<div class="notice notice-info" role="status">
-  <p class="notice-title">Albums are not matched now</p>
-  <p>No catalog is connected, or “Fill partly owned albums” is off under Advanced settings. The policy and the library pass apply once it runs.</p>
-</div>
+    <p class="field-help completion-off">{% if main_on %}No catalog is connected, so no album is matched now. Choose one on the Catalog page.{% else %}Albums are not completed now: they show only your songs.{% endif %}</p>
+{% elif counts %}
+    <div class="completion-status meter" id="completion-status">
+      <p><span class="meter-value">{{ counts.checked|count }}{% if albums %} of {{ albums|count }}{% endif %}</span> albums checked: {{ counts.completed|count }} completed{% if counts.added %} ({{ counts.added|count }} with songs added){% endif %}, {{ counts.complete|count }} complete already{% if counts.look %}, {{ counts.look|count }} need{{ "s" if counts.look == 1 }} a look{% endif %}, {{ counts.notdone|count }} not completed.</p>
+{% if albums and counts.checked < albums %}
+      <progress max="{{ albums }}" value="{{ [counts.checked, albums]|min }}">{{ (100 * [counts.checked, albums]|min / albums)|round|int }} %</progress>
 {% endif %}
-
-<form method="post" action="{{ prefix }}/library/policy" novalidate>
-  <input type="hidden" name="csrf" value="{{ csrf }}">
-  <input type="hidden" name="form" value="policy">
-  <section class="group" aria-labelledby="policy-title">
-    <div class="group-head"><h2 id="policy-title">Fill policy</h2></div>
-    <div class="rows">
-{% if songs.locked or share.locked %}
-{{ setting(songs) }}
-{{ setting(share) }}
-{% else %}
-{% set invalid = songs.problem or share.problem %}
-      <div class="setting{% if invalid %} is-invalid{% elif songs.modified or share.modified %} is-modified{% endif %}" role="group" aria-labelledby="policy-label">
-        <div class="setting-text">
-          <p class="setting-label" id="policy-label">Fill automatically when you own</p>
-{% if songs.saved or share.saved %}
-          <span class="tag tag-saved">Saved</span>
-{% endif %}
-          <p class="setting-help" id="policy-help">Either condition is enough. Other albums are shown complete too, and filled when one of their songs is played, starred or added to a playlist.</p>
-        </div>
-        <div class="setting-control">
-          <div class="control-pair">
-            <label class="visually-hidden" for="{{ songs.id }}">At least this many songs</label>
-            <span class="unit-field"><input id="{{ songs.id }}" name="auto_min_songs" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" value="{{ songs.text }}" aria-describedby="policy-help{% if songs.problem %} policy-songs-error{% endif %} policy-default"{% if songs.problem %} aria-invalid="true"{% endif %}><span class="unit" aria-hidden="true">songs</span></span>
-            <span>or</span>
-            <label class="visually-hidden" for="{{ share.id }}">At least this share of the album, in percent</label>
-            <span class="unit-field"><input id="{{ share.id }}" name="auto_min_share" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" value="{{ share.text }}" aria-describedby="policy-help{% if share.problem %} policy-share-error{% endif %} policy-default"{% if share.problem %} aria-invalid="true"{% endif %}><span class="unit" aria-hidden="true">%</span></span>
-          </div>
-{% if songs.problem %}
-          <p class="field-error" id="policy-songs-error">Songs: {{ songs.problem }}</p>
-{% endif %}
-{% if share.problem %}
-          <p class="field-error" id="policy-share-error">Share: {{ share.problem }}</p>
-{% endif %}
-          <p class="setting-default" id="policy-default">{{ policy_default }}</p>
-        </div>
-      </div>
-{% endif %}
-    </div>
-    <div class="form-actions">
-      <button class="btn-primary">Save policy</button>
-{{ form_status("policy") }}
-    </div>
-  </section>
-</form>
-
-<section class="group" aria-labelledby="pass-title">
-  <div class="group-head">
-    <h2 id="pass-title">Library pass</h2>
-    <div class="group-help">
-      <p>Checks every album against the catalog in the background.</p>
-      <details class="inline-about">
-        <summary>What the modes do</summary>
-        <p><strong>Dry run</strong> fills nothing automatically and lists what it would fill. <strong>On</strong> fills the albums that meet the policy. In both modes the pass also reads the track lists of releases already in your library again from time to time: On adds tracks the catalog has added since and corrects the lengths of songs that have no audio yet, and a dry run only counts them. <strong>Off</strong> stops the pass: albums are matched, and filled if they meet the policy, when an app views them. A change to or from Off applies after a restart; until then Off works as a dry run.</p>
-      </details>
-    </div>
-  </div>
-  <div class="rows">
-{% if mode.locked %}
-    <form method="post" action="{{ prefix }}/library/pass">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <input type="hidden" name="form" value="pass">
-{{ setting(mode) }}
-{% if mode.hidden %}
-      <div class="row form-actions"><button>Apply</button>{{ form_status("pass") }}</div>
-{% endif %}
-    </form>
-{% else %}
-    <form class="row pass-mode" method="post" action="{{ prefix }}/library/pass">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <input type="hidden" name="form" value="pass">
-      <fieldset class="segmented">
-        <legend class="visually-hidden">Library pass</legend>
-{% for value, label in mode.options %}
-        <label><input type="radio" name="library_pass" value="{{ value }}"{% if value == mode.chosen %} checked{% endif %}><span>{{ label }}</span></label>
-{% endfor %}
-      </fieldset>
-      <button>Apply</button>
-{{ form_status("pass") }}
-    </form>
-{% endif %}
-{% if fills_on %}
-    <div class="row">
-      <div class="meter">
-        <div class="meter-head">
-          <p><span class="meter-value">{{ counts.checked|count }}{% if albums %} of {{ albums|count }}{% endif %}</span> albums checked</p>
-{% if running and running.moving %}
-          <p class="muted">Running: {{ running.done|count }} of {{ running.todo|count }} albums in this run, about {{ running.minutes|count }} minute{{ "s" if running.minutes != 1 }} left</p>
-{% elif running %}
-          <p class="muted">The pass's current or last run is at {{ running.done|count }} of {{ running.todo|count }} albums</p>
-{% elif resting %}
-          <p class="muted">Waiting: the catalog is resting after errors until {{ resting|when }}</p>
-{% elif pass_mode == "off" %}
-          <p class="muted">Off: albums are matched when they are viewed or shown, and those that meet the policy are filled then{% if counts.would_fill %} ({{ counts.would_fill|count }} would be){% endif %}</p>
-{% elif pass_mode %}
-          <p class="muted">{{ "Dry run" if pass_mode == "dry_run" else "On" }}: it looks for new albums every {{ interval|number }} hour{{ "s" if interval != 1 }}</p>
-{% endif %}
-        </div>
-{% if albums %}
-        <progress max="{{ albums }}" value="{{ [counts.checked, albums]|min }}">{{ (100 * [counts.checked, albums]|min / albums)|round|int }} %</progress>
-{% endif %}
-        <dl class="counts">
-{% if counts.would_fill or pass_mode == "dry_run" %}
-          <div><dt>Would fill</dt><dd>{{ counts.would_fill|count }}</dd></div>
-{% endif %}
-          <div><dt>Filled</dt><dd>{{ counts.filled|count }}</dd></div>
-          <div><dt>To fill when used</dt><dd>{{ counts.deferred|count }}</dd></div>
-          <div><dt>Complete already</dt><dd>{{ counts.complete|count }}</dd></div>
-          <div><dt>No match</dt><dd>{{ counts.none|count }}</dd></div>
-          <div><dt>To review</dt><dd>{{ counts.review|count }}</dd></div>
-{% if counts.failed %}
-          <div><dt>Failed</dt><dd>{{ counts.failed|count }}</dd></div>
-{% endif %}
-{% if counts.kept %}
-          <div><dt>Kept as they are</dt><dd>{{ counts.kept|count }}</dd></div>
-{% endif %}
-        </dl>
-{% if track_lists and track_lists.releases %}
-        <p class="muted" id="track-lists">The pass has read the track lists of {{ track_lists.releases|count }} release{{ "s" if track_lists.releases != 1 }} in your library again.{% if track_lists.added or track_lists.updated %} At their latest readings it added {{ track_lists.added|count }} track{{ "s" if track_lists.added != 1 }} and corrected the length of {{ track_lists.updated|count }} song{{ "s" if track_lists.updated != 1 }}.{% endif %}{% if track_lists.would_add or track_lists.would_update %} As a dry run, it found {{ track_lists.would_add|count }} track{{ "s" if track_lists.would_add != 1 }} to add and {{ track_lists.would_update|count }} length{{ "s" if track_lists.would_update != 1 }} to correct at their latest readings.{% endif %}{% if track_lists.left %} It left {{ track_lists.left|count }} other difference{{ "s" if track_lists.left != 1 }} from the catalog as {{ "they are" if track_lists.left != 1 else "it is" }}.{% endif %}</p>
-{% endif %}
-      </div>
+      <p class="field-help">{% if running and running.moving %}The background check is looking at {{ running.done|count }} of {{ running.todo|count }} albums, about {{ running.minutes|count }} minute{{ "s" if running.minutes != 1 }} left.{% elif running %}The background check is at {{ running.done|count }} of {{ running.todo|count }} albums.{% elif resting %}The background check waits: the catalog is resting after errors until {{ resting|when }}.{% else %}The background check looks for new albums every {{ interval|number }} hour{{ "s" if interval != 1 }}.{% endif %}{% if track_lists and (track_lists.added or track_lists.updated) %} Reading track lists again, it has added {{ track_lists.added|count }} track{{ "s" if track_lists.added != 1 }} and corrected the length of {{ track_lists.updated|count }} song{{ "s" if track_lists.updated != 1 }}.{% endif %}</p>
     </div>
 {% endif %}
   </div>
@@ -166,15 +68,15 @@
 
 {% if fills_on %}
 <form class="library-search" method="get" action="{{ prefix }}/library#albums" role="search" aria-label="Albums in the lists below">
-{% if filled_shown %}
-  <input type="hidden" name="filled" value="1">
+{% if changeable_only %}
+  <input type="hidden" name="changeable" value="1">
 {% endif %}
   <label for="library-search">Find an album</label>
   <div class="inline-form">
     <input id="library-search" type="search" name="q" value="{{ q }}" maxlength="100" placeholder="Album or artist" autocomplete="off" spellcheck="false" aria-describedby="library-search-help">
     <button data-search-button>Search</button>
 {% if q %}
-    <a class="btn btn-quiet" href="{{ prefix }}/library#albums" data-search-reset>Show all</a>
+    <a class="btn btn-quiet" href="{{ prefix }}/library{% if changeable_only %}?changeable=1{% endif %}#albums" data-search-reset>Show all</a>
 {% endif %}
   </div>
   <p class="setting-help" id="library-search-help">Narrows the lists below to the albums whose title or artist holds every word.</p>
@@ -182,7 +84,7 @@
 {% include "_library_lists.html" %}
 {% endif %}
 
-<details class="more-settings"{% if fold.open %} open{% endif %}>
+<details class="more-settings" data-animate{% if fold.open %} open{% endif %}>
   {{ more_summary(fold) }}
   <form method="post" action="{{ prefix }}/library/settings" novalidate>
     <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -190,6 +92,7 @@
 {% for group, rows in fold.groups %}
 {{ settings_group(group, rows) }}
 {% endfor %}
+{{ rare_settings(fold) }}
     <div class="form-actions form-actions-bar">
       <button class="btn-primary">Save changes</button>
 {{ form_status("advanced") }}

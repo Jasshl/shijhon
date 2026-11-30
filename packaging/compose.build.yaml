@@ -1,0 +1,28 @@
+# Builds Shijhon's image from this checkout in place of pulling the published one: for
+# catalog adapters (docs/catalogs.md), and in a checkout that is not a release's. setup.sh
+# adds it by itself in those cases. By hand, in .env (with the other files you use, such as
+# compose.existing-navidrome.yaml, before it):
+#
+#   COMPOSE_FILE=compose.yaml:compose.build.yaml
+#
+# then build and start, also after every update of the checkout: docker compose up -d --build
+services:
+  shijhon:
+    build:
+      context: ..
+      args:
+        # Catalog adapters to install into the image (docs/catalogs.md): SHIJHON_ADAPTERS
+        # in .env, then build again.
+        ADAPTERS: ${SHIJHON_ADAPTERS:-}
+    # Named for the Compose project, so that each installation on this machine has its own.
+    image: ${COMPOSE_PROJECT_NAME:-shijhon}:local
+
+  usage-export:
+    # The image the shijhon service builds.
+    image: ${COMPOSE_PROJECT_NAME:-shijhon}:local
+    pull_policy: never
+
+  backup:
+    # The image the shijhon service builds: the job reads the stores as that Shijhon does.
+    image: ${COMPOSE_PROJECT_NAME:-shijhon}:local
+    pull_policy: never

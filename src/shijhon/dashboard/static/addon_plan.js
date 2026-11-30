@@ -988,7 +988,7 @@
     }
     track();
   });
-  function release(cancelled) {
+  function release(canceled) {
     if (!pull) return;
     const { edge, item, moved, slot, step, from } = pull;
     pull = null;
@@ -1002,14 +1002,14 @@
     showAim(null, null);
     if (!moved) {
       // A tap on a bar opens its step: the time is at hand even when the step is narrow.
-      if (item && !cancelled) {
+      if (item && !canceled) {
         open = item.shelved || open === item.step ? null : item.step;
         layout();
       }
       return;
     }
     if (edge) {
-      if (cancelled) {
+      if (canceled) {
         plan.steps[step].seconds = from;
         layout();
         describe();
@@ -1019,7 +1019,7 @@
       }
       return;
     }
-    if (!cancelled && slot && moveTo(item.addon, slot)) {
+    if (!canceled && slot && moveTo(item.addon, slot)) {
       open = null;
       changed();
       said(item.addon);

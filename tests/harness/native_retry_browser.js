@@ -40,13 +40,13 @@ async function checkNativeLibraryRetries(source) {
   }
   checks.push('GET and HEAD supported');
   const controller = new AbortController();
-  let cancelledCalls = 0;
-  const cancel = install(async () => { cancelledCalls += 1; return pending(); });
+  let canceledCalls = 0;
+  const cancel = install(async () => { canceledCalls += 1; return pending(); });
   const aborting = cancel(new Request(new URL('/api/song?title=old', location.href), {signal: controller.signal}));
   setTimeout(() => controller.abort(), 20);
   let aborted = false;
   try { await aborting; } catch (error) { aborted = error.name === 'AbortError'; }
-  assert(aborted && cancelledCalls === 1, 'abort during retry timer');
+  assert(aborted && canceledCalls === 1, 'abort during retry timer');
   checks.push('AbortSignal cancels the retry timer after one read');
   let clock = 0, timedCalls = 0;
   const timed = install(async () => { timedCalls += 1; clock += 15000; return pending(); }, {now: () => clock});

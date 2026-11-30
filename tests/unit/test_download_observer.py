@@ -24,7 +24,7 @@ class BatchStopped(Exception):
 @pytest.mark.parametrize("stage", ["preparing", "fetching", "verifying"])
 @pytest.mark.parametrize("fails", [False, True])
 @pytest.mark.parametrize("quota", [1, 10])
-async def test_cancelled_observer_detaches_and_joiners_share_one_acquisition(
+async def test_canceled_observer_detaches_and_joiners_share_one_acquisition(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     stage: str,
@@ -75,13 +75,13 @@ async def test_cancelled_observer_detaches_and_joiners_share_one_acquisition(
         return None
 
     monkeypatch.setattr(fetcher, "_download", download)
-    cancelled = False
+    canceled = False
     observed: list[str] = []
 
     async def progress(value: str) -> None:
         observed.append(value)
-        if cancelled and value == stage:
-            raise BatchStopped("the batch was cancelled")
+        if canceled and value == stage:
+            raise BatchStopped("the batch was canceled")
 
     async def batch() -> None:
         with pytest.raises(BatchStopped):
@@ -106,7 +106,7 @@ async def test_cancelled_observer_detaches_and_joiners_share_one_acquisition(
         for _ in range(3):
             group.start_soon(app)
         await joined(3)
-        cancelled = True
+        canceled = True
         capacity.set()
         if stage != "verifying":
             await joined(2)  # before admission a new app leader acquires for all three
@@ -121,7 +121,7 @@ async def test_cancelled_observer_detaches_and_joiners_share_one_acquisition(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("subscriber", ["valid", "rejected", "cancelled", "cancel_during_check"])
+@pytest.mark.parametrize("subscriber", ["valid", "rejected", "canceled", "cancel_during_check"])
 async def test_inflight_handoff_uses_only_live_interests_and_separates_each_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -215,7 +215,7 @@ async def test_inflight_handoff_uses_only_live_interests_and_separates_each_erro
                 fetcher._waiting[("owner", track_of(row).key)].done.statistics().tasks_waiting != 2
             ):
                 await anyio.lowlevel.checkpoint()
-            if subscriber == "cancelled":
+            if subscriber == "canceled":
                 scope.cancel()
                 await withdrawn.wait()
             complete.set()
@@ -226,7 +226,7 @@ async def test_inflight_handoff_uses_only_live_interests_and_separates_each_erro
                 checked.set()
     assert acquisitions == 1 and row["state"] == "delivered"
     assert outcomes == [None] * (2 if subscriber == "valid" else 1)
-    assert subscriber_checks == ([] if subscriber == "cancelled" else ["verifying"])
+    assert subscriber_checks == ([] if subscriber == "canceled" else ["verifying"])
     assert limits._users["owner"].allowance == 0 and fetcher._waiting == {}
 
 
@@ -426,7 +426,7 @@ async def test_final_surviving_interest_withdrawn_during_inspection_prevents_pla
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("quota", [False, True])
-async def test_a_duplicate_requeues_if_its_leader_was_cancelled_before_its_turn(
+async def test_a_duplicate_requeues_if_its_leader_was_canceled_before_its_turn(
     tmp_path: Path, quota: bool
 ) -> None:
     limits = UserLimits(downloads=0 if quota else 1, downloads_per_hour=1 if quota else 0)

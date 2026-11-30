@@ -65,27 +65,33 @@ def forms(html: str) -> dict[str, dict[str, str]]:
 
 
 class Browser:
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, *, prefix: str = "") -> None:
+        """``prefix``: ``[server] path_prefix`` of the Shijhon at ``base_url`` (the
+        address without it); a page given by its name is under it."""
         self.http = httpx.Client(base_url=base_url, follow_redirects=False, timeout=60)
+        self.path = prefix + PATH
         self.seen: list[httpx.Response] = []  # every response, for checks over all of them
 
     def close(self) -> None:
         self.http.close()
 
     def get(self, path: str, **kwargs: Any) -> httpx.Response:
-        response = self.http.get(path if path.startswith("/") else f"{PATH}/{path}", **kwargs)
+        response = self.http.get(path if path.startswith("/") else f"{self.path}/{path}", **kwargs)
         self.seen.append(response)
         return response
 
     def post(self, path: str, data: dict[str, str], **kwargs: Any) -> httpx.Response:
         response = self.http.post(
-            path if path.startswith("/") else f"{PATH}/{path}", data=data, **kwargs
+            path if path.startswith("/") else f"{self.path}/{path}", data=data, **kwargs
         )
         self.seen.append(response)
         return response
 
-    def sign_in(self, user: str, password: str, *, next: str = "") -> httpx.Response:
-        page = self.get("sign-in")
+    def sign_in(
+        self, user: str, password: str, *, next: str = "", again: bool = False
+    ) -> httpx.Response:
+        """Sign in; ``again``: while signed in, by the "Sign in again" link."""
+        page = self.get("sign-in?reauth=1" if again else "sign-in")
         found = re.search(r'name="signin" value="([^"]+)"', page.text)
         assert found, page.text
         return self.post(
@@ -97,7 +103,7 @@ class Browser:
         """The fields of the page's form posting to ``action`` (default: the page itself)."""
         response = self.get(page)
         assert response.status_code == 200, response.text
-        return forms(response.text)[f"{PATH}/{action or page}"]
+        return forms(response.text)[f"{self.path}/{action or page}"]
 
     def submit(
         self, page: str, changes: dict[str, str], action: str | None = None
@@ -111,3 +117,12 @@ class Browser:
         found = re.search(r'name="csrf" value="([^"]+)"', self.get("appearance").text)
         assert found
         return found.group(1)
+
+
+def sign_in_once(base_url: str, user: str, password: str) -> None:
+    """A dashboard sign-in, which saves the authorization Playlists and Downloads use."""
+    browser = Browser(base_url)
+    try:
+        assert browser.sign_in(user, password).status_code == 303
+    finally:
+        browser.close()

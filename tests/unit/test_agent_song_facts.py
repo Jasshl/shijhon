@@ -90,11 +90,11 @@ class Library:
 
 
 class FakeSound:
-    """Scripted facts, neighbours, descriptions and paths, with unavailable and slow modes."""
+    """Scripted facts, neighbors, descriptions and paths, with unavailable and slow modes."""
 
     def __init__(self) -> None:
         self.data: dict[str, SongSound] = {}
-        self.neighbours: list[str] = []
+        self.neighbors: list[str] = []
         self.matches: list[str] = []
         self.route: list[str] = []
         self.fail = False
@@ -118,7 +118,7 @@ class FakeSound:
     ) -> list[str]:
         self.calls.append(("similar", (list(seeds), list(avoid), count)))
         await self.wait()
-        return self.neighbours[:count]
+        return self.neighbors[:count]
 
     async def search(
         self, text: str, *, more: Sequence[str] = (), less: Sequence[str] = (), count: int = 50
@@ -526,7 +526,7 @@ def test_similar_songs_from_seeds_and_a_playlist(tmp_path: Path) -> None:
             library, sound = library_with_songs(), FakeSound()
             library.playlists["p"] = ("Evening", ["s1", "s2"])
             sound.data = {"s5": SongSound(energy=80), "s6": SongSound(energy=60)}
-            sound.neighbours = ["s5", "s1", "s6", "s3", "s7", "s8"]
+            sound.neighbors = ["s5", "s1", "s6", "s3", "s7", "s8"]
             app.service.client.call, app.service.sound = library, sound
             token = await connect(app, http)
 
@@ -554,7 +554,7 @@ def test_similar_songs_from_seeds_and_a_playlist(tmp_path: Path) -> None:
             seeds, avoid, count = sound.used("similar")[0]
             assert seeds == ["s4", "s1", "s2"] and avoid == ["s3"] and count == 5
             # An unreadable song suggested by the analyzer is reported, not shown.
-            sound.neighbours = ["s5", "s1", "ghost", "s6", "s3", "s7", "s8"]
+            sound.neighbors = ["s5", "s1", "ghost", "s6", "s3", "s7", "s8"]
             wide = await call(
                 http, token, "find_similar_songs", {"seed_song_ids": ["s4"], "count": 100}
             )
@@ -595,7 +595,7 @@ def test_similar_songs_boundaries(tmp_path: Path) -> None:
             # Twenty seeds and twenty avoided songs are allowed.
             library.owner = "owner"
             library.songs.update({f"t{i}": song(f"t{i}", f"T{i}") for i in range(20)})
-            sound.neighbours = ["s8"]
+            sound.neighbors = ["s8"]
             fine = await call(
                 http,
                 token,

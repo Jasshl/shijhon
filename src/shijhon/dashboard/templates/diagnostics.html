@@ -20,22 +20,22 @@
 {% macro catalog_tile(info) %}
 {% if info.kind == "none" and not info.running %}
 {{ light("off", "Off") }}
-<p class="health-detail">No catalog is chosen.</p>
+<p class="health-detail">No catalog is chosen. <a class="health-link" href="{{ prefix }}/catalog">Choose one on Catalog</a></p>
 {% elif info.problem and not info.running %}
 {{ light("error", "Not connected") }}
-<p class="health-detail">{{ info.problem.label }} {{ info.problem.notice }}</p>
+<p class="health-detail">{{ info.problem.label }} {{ info.problem.notice }} <a class="health-link" href="{{ prefix }}/catalog">Check it on Catalog</a></p>
 {% elif not info.running %}
 {{ light("", "Not connected yet") }}
-<p class="health-detail">It starts when Shijhon restarts.</p>
+<p class="health-detail">It starts when Shijhon restarts. <a class="health-link" href="#restart">Restart</a></p>
 {% elif info.resting %}
 {{ light("cool", "Resting after errors") }}
-<p class="health-detail">Until {{ info.resting|hm }}.</p>
+<p class="health-detail">Until {{ info.resting|hm }}. <a class="health-link" href="{{ prefix }}/catalog">See it on Catalog</a></p>
 {% elif info.check and info.check.ok %}
 {{ light("ok", "Answering") }}
 <p class="health-detail">{% if catalog_label %}{{ catalog_label }} · {% endif %}checked {{ info.check.at|hm }}, {{ info.check.took_ms|round|int }} ms</p>
 {% elif info.check %}
 {{ light("error", "Not answering") }}
-<p class="health-detail">Error at {{ info.check.at|hm }}: <code>{{ info.check.error }}</code></p>
+<p class="health-detail">Error at {{ info.check.at|hm }}: <code>{{ info.check.error }}</code> <a class="health-link" href="{{ prefix }}/catalog">Check it on Catalog</a></p>
 {% else %}
 {{ light("", "Not checked yet") }}
 {% endif %}
@@ -53,6 +53,8 @@
   </div>
   <div class="page-actions">
     <p class="muted small">Checked at {{ checked_at|hm }}</p>
+    <span class="report-copied" role="status" data-report-said></span>
+    <button type="button" class="btn" data-copy-report="report-text" hidden>Copy report</button>
     <a class="btn" href="{{ prefix }}/diagnostics">Check again</a>
   </div>
 </div>
@@ -60,13 +62,28 @@
 <section aria-labelledby="summary-title">
   <h2 class="visually-hidden" id="summary-title">Summary</h2>
   <ul class="health">
+{% set signin = readiness.navidrome|default(none) %}
+{% set library = readiness.library|default(none) %}
+{% set writes = readiness.writes|default(none) %}
+{# The shared readiness result decides (the same words and steps as shijhon check); the
+   page's own ping only adds the time and the version. #}
+{% set down = signin.state == "not answering" if signin else not nd.answering %}
 {% call tile("Navidrome", "navidrome-title") %}
-{% if not nd.answering %}
+{% if down %}
 {{ light("error", "Not answering") }}
-<p class="health-detail"><code>{{ nd.error }}</code></p>
-{% elif nd.purge_missing and nd.purge_missing != "never" %}
-{{ light("error", "Needs attention") }}
-<p class="health-detail">It removes missing files. Shijhon needs <code>Scanner.PurgeMissing</code> set to <code>never</code>.</p>
+<p class="health-detail">{% if nd.error %}<code>{{ nd.error }}</code>{% else %}{{ signin.reason }}{% endif %}</p>
+{% elif signin and signin.level != "ok" %}
+{{ light("error" if signin.level == "problem" else "", signin.words) }}
+<p class="health-detail">{{ signin.reason }}</p>
+{% elif library and library.level == "problem" %}
+{{ light("error", "Library " ~ library.words|lower) }}
+<p class="health-detail">{{ library.reason }}</p>
+{% elif library and library.level != "ok" %}
+{{ light("", "Preparing the library") }}
+<p class="health-detail">{{ library.reason }}</p>
+{% elif writes and writes.level != "ok" %}
+{{ light("error" if writes.level == "problem" else "", "Catalog additions paused") }}
+<p class="health-detail">{{ writes.reason }} <a class="health-link" href="#navidrome-title">What to do</a></p>
 {% else %}
 {{ light("ok", "Answering") }}
 <p class="health-detail">{{ nd.took_ms|round|int }} ms{% if nd.version %} · version <code>{{ nd.version }}</code>{% endif %}</p>
@@ -75,16 +92,16 @@
 {% call tile("Add-ons", "addons-title") %}
 {% if not chain %}
 {{ light("off", "None added") }}
-<p class="health-detail">Catalog songs you don't own have no audio source.</p>
+<p class="health-detail">Catalog songs you don't own have no audio source. <a class="health-link" href="{{ prefix }}/addons">Add one on Add-ons</a></p>
 {% elif addons_trouble %}
 {{ light("error", addons_trouble|length ~ (" needs" if addons_trouble|length == 1 else " need") ~ " attention") }}
-<p class="health-detail">{{ addons_trouble|map(attribute="addon.name")|join(", ") }}</p>
+<p class="health-detail">{{ addons_trouble|map(attribute="addon.name")|join(", ") }}. <a class="health-link" href="{{ prefix }}/addons">Check {{ "it" if addons_trouble|length == 1 else "them" }} on Add-ons</a></p>
 {% elif addons_cooling %}
 {{ light("cool", addons_cooling|length ~ " cooling down") }}
-<p class="health-detail">{{ addons_cooling|map(attribute="addon.name")|join(", ") }}</p>
+<p class="health-detail">{{ addons_cooling|map(attribute="addon.name")|join(", ") }}. <a class="health-link" href="{{ prefix }}/addons">See {{ "it" if addons_cooling|length == 1 else "them" }} on Add-ons</a></p>
 {% elif not addons_on %}
 {{ light("off", "All off") }}
-<p class="health-detail">{{ chain|length }} add-on{{ "s" if chain|length != 1 }}, none on</p>
+<p class="health-detail">{{ chain|length }} add-on{{ "s" if chain|length != 1 }}, none on. <a class="health-link" href="{{ prefix }}/addons">Turn one on in Add-ons</a></p>
 {% elif addons_unchecked %}
 {{ light("", "Not checked yet") }}
 <p class="health-detail">{{ addons_on|length }} on</p>
@@ -114,6 +131,9 @@
 {{ light("ok", "Running") }}
 <p class="health-detail">Version <code>{{ version }}</code></p>
 {% endif %}
+{% if backups.last and not backups.last.ok %}
+<p class="health-detail"><a class="health-link" href="#backups-title">The last backup failed</a></p>
+{% endif %}
 {% if logged %}
 <p class="health-detail"><a class="health-link" href="#errors-title">{{ logged|count }} warning{{ "s" if logged != 1 }} or error{{ "s" if logged != 1 }}</a> in 24 hours</p>
 {% endif %}
@@ -121,10 +141,15 @@
   </ul>
 </section>
 
-{% if not nd.answering %}
+{% if down %}
 <div class="notice notice-error" role="alert">
   <p class="notice-title">Navidrome is not answering</p>
   <p>Music apps can't sign in or play anything until it is back. Check that Navidrome is running.</p>
+</div>
+{% elif signin and signin.level == "problem" %}
+<div class="notice notice-error" role="alert">
+  <p class="notice-title">{{ signin.reason }}</p>
+  <p>{{ signin.step }}</p>
 </div>
 {% endif %}
 {% if not database_private %}
@@ -134,15 +159,53 @@
 </div>
 {% endif %}
 
+<section class="group" aria-labelledby="connect-title">
+  <div class="group-head">
+    <h2 id="connect-title">Connecting apps</h2>
+    <p class="group-help">In each app, add Shijhon's address as a server. If the app asks for the server type, choose Subsonic or OpenSubsonic, not Navidrome: an app's Navidrome option shows your library without the catalog. Each person signs in with their own account, the same as on this dashboard.</p>
+  </div>
+  <div class="rows">
+    <dl class="readout">
+      <div><dt>Address</dt><dd><code>{{ apps_address }}</code>{% if apps_address_local %}<span class="readout-note">This address works only on this computer. On other devices, use this computer's address on your network in its place.</span>{% endif %}</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="group" aria-labelledby="apps-title">
+  <div class="group-head">
+    <h2 id="apps-title">Connected apps</h2>
+    <p class="group-meta">About the last 24 hours, since Shijhon started</p>
+    <p class="group-help">Each app by the name it gives itself, from the requests it made once signed in; devices running the same app share a row. It says what the views an app used can show, not what it showed: {% if folders_show_catalog %}artist and album views and folder views can carry the catalog's results, while apps set up as a Navidrome server show your library alone.{% else %}artist and album views can carry the catalog's results, while folder views and apps set up as a Navidrome server show your library alone.{% endif %} An app that copies the library, or browses a lot and never searches, probably searches its own copy, so the catalog's search results don't reach it. That part is a guess.</p>
+  </div>
+{% if apps %}
+  <div class="table-wrap">
+    <table class="table table-stack">
+      <thead><tr><th scope="col">App</th><th scope="col">Last seen</th><th scope="col">Browses by</th><th scope="col">Catalog results</th><th scope="col">Search</th></tr></thead>
+      <tbody>
+{% for app in apps %}
+        <tr><td data-label="App">{% if app.name %}{{ app.name }}{% else %}<span class="muted">No name (Navidrome's own API: its website, and apps set up as a Navidrome server)</span>{% endif %}</td><td data-label="Last seen">{{ app.last|when }}</td><td data-label="Browses by">{{ app.style }}</td><td data-label="Catalog results">{{ app.catalog }}</td><td data-label="Search">{{ app.search }}</td></tr>
+{% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% else %}
+  <div class="rows">
+    <div class="row"><p class="muted">No app has connected since Shijhon started. Each app appears here once it makes a request.</p></div>
+  </div>
+{% endif %}
+</section>
+
 <section class="group" aria-labelledby="navidrome-title">
   <div class="group-head"><h2 id="navidrome-title">Navidrome</h2></div>
   <div class="rows">
     <dl class="readout">
       <div><dt>Status</dt><dd>
-{% if nd.answering %}
+{% if down %}
+<span class="status status-error"><span class="led led-error" aria-hidden="true"></span><span>Not answering{% if nd.error %}: <code>{{ nd.error }}</code>{% endif %}</span></span>
+{% elif nd.answering %}
 <span class="status"><span class="led led-ok" aria-hidden="true"></span><span>Answering in {{ nd.took_ms|round|int }} ms</span></span>
 {% else %}
-<span class="status status-error"><span class="led led-error" aria-hidden="true"></span><span>Not answering: <code>{{ nd.error }}</code></span></span>
+<span class="status"><span class="led led-ok" aria-hidden="true"></span><span>Answering</span></span>
 {% endif %}
       </dd></div>
       <div><dt>Address</dt><dd><code>{{ nd_url }}</code></dd></div>
@@ -150,8 +213,14 @@
 {% if nd.songs is not none %}
       <div><dt>Library</dt><dd>{% if nd.albums is not none %}{{ nd.albums|count }} albums, {% endif %}{{ nd.songs|count }} songs{% if nd.last_scan %}; last scan {{ nd.last_scan|when }}{% endif %}</dd></div>
 {% endif %}
-{% if nd.purge_missing %}
-      <div><dt>Missing files</dt><dd>{% if nd.purge_missing == "never" %}Kept, as Shijhon requires (<code>Scanner.PurgeMissing</code> is <code>never</code>){% else %}<span class="status status-error"><span class="led led-error" aria-hidden="true"></span><span>Removed: <code>Scanner.PurgeMissing</code> is <code>{{ nd.purge_missing }}</code>; Shijhon requires <code>never</code></span></span>{% endif %}</dd></div>
+{% if signin %}
+      <div><dt>Service account</dt><dd>{% if signin.level == "ok" %}Signs in{% else %}<span class="status status-error"><span class="led led-error" aria-hidden="true"></span><span>{{ signin.reason }}</span></span><span class="readout-note">{{ signin.step }}</span>{% endif %}</dd></div>
+{% endif %}
+{% if library and library.level != "ok" %}
+      <div><dt>Library index</dt><dd><span class="status{% if library.level == 'problem' %} status-error{% endif %}"><span class="led{% if library.level == 'problem' %} led-error{% endif %}" aria-hidden="true"></span><span>{{ library.words }}: {{ library.reason }}</span></span>{% if library.step %}<span class="readout-note">{{ library.step }}</span>{% endif %}</dd></div>
+{% endif %}
+{% if writes %}
+      <div><dt>Catalog additions</dt><dd>{% if writes.level == "ok" %}{{ writes.words }}: {{ writes.reason }}{% else %}<span class="status{% if writes.level == 'problem' %} status-error{% endif %}"><span class="led{% if writes.level == 'problem' %} led-error{% endif %}" aria-hidden="true"></span><span>{{ writes.words }}: {{ writes.reason }}</span></span>{% endif %}{% if writes.detail %}<span class="readout-note">{{ writes.detail }}</span>{% endif %}{% if writes.step and writes.level != "ok" %}<span class="readout-note">{{ writes.step }}</span>{% endif %}</dd></div>
 {% endif %}
     </dl>
   </div>
@@ -184,7 +253,7 @@
 {% else %}
   <div class="empty">
     <p class="empty-title">No add-ons yet</p>
-    <p>Add-ons supply the audio for catalog songs you don't own. <a href="{{ prefix }}/addons">Add one on Add-ons</a>.</p>
+    <p>Add-ons supply the catalog apps show beyond your library, and the audio to play it. <a href="{{ prefix }}/addons">Add one on Add-ons</a>.</p>
   </div>
 {% endif %}
 </section>
@@ -194,6 +263,7 @@
     <h2 id="starts-title">Recent starts</h2>
     <p class="group-meta">Since Shijhon started, newest first</p>
     <p class="group-help">How each song's audio was found: the add-ons asked, when each later step joined, what each answered and how long it took. Use it to arrange the plan on <a href="{{ prefix }}/addons#plan">Add-ons</a>. A song whose file in the library is below the listener's minimum quality is asked for at the add-ons first; when they have nothing for it, its file plays.</p>
+    <p class="group-help">A play from the add-ons also shows what came later in it: how its first answer ended, and each seek with the range asked for (a resume when it begins where the last answer's bytes stopped), where its answer came from and how long its first audio took. This is what Shijhon sent, not what the player decoded: an answer sent to its end can still fail to play. It is kept in memory only, for the latest plays.</p>
   </div>
 {% if starts %}
   <ol class="starts">
@@ -220,6 +290,19 @@
 {% else %}
         <p class="start-steps muted">The first add-on asked sent audio.</p>
 {% endif %}
+{% if start.play %}
+        <div class="start-later">
+          <p class="start-later-head">Later in this play <span class="muted">(play <code>{{ start.play.id }}</code>)</span></p>
+          <ol class="start-steps">
+{% for line in start.play.lines %}
+            <li{% if line.error %} class="status-error"{% endif %}>{% if line.at is not none %}<span class="start-later-time">{{ line.at|hm }}</span> {% endif %}{{ line.text }}</li>
+{% endfor %}
+{% if start.play.more %}
+            <li>{{ start.play.more|count }} earlier request{{ "s" if start.play.more != 1 }} of this play {{ "are" if start.play.more != 1 else "is" }} no longer shown.</li>
+{% endif %}
+          </ol>
+        </div>
+{% endif %}
       </details>
     </li>
 {% endfor %}
@@ -232,7 +315,10 @@
 </section>
 
 <section class="group" aria-labelledby="catalog-title">
-  <div class="group-head"><h2 id="catalog-title">Catalog</h2></div>
+  <div class="group-head">
+    <h2 id="catalog-title">Catalog</h2>
+    <p class="group-meta"><a href="{{ prefix }}/catalog">Change on Catalog</a></p>
+  </div>
   <div class="rows">
     <dl class="readout">
       <div><dt>Status</dt><dd>{{ catalog_status(catalog, "span") }}</dd></div>
@@ -258,6 +344,8 @@
     </dl>
   </div>
 </section>
+
+{% include "_backups.html" %}
 
 <section class="group" aria-labelledby="restart-title" id="restart">
   <div class="group-head">
@@ -327,4 +415,16 @@
   </div>
 {% endif %}
 </section>
+
+<section class="group" aria-labelledby="report-title">
+  <div class="group-head">
+    <h2 id="report-title">Report for a bug report</h2>
+    <p class="group-help">What <strong>Copy report</strong> copies, built from fixed fields only: the versions, how Shijhon is installed when it knows, the checks above, each add-on's state by number, and the recent warnings and errors as the kind of message with where, how often and when. What a message named, such as a song, a folder or an add-on, stays on this page. Paste it into the bug report's “What Diagnostics shows”.</p>
+  </div>
+  <details class="inline-about">
+    <summary>Show the report</summary>
+    <textarea id="report-text" class="report-text" rows="16" readonly spellcheck="false">{{ report }}</textarea>
+  </details>
+</section>
+<script src="{{ prefix }}/static/diagnostics.js" defer></script>
 {% endblock %}

@@ -148,7 +148,7 @@ def test_activity_hand_choices_new_profiles_and_shared_reuse_remain_account_scop
                 assert page.status_code == 200
                 assert 'name="show"' in page.text and "Not in this library" in page.text
                 assert "Everything on the server" in page.text
-                assert "Quiet evenings · in my apps" in page.text
+                assert "Your apps show <strong>Quiet evenings</strong>." in page.text
             finally:
                 browser.close()
         finally:

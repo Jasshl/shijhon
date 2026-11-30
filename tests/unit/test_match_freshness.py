@@ -1,9 +1,7 @@
-"""Negative provenance, shared freshness gates and serialized owner actions."""
+"""Negative provenance, shared freshness gates and serialized administrator actions."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +14,6 @@ from shijhon.catalog.base import SearchResults
 from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack, ReleaseKind
 from shijhon.fill.fills import ChoiceRefused, Decision, Fills
 from shijhon.fill.library_pass import RETRY_SECONDS, LibraryPass
-from shijhon.locks import KeyedLocks
 from shijhon.matching.matcher import (
     MATCH_REVISION,
     Match,
@@ -68,6 +65,13 @@ def test_negative_fingerprint_includes_every_matcher_input() -> None:
     assert owned_fingerprint(two) == owned_fingerprint(replace(two, songs=two.songs[::-1]))
 
 
+async def no_records(
+    conn: object, album_id: str, *, keep: str | None = None
+) -> dict[str, list[str]]:
+    """The engine's records of fills the cleanup took out: none here."""
+    return {}
+
+
 class Rig:
     def __init__(self, store: Store) -> None:
         self.owned = OWNED
@@ -89,7 +93,7 @@ class Rig:
         self.fills = Fills(
             store,
             SimpleNamespace(album=native_album, subsonic=subsonic),
-            SimpleNamespace(),
+            SimpleNamespace(retire_records=no_records),
             Matcher(SimpleNamespace(search=search)),
             scope="demo.xx",
             clock=lambda: self.now,
@@ -105,19 +109,15 @@ class Rig:
         self.fills._owned = owned  # type: ignore[method-assign]
 
 
-@pytest.mark.parametrize("planned", [False, True])
 @pytest.mark.parametrize("change", ["legacy", "revision", "metadata", "expiry"])
-def test_negative_refresh_then_cache_across_view_and_pass(
-    tmp_path: Path, planned: bool, change: str
-) -> None:
+def test_negative_refresh_then_cache_across_view_and_check(tmp_path: Path, change: str) -> None:
     async def run() -> None:
         store = await Store.open(tmp_path / "db")
         try:
             rig = Rig(store)
             fills = rig.fills
-            await fills._record("native", Decision("none", "no match"), rig.owned, planned=planned)
-            original_plan = (await fills._row("native"))["plan"]
-            assert not await fills.due("native", dry_run=True)
+            await fills._record("native", Decision("none", "no match"), rig.owned)
+            assert not await fills.due("native")
             if change == "legacy":
                 await store.execute(
                     "UPDATE album_matches SET match_revision=0,owned_fingerprint=NULL"
@@ -130,23 +130,21 @@ def test_negative_refresh_then_cache_across_view_and_pass(
                 rig.owned = replace(rig.owned, year=2021)
             else:
                 rig.now += 100
-            # Both the pass (including dry run) and authenticated views see the same gate.
-            assert await fills.due("native", dry_run=True)
+            # Both the background check and authenticated views see the same gate.
+            assert await fills.due("native")
             decision, _ = await fills.view("native", ("owner", "client"))
             assert decision is None
-            assert rig.searches == 2  # a new real match, not the old dry-run none plan
+            assert rig.searches == 2  # a new real match
             row = await fills._row("native")
             assert row["outcome"] == "none" and row["match_revision"] == MATCH_REVISION
             assert row["owned_fingerprint"] == owned_fingerprint(rig.owned)
-            assert not await fills.due("native", dry_run=planned)
+            assert not await fills.due("native")
             rig.loads = 0
             assert await fills.viewable("native")
             assert rig.loads == 0  # before authentication: DB only
             assert await fills.view("native", ("owner", "client")) == (None, None)
             assert rig.loads == 1  # one metadata snapshot for a stable negative view
             assert rig.searches == 2
-            if planned and change != "metadata":
-                assert original_plan is not None  # legacy plan shape remains readable
         finally:
             await store.close()
 
@@ -172,26 +170,35 @@ def test_native_outage_keeps_negative_provenance(tmp_path: Path) -> None:
     anyio.run(run)
 
 
-@pytest.mark.parametrize("outcome", ["kept", "review", "complete", "filled", "deferred", "failed"])
-def test_recheck_preserves_nonnegative_and_recovery_rows(tmp_path: Path, outcome: str) -> None:
+@pytest.mark.parametrize("outcome", ["kept", "complete", "filled", "deferred"])
+def test_check_again_leaves_completed_complete_and_chosen_albums(
+    tmp_path: Path, outcome: str
+) -> None:
+    """Check again is for albums that are not completed or need a look: an album shown
+    complete, completed, complete, or left with its own songs by an administrator (Complete
+    again) stays as it is, and nothing is asked."""
+
     async def run() -> None:
         store = await Store.open(tmp_path / "db")
         try:
             rig = Rig(store)
-            await rig.fills._record("native", Decision(outcome, "owner decision"), rig.owned)
-            await store.execute("UPDATE album_matches SET cleaned_at=123")
+            await rig.fills._record("native", Decision(outcome, "a decision"), rig.owned)
             before = dict(await rig.fills._row("native"))
-            assert await rig.fills.recheck("native") is None
+            with pytest.raises(ChoiceRefused):
+                await rig.fills.check_again("native")
             assert dict(await rig.fills._row("native")) == before
             assert rig.searches == 0
+            if outcome != "kept":
+                with pytest.raises(ChoiceRefused):
+                    await rig.fills.complete_again("native")
+                assert dict(await rig.fills._row("native")) == before
         finally:
             await store.close()
 
     anyio.run(run)
 
 
-@pytest.mark.parametrize("action", ["recheck", "rematch"])
-def test_keep_wins_while_recheck_or_rematch_waits(tmp_path: Path, action: str) -> None:
+def test_dont_complete_wins_while_check_again_waits(tmp_path: Path) -> None:
     async def run() -> None:
         store = await Store.open(tmp_path / "db")
         try:
@@ -209,16 +216,14 @@ def test_keep_wins_while_recheck_or_rematch_waits(tmp_path: Path, action: str) -
             fills._group_key = delayed  # type: ignore[method-assign]
 
             async def request() -> None:
-                try:
-                    await getattr(fills, action)("native")
-                except ChoiceRefused:
-                    assert action == "rematch"
+                with pytest.raises(ChoiceRefused):  # (no longer an album without a match)
+                    await fills.check_again("native")
 
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(request)
                 await entered.wait()
                 fills._group_key = original  # type: ignore[method-assign]
-                await fills.keep("native")
+                await fills.dont_complete("native", None)
                 proceed.set()
             assert (await fills._row("native"))["outcome"] == "kept"
             assert rig.searches == 0
@@ -238,53 +243,16 @@ def test_failed_refresh_keeps_plan_and_provenance_for_normal_retry(tmp_path: Pat
                 Decision("deferred", "existing plan", release_ref="demo:release"),
                 rig.owned,
             )
-            await store.execute("UPDATE album_matches SET cleaned_at=123")
             before = dict(await rig.fills._row("native"))
             await rig.fills._record(
                 "native", Decision("failed", "temporary failure"), replace(rig.owned, year=2022)
             )
             failed = await rig.fills._row("native")
-            for key in ("plan", "release_ref", "match_revision", "owned_fingerprint", "cleaned_at"):
+            for key in ("plan", "release_ref", "match_revision", "owned_fingerprint"):
                 assert failed[key] == before[key]
             assert not rig.fills._retry_due(failed)
             rig.now += rig.fills.retry_seconds + 1
             assert rig.fills._retry_due(failed)
-        finally:
-            await store.close()
-
-    anyio.run(run)
-
-
-def test_rematch_waits_for_release_recovery_and_preserves_its_updated_record(
-    tmp_path: Path,
-) -> None:
-    async def run() -> None:
-        store = await Store.open(tmp_path / "db")
-        try:
-            rig = Rig(store)
-            fills = rig.fills
-            await fills._record(
-                "native", Decision("deferred", "old plan", release_ref="demo:release"), rig.owned
-            )
-            locks, waiting = KeyedLocks(), anyio.Event()
-
-            @asynccontextmanager
-            async def lock_for(ref: str) -> AsyncIterator[None]:
-                waiting.set()
-                async with locks.hold(ref):
-                    yield
-
-            fills.engine.lock_for = lock_for  # type: ignore[method-assign]
-
-            async def request() -> None:
-                with pytest.raises(ChoiceRefused, match="changed"):
-                    await fills.rematch("native")
-
-            async with anyio.create_task_group() as tasks, locks.hold("demo:release"):
-                tasks.start_soon(request)
-                await waiting.wait()
-                await store.execute("UPDATE album_matches SET reason='recovered plan'")
-            assert (await fills._row("native"))["reason"] == "recovered plan"
         finally:
             await store.close()
 
@@ -310,7 +278,7 @@ def test_negative_refresh_preserves_another_group_members_settled_decision(
                 return [other]
 
             fills._group = group  # type: ignore[method-assign]
-            decision = await fills.recheck("native")
+            decision = await fills.check_again("native")
             assert decision and decision.outcome == "review"
             assert dict(await fills._row("other")) == protected
             assert rig.searches == 0
@@ -344,7 +312,6 @@ def test_negative_pass_stops_on_first_native_outage_and_uses_short_retry(
                 rig.fills,
                 rig.fills.navidrome,
                 rig.fills.matcher,
-                mode="on",
                 start_seconds=0,
             )
             rig.outage = True
@@ -371,8 +338,8 @@ def test_negative_pass_stops_on_first_native_outage_and_uses_short_retry(
     anyio.run(run)
 
 
-@pytest.mark.parametrize("action", ["keep", "recovery"])
-def test_cross_credit_group_keeps_are_serialized_through_matching_and_recording(
+@pytest.mark.parametrize("action", ["dont_complete", "recovery"])
+def test_cross_credit_group_decisions_are_serialized_through_matching_and_recording(
     tmp_path: Path,
     action: str,
 ) -> None:
@@ -421,7 +388,7 @@ def test_cross_credit_group_keeps_are_serialized_through_matching_and_recording(
 
             entered, proceed, kept = anyio.Event(), anyio.Event(), anyio.Event()
 
-            async def match(album: OwnedAlbum, *, pick: bool = False) -> Match:
+            async def match(album: OwnedAlbum) -> Match:
                 assert album == source
                 entered.set()
                 await proceed.wait()
@@ -440,20 +407,20 @@ def test_cross_credit_group_keeps_are_serialized_through_matching_and_recording(
             async def recheck() -> None:
                 if action == "recovery":
                     with pytest.raises(ChoiceRefused, match="group changed"):
-                        await fills.recheck(source.id)
+                        await fills.check_again(source.id)
                 else:
-                    decision = await fills.recheck(source.id)
+                    decision = await fills.check_again(source.id)
                     assert decision and decision.outcome == "deferred"
 
             async def keep() -> None:
-                await fills.keep(target.id)
+                await fills.dont_complete(target.id, None)
                 kept.set()
 
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(recheck)
                 await entered.wait()
                 assert fills._locks.held(target.id)  # every affected member stays locked
-                if action == "keep":
+                if action == "dont_complete":
                     tasks.start_soon(keep)
                     await anyio.wait_all_tasks_blocked()
                     assert not kept.is_set()

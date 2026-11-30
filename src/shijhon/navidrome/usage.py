@@ -2,9 +2,9 @@
 
 Navidrome keeps every user's favorites, ratings, plays, playlists, play queues, bookmarks
 and shares in its database; its APIs show each user only their own. Placeholders that any
-user did anything with are never taken out, so the checks -
-``shijhon fills-undo`` and the cleanup of unused releases (``cleanup.py``) - read those
-records themselves, from one of two sources (``UsageSource``):
+user did anything with are never taken out, so the checks of the cleanup of unused
+releases (``cleanup.py``) - also those of an administrator's edition change and Don't
+complete - read those records themselves, from one of two sources (``UsageSource``):
 
 - **the usage export** (``[navidrome] usage_export_path``; ``export.py``): a small file
   with only the tables and columns read here, made beside Shijhon by a process without a
@@ -124,6 +124,31 @@ class _Temporary(sqlite3.Connection):
             shutil.rmtree(self.folder, ignore_errors=True)
 
 
+class Requests:
+    """Shijhon's requests for usage exports at one export path: one name and one count for
+    every check of this process that asks there (the cleanup, an edition change, Don't
+    complete, the removal of imports, ...), so that an export answering one check's request
+    answers every earlier request of the others too, and none is left waiting for an answer
+    that went to another (``covers``: the same name, and a number at least the mark's).
+    Another process (a restart, ``shijhon cleanup``) asks under its own name."""
+
+    def __init__(self) -> None:
+        self.asker = uuid.uuid4().hex[:12]
+        self.number = 0  # the last request written
+        self.lock = threading.Lock()  # one request at a time: numbered in the order written
+
+
+_REQUESTS: dict[Path, Requests] = {}
+_REQUESTS_LOCK = threading.Lock()
+
+
+def requests_for(path: Path) -> Requests:
+    """This process's requests for exports at ``path`` (the same for every source there)."""
+    key = request_path(path).resolve()
+    with _REQUESTS_LOCK:
+        return _REQUESTS.setdefault(key, Requests())
+
+
 class UsageSource:
     """Where the checks read who uses what: the usage export a process beside Shijhon
     makes (``export``), or Navidrome's database itself. Either way what is read is a
@@ -134,15 +159,15 @@ class UsageSource:
 
     A check first asks for the moment it is about (``asked``: a request the exporter
     answers with its next export), then reads (``open``), and acts only if what it read
-    ``covers`` that moment."""
+    ``covers`` that moment. Every source of this process at one export path writes its
+    requests through the same :class:`Requests` (``requests``: another one only to model
+    another process)."""
 
-    def __init__(self, path: Path, *, export: bool) -> None:
+    def __init__(self, path: Path, *, export: bool, requests: Requests | None = None) -> None:
         self.path = path
         self.export = export
         self._seen: tuple[tuple[int, int, int], Snapshot | None] | None = None
-        self._asker = uuid.uuid4().hex[:12]  # this process's requests
-        self._asked = 0
-        self._asking = threading.Lock()  # one request at a time: numbered in the order written
+        self.requests = requests or (requests_for(path) if export else Requests())
 
     def __repr__(self) -> str:
         return f"UsageSource({str(self.path)!r}, export={self.export})"
@@ -232,21 +257,23 @@ class UsageSource:
         if not self.export:
             return Mark(time.time())
         request = request_path(self.path)
-        staged = request.with_name(f"{request.name}.{self._asker}")
+        asking = self.requests
+        staged = request.with_name(f"{request.name}.{asking.asker}")
         # Numbered, written and counted under one lock (a dry run asks while the daily
-        # check waits): the file only ever goes up, and no number is given twice.
-        with self._asking:
+        # check waits; checks of this process share it): the file only ever goes up, and
+        # no number is given twice.
+        with asking.lock:
             at = time.time()
-            number = self._asked + 1
+            number = asking.number + 1
             try:
-                staged.write_text(f"{self._asker}:{number}\n")
+                staged.write_text(f"{asking.asker}:{number}\n")
                 os.replace(staged, request)
             except OSError as exc:
                 with contextlib.suppress(OSError):
                     staged.unlink(missing_ok=True)
                 raise NotAsked(Mark(at), exc.strerror or type(exc).__name__) from None
-            self._asked = number
-            return Mark(at, self._asker, number)
+            asking.number = number
+            return Mark(at, asking.asker, number)
 
     def covers(self, snapshot: Snapshot, mark: Mark) -> bool:
         """Whether ``snapshot`` shows what happened before ``mark``: it answers that

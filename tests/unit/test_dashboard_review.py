@@ -11,15 +11,16 @@ import anyio
 import anyio.lowlevel
 import httpx
 import pytest
+from pydantic import SecretStr
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
 from shijhon.access import AccessDenied, AccessService, AccessUnavailable, Principal
 from shijhon.app import ShijhonApp
-from shijhon.dashboard import app as dashboard_app
-from shijhon.dashboard.app import HEADERS, SESSION_COOKIE, SIGNIN_COOKIE, Refused
-from shijhon.dashboard.auth import Login
+from shijhon.dashboard import addon_pages, auth, signin_pages
+from shijhon.dashboard.auth import SUPERSEDED, Login
 from shijhon.dashboard.collection import read_form as collection_form
+from shijhon.dashboard.core import HEADERS, SESSION_COOKIE, SIGNIN_COOKIE, Refused
 from shijhon.dashboard.playlist_imports import read_form as import_form
 from shijhon.dashboard.status import check_catalog
 from shijhon.delivery.sources import SourceRegistry
@@ -82,7 +83,7 @@ async def test_reauthentication_ends_the_replaced_session_only_after_success(
     signin = "invented-signin-token"
     client.cookies.set(SIGNIN_COOKIE, signin)
     login = AsyncMock(return_value=Login("wrong"))
-    monkeypatch.setattr(dashboard_app, "navidrome_login", login)
+    monkeypatch.setattr(signin_pages, "navidrome_login", login)
     fields = {"signin": signin, "username": "Listener", "password": "invented"}
     await client.post("/shijhon/sign-in", data=fields)
     assert await dash.sessions.get(previous) is not None
@@ -160,7 +161,9 @@ async def test_concurrent_dashboard_adds_check_names_in_the_same_transaction(
 ):
     dash, _client, session, _token = dashboard
     monkeypatch.setattr(
-        dashboard_app, "fetch_manifest", AsyncMock(return_value=SimpleNamespace(name="Synthetic"))
+        addon_pages,
+        "fetch_manifest",
+        AsyncMock(return_value=SimpleNamespace(name="Synthetic", streams=True, catalog=False)),
     )
     dash.checks.learn = lambda *args: None
     dash.addons_page = AsyncMock(return_value=PlainTextResponse("Already present", 400))
@@ -223,3 +226,106 @@ async def test_concurrent_collection_covers_share_one_native_verification(dashbo
         for number in range(40):
             group.start_soon(cover, number)
     proof.assert_awaited_once()
+
+
+@pytest.mark.parametrize("gate", ["before the epoch is read", "after the epoch is read"])
+async def test_a_sign_in_overtaken_by_a_password_change_makes_no_session(
+    dashboard, monkeypatch, gate
+):
+    """With Playlists off too (nothing to save but the epoch): a sign-in Navidrome answered
+    with the old password stalls; the password changes, and another sign-in shows the
+    higher token epoch and ends the account's sessions. The stalled sign-in then makes no
+    session: Navidrome refuses its token (a later password change), or the epoch kept
+    meanwhile is higher than its own. The newer browser stays signed in, the kept epoch
+    stays the newer one, and a later sign-in with the same password ends nothing."""
+    dash, client, _session, _token = dashboard
+    signin = "invented-signin-token"
+    answers = {
+        "old": Login("ok", "Listener", True, "owner", epoch=0, native_token=SecretStr("old")),
+        "new": Login("ok", "Listener", True, "owner", epoch=1, native_token=SecretStr("new")),
+    }
+
+    async def login(http, url, user, password, address=None):
+        return answers[password]
+
+    monkeypatch.setattr(signin_pages, "navidrome_login", login)
+    refused = AsyncMock(side_effect=AccessDenied)  # (Navidrome refuses the old token now)
+    monkeypatch.setattr(AccessService, "verify_native", refused)
+
+    async def sign_in(browser: httpx.AsyncClient, password: str) -> httpx.Response:
+        browser.cookies.set(SIGNIN_COOKIE, signin)
+        fields = {"signin": signin, "username": "Listener", "password": password}
+        return await browser.post("/shijhon/sign-in", data=fields)
+
+    def browser() -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.ASGITransport(dash), base_url="http://test")
+
+    assert (await sign_in(client, "old")).status_code == 303  # (epoch 0 kept)
+    reached, release = anyio.Event(), anyio.Event()
+    original = auth.recorded_epoch
+
+    async def gated(store, user_id):
+        if gate.startswith("before"):
+            reached.set()
+            await release.wait()
+        value = await original(store, user_id)
+        if gate.startswith("after"):
+            reached.set()
+            await release.wait()
+        return value
+
+    stalled: list[httpx.Response] = []
+
+    async def overtaken() -> None:
+        async with browser() as old:
+            stalled.append(await sign_in(old, "old"))
+
+    async with browser() as newer:
+        monkeypatch.setattr(auth, "recorded_epoch", gated)
+        async with anyio.create_task_group() as group:
+            group.start_soon(overtaken)
+            with anyio.fail_after(5):
+                await reached.wait()
+            monkeypatch.setattr(auth, "recorded_epoch", original)
+            won = await sign_in(newer, "new")
+            assert won.status_code == 303
+            release.set()
+        # The sign-in page again (rendered here as a stand-in), with no session.
+        assert SESSION_COOKIE not in stalled[0].cookies
+        shown = dash._render.await_args.kwargs
+        assert shown["error"] == SUPERSEDED and shown["status_code"] == 409
+        rows = await dash.sessions.store.fetchall("SELECT token_hash FROM dashboard_sessions")
+        assert [row["token_hash"] for row in rows] == [
+            (await dash.sessions.get(won.cookies[SESSION_COOKIE])).token_hash
+        ]
+        assert await auth.recorded_epoch(dash.sessions.store, "owner") == 1
+        assert refused.await_count == (1 if gate.startswith("before") else 0)
+        async with browser() as later:
+            assert (await sign_in(later, "new")).status_code == 303
+        assert await dash.sessions.get(won.cookies[SESSION_COOKIE]) is not None
+
+
+async def test_a_lower_epoch_from_a_restored_navidrome_signs_in(dashboard, monkeypatch):
+    """Navidrome restored from a backup answers with a lower token epoch, and accepts the
+    token it gave: the sign-in makes its session, the lower epoch is kept, and no session
+    ends."""
+    dash, _client, _session, token = dashboard
+    signin = "invented-signin-token"
+    epochs = {"before": 3, "restored": 1}
+
+    async def login(http, url, user, password, address=None):
+        epoch = epochs[password]
+        return Login("ok", "Listener", True, "owner", epoch=epoch, native_token=SecretStr("t"))
+
+    monkeypatch.setattr(signin_pages, "navidrome_login", login)
+    monkeypatch.setattr(AccessService, "verify_native", AsyncMock(return_value=PRINCIPAL))
+    for password in ("before", "restored"):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(dash),
+            base_url="http://test",
+            cookies={SIGNIN_COOKIE: signin},
+        ) as other:
+            fields = {"signin": signin, "username": "Listener", "password": password}
+            assert (await other.post("/shijhon/sign-in", data=fields)).status_code == 303
+    assert await auth.recorded_epoch(dash.sessions.store, "owner") == 1
+    assert await dash.sessions.get(token) is not None

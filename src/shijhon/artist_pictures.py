@@ -29,7 +29,9 @@ What Shijhon set is kept (``artist_pictures``), and it:
   ``largeImageUrl``), unless Navidrome could not use that one when Shijhon set its own;
 - with the setting off, removes the pictures it set, those still as it set them.
 
-An upload is read back right after it (a few times, a few seconds apart) and recorded at
+An upload's intent is recorded before it (as an upload not told yet, so that one a stop
+cut short is settled by the next pass, below); it is read back right after it (a few
+times, a few seconds apart) and recorded at
 once, all within 40 seconds. One that cannot be recorded (Navidrome unreachable all that
 while, or the record failing) is removed again: unrecorded, it would look like a person's.
 When the removal fails too, Navidrome did not answer the upload and shows none yet, or the
@@ -68,6 +70,7 @@ from shijhon.catalog.artwork import raster_type
 from shijhon.catalog.base import Catalog, CatalogError
 from shijhon.catalog.model import CatalogArtist, CatalogRef, artwork_url, release_from_data
 from shijhon.delivery import pacing
+from shijhon.locks import Pause, fenced
 from shijhon.matching.normalize import fold, title_key
 from shijhon.navidrome.client import NavidromeError, NavidromeService
 from shijhon.placeholders.tags import listed_artists
@@ -122,6 +125,8 @@ class ArtistPictures:
         self.clock = clock
         self.pause = PAUSE_SECONDS if pause is None else pause
         self._wake = anyio.Event()
+        # Library writes pause for a backup's moment (``locks.Pause``; set by the app).
+        self.fence: Pause | None = None
         self._unsettled = False  # an upload whose outcome is not known was kept this pass
 
     @property
@@ -279,11 +284,15 @@ class ArtistPictures:
             )
         external = str(artist.get("largeImageUrl") or "")
         withdraw = external and external != (record["external_url"] or "")
-        if withdraw and await self._remove_if_ours(ident, record):
-            await self._note(ident, record["name"], "withdrawn", external_url=external)
-            log.info(
-                "artist pictures: %s has Navidrome's own picture now; Shijhon's removed", ident
-            )
+        if not withdraw:
+            return
+        async with fenced(self.fence):  # (Navidrome's removal and the record together)
+            if await self._remove_if_ours(ident, record):
+                await self._note(ident, record["name"], "withdrawn", external_url=external)
+                log.info(
+                    "artist pictures: %s has Navidrome's own picture now; Shijhon's removed",
+                    ident,
+                )
 
     async def _remove_if_ours(self, ident: str, record: Any) -> bool:
         """Remove Shijhon's picture, asked again right before: never a person's."""
@@ -326,7 +335,14 @@ class ArtistPictures:
     ) -> None:
         """The setting is off: the pictures Shijhon set go, those still as it set them, and
         their records (on again, they are asked anew); a picture changed in Navidrome
-        stays the person's choice."""
+        stays the person's choice. Navidrome's removals and the records: inside the backup
+        fence."""
+        async with fenced(self.fence):
+            await self._remove_all_fenced(artists, records)
+
+    async def _remove_all_fenced(
+        self, artists: dict[str, dict[str, Any]], records: dict[str, Any]
+    ) -> None:
         removed = 0
         for ident, record in records.items():
             if self.stopping():
@@ -351,11 +367,12 @@ class ArtistPictures:
                     log.info("artist pictures: %s's picture not removed now: %s", ident, exc)
                     continue
             elif _uncertain(record):
-                try:  # (told as the next pass would)
+                try:  # (told as the next pass would, by the artist as it is now)
                     if ident in artists:
-                        if not artists[ident].get("uploadedImage"):
+                        current = await self.navidrome.artist(ident) or {}
+                        if not current.get("uploadedImage"):
                             pass
-                        elif _near_upload(artists[ident], record):
+                        elif _near_upload(current, record):
                             await self.navidrome.remove_artist_image(ident)
                             removed += 1
                         else:
@@ -386,20 +403,29 @@ class ArtistPictures:
         content_type = raster_type(image)  # (the bytes say, never the catalog's claim)
         if content_type is None:
             raise _Failed("the catalog's picture is not an image")
-        # Asked again right before: a picture set meanwhile in Navidrome stays.
-        now = await self.navidrome.artist(ident)
-        if now is None or now.get("uploadedImage") or not now.get("imageAbsent"):
-            return False
-        # Uploaded and recorded together: a stop in between would leave a picture that
-        # looks like a person's, never taken back.
         external = str(artist.get("largeImageUrl") or "") or None
-        unsure = (ident, name, str(found.ref), external, self.clock())
-        with anyio.CancelScope(shield=True):
-            with anyio.move_on_after(UPLOAD_SECONDS) as bounded:
-                after = await self._upload(image, content_type, unsure)
-            if bounded.cancelled_caught:  # (a stop waits no longer than that)
+        # Navidrome's upload and Shijhon's record of it: inside the backup fence, so that
+        # a set never holds the one without the other.
+        waited = self.fence is not None and self.fence.active
+        async with fenced(self.fence):
+            # Asked again right before, once writes may go: a picture set meanwhile in
+            # Navidrome stays - and, after a backup's pause, a setting turned off is heeded.
+            now = await self.navidrome.artist(ident)
+            if (waited and not self._enabled) or now is None or now.get("uploadedImage"):
+                return False
+            if not now.get("imageAbsent"):
+                return False
+            unsure = (ident, name, str(found.ref), external, self.clock())
+            with anyio.CancelScope(shield=True):
+                # The intent first: a stop after Navidrome kept the picture leaves an
+                # upload not told yet, which the next pass settles (``_settle``) - never a
+                # picture that looks like a person's, never taken back.
                 await self._note_uncertain(unsure)
-                raise _Failed("Navidrome took too long with the upload")
+                with anyio.move_on_after(UPLOAD_SECONDS) as bounded:
+                    after = await self._upload(image, content_type, unsure)
+                if bounded.cancelled_caught:  # (a stop waits no longer than that)
+                    await self._note_uncertain(unsure)
+                    raise _Failed("Navidrome took too long with the upload")
         uploaded_at = str(after.get("updatedAt") or "")
         log.info("artist pictures: set for %s from the catalog's %s", ident, found.ref)
         # Navidrome reads the image in the background: its content's hash, when it has
@@ -433,7 +459,10 @@ class ArtistPictures:
             await self.navidrome.set_artist_image(ident, image, content_type)
         except NavidromeError as exc:
             if exc.status is not None or exc.unsent:
-                raise  # (Navidrome answered with an error, or never got it: nothing kept)
+                # (Navidrome answered with an error, or never got it: nothing kept, so the
+                # intent recorded before it is forgotten)
+                await self._forget_intent(ident)
+                raise
             answered = False  # (no answer: it may have kept the picture)
         try:
             after = await self._read_back(ident)
@@ -477,6 +506,7 @@ class ArtistPictures:
         ident = unsure[0]
         try:
             await self.navidrome.remove_artist_image(ident)
+            await self._forget_intent(ident)  # (taken out again: nothing to tell)
             return
         except NavidromeError as exc:
             log.warning(
@@ -493,6 +523,14 @@ class ArtistPictures:
                 ident,
                 type(exc).__name__,
             )
+
+    async def _forget_intent(self, ident: str) -> None:
+        """An upload's intent, once nothing was kept: the record as it would be without it."""
+        await self.store.execute(
+            "UPDATE artist_pictures SET uploaded_at = NULL WHERE artist_id = ?"
+            " AND state = 'unmatched' AND uploaded_at LIKE ?",
+            [ident, f"{UNCERTAIN}%"],
+        )
 
     async def _note_uncertain(self, unsure: _Unsure) -> None:
         """An upload whose outcome is not known: ``unmatched`` with the upload's time as

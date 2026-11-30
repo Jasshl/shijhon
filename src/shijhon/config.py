@@ -39,6 +39,9 @@ from pydantic_settings import (
 
 from shijhon.catalog import plugin
 
+# A public path prefix ([server] path_prefix): its parts in unreserved characters only.
+PATH_PREFIX = re.compile(r"(?:/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+")
+
 
 class ServerSettings(BaseModel):
     host: str = "127.0.0.1"
@@ -68,6 +71,26 @@ class ServerSettings(BaseModel):
     # append to X-Forwarded-For. Loopback by default; add a private network (e.g.
     # "172.16.0.0/12" for Docker) when the proxy runs there.
     trusted_proxies: list[str] = Field(default_factory=lambda: ["127.0.0.0/8", "::1/128"])
+    # The path Shijhon is reached under at its public address, such as "/music" for
+    # https://example.com/music/. The reverse proxy passes requests on with it; any other
+    # path is answered "not found" here and never reaches Navidrome. Empty: at the root.
+    # Navidrome's own BaseURL is the path of [navidrome] url, and may be another.
+    path_prefix: str = ""
+
+    @field_validator("path_prefix")
+    @classmethod
+    def _path_prefix(cls, value: str) -> str:
+        """Without a slash at its end. Only letters, digits, "-", "_", "~" and "." in its
+        parts, none of which begins with a dot: such a path is spelled one way, escaped or
+        not, so a request under it cannot be told apart from one that only looks so."""
+        # One slash at the end is forgiven, and "/" is the root; "//" is a typing error.
+        prefix = value[:-1] if value.endswith("/") else value
+        if value.endswith("//") or (prefix and PATH_PREFIX.fullmatch(prefix) is None):
+            raise ValueError(
+                'Enter a path such as "/music": it begins with a slash, and its parts hold'
+                ' letters, digits, "-", "_", "~" and "." only and do not begin with a dot'
+            )
+        return prefix
 
     @field_validator("trusted_proxies")
     @classmethod
@@ -147,6 +170,8 @@ class AgentSettings(BaseModel):
 
 
 class NavidromeSettings(BaseModel):
+    # Navidrome's address. A path in it is Navidrome's own BaseURL (for example
+    # "http://127.0.0.1:4533/music"): every request to Navidrome goes under it.
     url: str = "http://127.0.0.1:4533"
     # Navidrome's Unix socket (its Address "unix:<path>"): Shijhon connects there instead
     # of to url's host and port. url (http://, a name that resolves nowhere, e.g.
@@ -179,6 +204,20 @@ class NavidromeSettings(BaseModel):
     # With both set the export is read (said at startup): a deployment moving from the
     # one to the other is not kept from starting by it.
     database_path: Path | None = None
+
+    @field_validator("url")
+    @classmethod
+    def _base_path(cls, value: str) -> str:
+        """Without a slash at its end; its path (Navidrome's BaseURL) spelled like a public
+        path prefix, and nothing after it."""
+        url = urlsplit(value)
+        path = url.path.rstrip("/")
+        if url.query or url.fragment or (path and PATH_PREFIX.fullmatch(path) is None):
+            raise ValueError(
+                "navidrome.url is Navidrome's address, with its BaseURL as the path if it has"
+                ' one, such as "http://127.0.0.1:4533/music"'
+            )
+        return value.rstrip("/")
 
     @model_validator(mode="after")
     def _socket(self) -> NavidromeSettings:
@@ -307,6 +346,11 @@ class DeliverySettings(BaseModel):
     # answer on to its end while the app keeps its connection - replaces its silent
     # placeholder, as a download does. Off, that audio is only held for the play's ranges.
     keep_streamed_audio: bool = False
+    # A stream an app asks for in MP3, Opus or AAC (or at a lower bitrate) that Navidrome
+    # would convert is converted by Shijhon as the add-on's audio arrives, at most this
+    # many at once; past it, and for what cannot be streamed so, the song is downloaded
+    # first and Navidrome converts it. 0: every conversion downloads first.
+    stream_conversions: int = Field(default=4, ge=0, le=64)
     # Audio in place of placeholders - downloaded, or kept from streams - goes back to the
     # silent placeholder after this many days without use, and the least recently used
     # first past this many GB in all (0: never by age, no size limit).
@@ -363,7 +407,9 @@ class DeliverySettings(BaseModel):
     ahead_window_seconds: float = Field(default=0.5, ge=0)
     # Links to a DASH manifest (segments rather than one file): the segments are joined
     # into one file, which is then served like any other. Needs ffmpeg on the PATH (without
-    # it they are not played, and the next add-on is asked).
+    # it they are not played, and the next add-on is asked). HLS playlists are joined the
+    # same way whatever this says (ffmpeg and its ffprobe); the dash_* settings below are
+    # for them too, except dash_start: an HLS song is always joined first.
     dash: bool = True
     # Of several qualities in one manifest, the highest within this range: kbit/s, and
     # lossless above them all (a bitrate within 5 % of a bound counts as at it). A song with
@@ -378,9 +424,9 @@ class DeliverySettings(BaseModel):
     quality_default: Literal["any", "128", "160", "192", "256", "320", "lossless"] = "192"
     dash_quality_from: Literal["any", "128", "192", "256", "320", "lossless"] = "any"
     dash_quality_to: Literal["128", "192", "256", "320", "lossless"] = "lossless"
-    # "at_once": a DASH song plays from its first segments on, served as one MP4 file of
-    # them (each segment's size asked for first); "complete": once all are joined into a
-    # FLAC, M4A or MP3. Copies for the library are joined files either way.
+    # "at_once": a DASH song plays from its first segments on, served as its library file
+    # (a FLAC, an MP3 or an M4A assembled while the segments arrive; each segment's first
+    # bytes asked for first); "complete": once all are joined into that file first.
     dash_start: Literal["at_once", "complete"] = "at_once"
     dash_segments_at_once: int = Field(default=4, ge=1, le=16)
     # DASH songs joined at once, for all listeners together, besides the songs being played
@@ -549,14 +595,20 @@ class SearchSettings(BaseModel):
     # answer may wait a second more for its entries' artist items (views/additions.py).
     budget_seconds: float = Field(default=8.0, gt=0, le=120)
     artist_pages: bool = True  # add the catalog releases missing from a library artist
-    # Radio from catalog items: the similar songs of a catalog song, album or artist that
-    # is not in the library, and a catalog artist's similar artists, as ListenBrainz
-    # ([listenbrainz]) and Last.fm - for a caller who connected a Last.fm key for discovery
-    # mixes - list them (views/radio.py). Off: Navidrome's empty answer, as with neither.
+    # Radio: the similar songs of a song, album or artist - in the library or only in the
+    # catalog - and an artist's similar artists, as ListenBrainz ([listenbrainz]) and
+    # Last.fm - for a caller who connected a Last.fm key for discovery mixes - list them
+    # (views/radio.py). Off: Navidrome's own answer, as with neither.
     radio: bool = True
     # Artist discographies are saved: a saved list answers at once and is refreshed
-    # in the background when older than this.
+    # in the background when older than this (top songs too).
     discography_max_age_days: float = Field(default=7.0, gt=0)
+    # ... and the saved lists of radios and similar artists, when older than this.
+    radio_max_age_days: float = Field(default=1.0, gt=0)
+    # An app asking a saved radio for fewer songs than it holds gets them picked at random
+    # from its top (views/radio.py, ``VARIED_TOP``), not always the first ones; the whole
+    # list in an order that may vary. Off: the list's order.
+    radio_varied_picks: bool = True
     # A client opening this many different artist pages without a saved discography within
     # the window is syncing: those pages get the library's answer alone.
     artist_sync_pages: int = Field(default=10, ge=2)
@@ -585,9 +637,14 @@ class SearchSettings(BaseModel):
 
 
 class FillSettings(BaseModel):
-    """Filling partially owned albums."""
+    """Completing partly owned albums: an owned album a catalog release completes is shown
+    complete in apps, and its missing songs are added to the library when someone uses one
+    of them. A key this section does not have is refused (a removed setting left in a file
+    is named at startup instead of being ignored)."""
 
-    enabled: bool = True  # automatic for certain matches; others go to the review list
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
     # How long a view of an album never matched waits for its match (it goes on in the
     # background after, and the view gets the owned songs only).
     open_budget_seconds: float = Field(default=3.0, gt=0)
@@ -596,40 +653,26 @@ class FillSettings(BaseModel):
     sync_albums: int = Field(default=10, ge=2)
     sync_seconds: float = Field(default=10.0, gt=0)
     retry_hours: float = Field(default=1.0, gt=0)  # after a failed match (then doubling)
-    # Between background matches (albums shown by searches and artist pages): about one
-    # catalog request a second.
+    # Between background matches (albums shown by searches and artist pages), and after
+    # each track list change the background check writes: about one catalog request a
+    # second.
     background_pause_seconds: float = Field(default=5.0, ge=0)
-    # The paced pass over the whole library: "dry_run" only lists what it would
-    # do (kept in the database; `shijhon matches` prints it), "on" fills, "off" does
-    # neither. It looks at every album; those below the fill policy are only matched, so a
-    # view shows them complete at once. During a dry run nothing is filled
-    # automatically (views, searches, artist pages and syncs only match): only first use
-    # fills. "on" and "off" leave automatic fills to the fill policy below.
-    library_pass: Literal["off", "dry_run", "on"] = "dry_run"  # noqa: S105 (not a password)
     # An owned album shown complete carries the complete album's song count and
     # length in album lists too (getArtist, search3, getAlbumList2, getStarred2);
-    # off: lists keep Navidrome's counts until the fill.
+    # off: lists keep Navidrome's counts until its missing songs are added.
     complete_lists: bool = True
-    # Several releases fit an album equally well, or the one that fits numbers its tracks
-    # differently from the owned files: the most likely release is picked and the album
-    # matched with it (listed on the dashboard's Library page). Off: such albums wait in the
-    # review list.
-    auto_pick: bool = True
-    # Fill policy: automatic fills (the library pass, albums shown by searches and
-    # artist pages, views) only when the owner has at least this many songs of the album,
-    # or this share of its tracks; others are shown complete and filled on first use.
-    # 1: fill every album.
-    auto_min_songs: int = Field(default=3, ge=1)
-    auto_min_share: float = Field(default=0.25, ge=0, le=1)
-    # After its albums, a run of the pass reads the track lists of releases already in the
-    # library again - each about once a month, once a week while new - and adds the tracks
-    # the catalog added since and corrects the lengths of songs that have no audio yet;
-    # nothing else of a song changes. A dry run only counts what it would do. Off: lists
-    # stay as they were when their releases were added.
+    # After its albums, a run of the background check reads the track lists of releases
+    # already in the library again - each about once a month, once a week while new - and
+    # adds the tracks the catalog added since and corrects the lengths of songs nobody has
+    # played; nothing else of a song changes. Off: lists stay as they were when their
+    # releases were added.
     refresh_track_lists: bool = True
-    pass_requests_per_second: float = Field(default=1.0, gt=0)  # catalog requests
-    pass_start_seconds: float = Field(default=60.0, ge=0)  # after startup
-    pass_interval_hours: float = Field(default=6.0, gt=0)  # then it looks for new albums
+    # The background check, a paced pass over the whole library while completing albums is
+    # on: its catalog requests, its first run after startup, and how often it looks again
+    # for new albums.
+    pass_requests_per_second: float = Field(default=1.0, gt=0)
+    pass_start_seconds: float = Field(default=60.0, ge=0)
+    pass_interval_hours: float = Field(default=6.0, gt=0)
 
 
 class CleanupSettings(BaseModel):
@@ -646,8 +689,8 @@ class CleanupSettings(BaseModel):
     # daily).
     unused_days: float = Field(default=30.0, gt=0)
     # Which releases: catalog albums added to the library (a commit), and the songs added
-    # to partly owned albums (fills; the album is then shown complete again and filled on
-    # its next use, never automatically).
+    # to complete partly owned albums (the album is then shown complete again, and its
+    # songs are added again when one is used).
     catalog_albums: bool = True
     fills: bool = True
 
@@ -759,7 +802,7 @@ class PlaylistSettings(BaseModel):
 
 class ListenBrainzSettings(BaseModel):
     """ListenBrainz's songs and artists listened together, next to Last.fm's similar ones:
-    radio from catalog items, discovery mixes' candidates and an agent tool
+    radio and similar artists, discovery mixes' candidates and an agent tool
     (``playlists/listenbrainz.py``). Only artist and song names and the MusicBrainz IDs
     ListenBrainz gives for them are sent, never an account or listening history."""
 

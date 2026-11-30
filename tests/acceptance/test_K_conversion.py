@@ -5,7 +5,8 @@ bitrate at most the requested one (or none is requested), when a bitrate alone i
 the file's, and whatever an offset alone says (it applies only to a conversion): checked
 here against the test Navidrome with an owned file. A placeholder whose delivered audio
 meets such a request is therefore a plain stream from the add-ons; only requests that
-really need converting go download-first (the link found is used for its fetch).
+really need converting go download-first (the link found is used for its fetch) when
+they are not converted as their audio arrives (off here: test_K_streamed_conversion.py).
 """
 
 from __future__ import annotations
@@ -31,7 +32,11 @@ SECONDS = 30  # long enough that an MP3's Info header makes no rounding differen
 def world(
     navidrome_factory: NavidromeFactory, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[DeliveryWorld]:
-    with delivery_world(navidrome_factory(), tmp_path_factory.mktemp("conversion")) as w:
+    # (Download-first, as a conversion goes when it is not streamed: conversions
+    # streamed as their audio arrives have tests of their own, test_K_streamed_conversion.py.)
+    with delivery_world(
+        navidrome_factory(), tmp_path_factory.mktemp("conversion"), stream_conversions=0
+    ) as w:
         yield w
 
 
@@ -122,7 +127,7 @@ def test_a_request_the_delivered_audio_meets_is_a_plain_stream(
     fetches = world.services.download_first.fetches
     for params in ({"format": "mp3", "maxBitRate": 320}, {"maxBitRate": 320}):
         answer = stream(world, song, **params)
-        assert answer.status_code == 200 and answer.content == audio.read_bytes(), params
+        assert answer.status_code == 200 and answer.content == world.final_form(song, audio), params
         assert answer.headers["content-type"] == "audio/mpeg"
     assert world.services.download_first.fetches == fetches
     assert state(world, song) == "placeholder"
@@ -186,7 +191,9 @@ def test_a_probe_that_needs_converting_is_fetched_whole_by_a_request_of_its_own(
     assert answer.headers["content-type"] == "audio/mpeg"  # Navidrome's conversion
     assert state(world, song) == "delivered"
     assert len(addon.requests("stream")) == 1  # one link
-    assert [r["range"] for r in addon.requests("audio")] == ["bytes=0-1", None]
+    # (The probe asks for a little more than its two bytes: the file's layout, which the
+    # song's final form is planned from.)
+    assert [r["range"] for r in addon.requests("audio")] == ["bytes=0-131071", None]
 
 
 def test_a_stream_its_audio_meets_takes_nothing_from_the_hour_s_allowance(
@@ -204,7 +211,9 @@ def test_a_stream_its_audio_meets_takes_nothing_from_the_hour_s_allowance(
         audio = mp3(world.tmp / "conv-allowance-320.mp3", 320)
         fakes[addon].audio = audio
         fakes[addon].content_type = "audio/mpeg"
-        assert stream(world, song, format="mp3", maxBitRate=320).content == audio.read_bytes()
+        assert stream(world, song, format="mp3", maxBitRate=320).content == world.final_form(
+            song, audio
+        )
         assert all(r.allowance > 1.99 for r in limits._users.values())  # none taken
         assert stream(world, song, format="mp3", maxBitRate=128).status_code == 200
         assert state(world, song) == "delivered"
@@ -222,7 +231,7 @@ def test_a_flac_request_of_flac_and_an_offset_alone_are_plain_streams(
     fetches = world.services.download_first.fetches
     for params in ({"format": "flac"}, {"timeOffset": 10}, {"format": "FLAC", "timeOffset": 1}):
         answer = stream(world, song, **params)
-        assert answer.content == audio.read_bytes(), params
+        assert answer.content == world.final_form(song, audio), params
     assert world.services.download_first.fetches == fetches
     assert state(world, song) == "placeholder"
     # Another format still needs converting.
@@ -241,9 +250,9 @@ def test_a_seek_on_a_link_read_already_is_decided_by_it(
     fakes[addon].audio = audio
     fakes[addon].content_type = "audio/mpeg"
     params = {"id": song, "format": "mp3", "maxBitRate": 320}
-    assert world.client().request("stream", params).content == audio.read_bytes()
+    assert world.client().request("stream", params).content == world.final_form(song, audio)
     later = world.client().request("stream", params, headers={"Range": "bytes=1000-1999"})
-    assert later.status_code == 206 and later.content == audio.read_bytes()[1000:2000]
+    assert later.status_code == 206 and later.content == world.final_form(song, audio)[1000:2000]
     assert state(world, song) == "placeholder"
 
 
@@ -261,7 +270,7 @@ def test_a_link_read_already_that_is_replaced_decides_by_the_new_audio(
     fakes[addon].content_type = "audio/mpeg"
     fakes[addon].expire_after = 1  # its link answers once
     params = {"format": "mp3", "maxBitRate": 320}
-    assert stream(world, song, **params).content == audio.read_bytes()
+    assert stream(world, song, **params).content == world.final_form(song, audio)
     fakes[addon].stream_status = 503  # and it fails now
     answer = stream(world, song, **params)
     assert answer.status_code == 200 and answer.headers["content-type"] == "audio/mpeg"
@@ -280,14 +289,14 @@ def test_a_later_range_after_the_link_expired_stays_as_it_is(
     fakes[addon].audio = audio
     fakes[addon].content_type = "audio/mpeg"
     params = {"id": song, "format": "mp3", "maxBitRate": 320}
-    assert world.client().request("stream", params).content == audio.read_bytes()
+    assert world.client().request("stream", params).content == world.final_form(song, audio)
     settings = world.services.deliverer.settings
     saved, settings.pin_ttl_seconds = settings.pin_ttl_seconds, 0.0
     try:
         later = world.client().request("stream", params, headers={"Range": "bytes=1000-1999"})
     finally:
         settings.pin_ttl_seconds = saved
-    assert later.status_code == 206 and later.content == audio.read_bytes()[1000:2000]
+    assert later.status_code == 206 and later.content == world.final_form(song, audio)[1000:2000]
     assert state(world, song) == "placeholder"
 
 
@@ -301,7 +310,8 @@ def test_head_decides_by_a_link_read_already_else_download_first(
     params = {"id": song, "format": "mp3", "maxBitRate": 320}
     assert world.client().request("stream", params).status_code == 200
     head = world.client().request("stream", params, http_method="HEAD")
-    assert head.status_code == 200 and head.headers["content-length"] == str(audio.stat().st_size)
+    size = len(world.final_form(song, audio))  # (the file a play of it is sent)
+    assert head.status_code == 200 and head.headers["content-length"] == str(size)
     assert state(world, song) == "placeholder"
     other, _, _ = world.placeholder_track("conv-head-unread", [addon])
     world.client().request("stream", {"id": other, "format": "mp3"}, http_method="HEAD")

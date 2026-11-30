@@ -104,6 +104,63 @@ let
     ExecPaths = map (path: "+${path}") runtimePaths;
   };
   isolation = isolationWith runtimePaths;
+  # The backup job's unit (docs/nixos.md, Backups): by hand, or on schedule.
+  backupUnit = scheduled: {
+    description =
+      if scheduled then "Shijhon's backup job, on schedule" else "Shijhon's backup job";
+    after = [ "shijhon.service" ];
+    unitConfig.RequiresMountsFor = [
+      cfg.stateDirectory
+      placeholderDirectory
+      cfg.backup.navidromeDataDirectory
+      cfg.backup.directory
+    ];
+    inherit environment;
+    serviceConfig = isolation // {
+      Type = "oneshot";
+      Restart = "no";
+      User = cfg.backup.user;
+      Group = cfg.backup.user;
+      # Shijhon's group opens its backup channel (backup.sock, 0660).
+      SupplementaryGroups = [ cfg.group ];
+      UMask = "0077";
+      # Reads Shijhon's 0600 database and Navidrome's data without owning either.
+      AmbientCapabilities = [ "CAP_DAC_READ_SEARCH" ];
+      CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" ];
+      RootDirectory = "/run/shijhon-backup-root";
+      PrivateNetwork = true;
+      RestrictAddressFamilies = [ "AF_UNIX" ];
+      NoExecPaths = isolation.NoExecPaths ++ [
+        "+/data"
+        "+/music"
+        "+/navidrome-data"
+        "+/backups"
+      ];
+      ExecStart = lib.escapeShellArgs (
+        [
+          shijhon
+          "--config"
+          configFile
+          "backup"
+          "--navidrome-db"
+          "/navidrome-data/navidrome.db"
+          "--to"
+          "/backups"
+        ]
+        ++ lib.optionals scheduled [
+          "--schedule"
+          "--keep"
+          (toString cfg.backup.keep)
+        ]
+      );
+      BindReadOnlyPaths = runtimePaths ++ [
+        "${cfg.stateDirectory}:/data"
+        "${placeholderDirectory}:/music/${cfg.placeholderFolder}"
+        "${cfg.backup.navidromeDataDirectory}:/navidrome-data"
+      ];
+      BindPaths = [ "${cfg.backup.directory}:/backups" ];
+    };
+  };
   # Run as root before Shijhon starts. The library must be there: nothing in it is made
   # or changed but the placeholder folder itself, which systemd-tmpfiles makes or
   # adjusts without following links, owned by Shijhon and Navidrome's group, setgid.
@@ -137,6 +194,10 @@ let
   # The header Navidrome takes the signed-in user from when Shijhon's socket names one;
   # Shijhon drops it from apps' requests.
   userHeader = (cfg.settings.server or { }).reverse_proxy_user_header or "Remote-User";
+  # Shijhon's path at its public address (settings.server.path_prefix, "" at the root). A
+  # managed Navidrome gets it as its BaseUrl, so that its own pages and the addresses it
+  # writes are right too.
+  pathPrefix = lib.removeSuffix "/" ((cfg.settings.server or { }).path_prefix or "");
   # Whether the managed Navidrome's setting is what Shijhon sets: a definition of the
   # person's that differs is a conflict (caught here) or, forced, another value.
   holds =
@@ -227,7 +288,7 @@ in
         type = types.nullOr types.str;
         default = null;
         example = "http://127.0.0.1:4534";
-        description = "Your own Navidrome's address, at the root (no BaseURL), reachable only from this machine. For one on a Unix socket, set settings.navidrome.socket too.";
+        description = "Your own Navidrome's address, with its BaseURL as the path if it has one, reachable only from this machine. For one on a Unix socket, set settings.navidrome.socket too.";
       };
       user = mkOption {
         type = types.nonEmptyStr;
@@ -329,6 +390,40 @@ in
         description = "Export interval. Exports Shijhon asks for are also served.";
       };
     };
+    backup = {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = "The backup job (docs/nixos.md, Backups): a oneshot unit, shijhon-backup, that writes a backup set of Shijhon's database, Navidrome's database and the placeholder folder as of one moment. Shijhon pauses its library writes for it. It runs only when started, or on schedule.";
+      };
+      schedule = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "daily";
+        description = "When the backup job runs (a systemd OnCalendar value); null: no timer, only when started by hand.";
+      };
+      keep = mkOption {
+        type = types.ints.positive;
+        default = 7;
+        description = "Sets the job keeps, the newest; older ones go once a new one is whole and checked.";
+      };
+      directory = mkOption {
+        type = absolute;
+        default = "/var/backup/shijhon";
+        description = "Where the sets go, readable by the backup user alone; outside the state folder, Navidrome's data and the library. Created if absent.";
+      };
+      user = mkOption {
+        type = types.str;
+        default = "shijhon-backup";
+        description = "The account the job runs as, created by the module. It may read Shijhon's state, Navidrome's data and the placeholder folder (CAP_DAC_READ_SEARCH in its own unit), write the backup directory, and open Shijhon's backup channel (Shijhon's group); it has no network.";
+      };
+      navidromeDataDirectory = mkOption {
+        type = types.nullOr absolute;
+        default = cfg.usageExport.navidromeDataDirectory;
+        defaultText = lib.literalExpression "usageExport.navidromeDataDirectory";
+        description = "Navidrome's data folder, read-only to the job.";
+      };
+    };
   };
 
   config = mkIf cfg.enable (mkMerge [
@@ -373,6 +468,26 @@ in
           assertion = !usage || cfg.usageExport.navidromeDataDirectory != null;
           message = "services.shijhon.usageExport needs navidromeDataDirectory.";
         }
+        {
+          assertion = !cfg.backup.enable || cfg.backup.navidromeDataDirectory != null;
+          message = "services.shijhon.backup needs navidromeDataDirectory (Navidrome's data folder).";
+        }
+        {
+          # The backups folder overlaps none of what it backs up (a set inside the library
+          # would be scanned; one inside an input would be copied into the next set).
+          assertion =
+            let
+              under = a: b: a == b || lib.hasPrefix "${b}/" a || lib.hasPrefix "${a}/" b;
+              inputs = [
+                cfg.stateDirectory
+                cfg.libraryPath
+                placeholderDirectory
+              ]
+              ++ lib.optional (cfg.backup.navidromeDataDirectory != null) cfg.backup.navidromeDataDirectory;
+            in
+            !cfg.backup.enable || !(lib.any (under cfg.backup.directory) inputs);
+          message = "services.shijhon.backup.directory must be outside stateDirectory, libraryPath, the placeholder folder and Navidrome's data folder.";
+        }
       ];
       warnings = optional (
         cfg.openFirewall
@@ -393,7 +508,8 @@ in
           };
           navidrome = {
             # (With the socket: a name that resolves nowhere, only the Host header.)
-            url = if managed then "http://navidrome.invalid" else cfg.navidrome.url;
+            # Under settings.server.path_prefix, which is its BaseUrl too.
+            url = if managed then "http://navidrome.invalid${pathPrefix}" else cfg.navidrome.url;
             inherit (cfg.navidrome) user;
             password_file =
               if createsAccounts then
@@ -414,14 +530,23 @@ in
         })
       ];
 
-      users.users = mkIf cfg.createUser {
-        ${cfg.user} = {
-          isSystemUser = true;
-          group = cfg.group;
-        };
-      };
+      users.users = mkMerge [
+        (mkIf cfg.createUser {
+          ${cfg.user} = {
+            isSystemUser = true;
+            group = cfg.group;
+          };
+        })
+        (mkIf cfg.backup.enable {
+          ${cfg.backup.user} = {
+            isSystemUser = true;
+            group = cfg.backup.user;
+          };
+        })
+      ];
       users.groups = mkMerge [
         (mkIf cfg.createUser { ${cfg.group} = { }; })
+        (mkIf cfg.backup.enable { ${cfg.backup.user} = { }; })
         (mkIf managed { ${socketGroup} = { }; })
       ];
       networking.firewall.allowedTCPPorts = mkIf cfg.openFirewall [ cfg.port ];
@@ -434,6 +559,10 @@ in
         # Shijhon writes its export requests here, the exporter the export.
         "d '${cfg.usageExport.directory}' 0770 ${cfg.user} ${cfg.group} - -"
         "d /run/shijhon-usage-root 0755 root root - -"
+      ]
+      ++ optionals cfg.backup.enable [
+        "d '${cfg.backup.directory}' 0700 ${cfg.backup.user} ${cfg.backup.user} - -"
+        "d /run/shijhon-backup-root 0755 root root - -"
       ]
       ++ optional (runner.home != null) "d '${runner.home}' 0700 ${cfg.user} ${cfg.group} - -"
       ++ optional createsAccounts "d /run/shijhon-accounts-root 0755 root root - -"
@@ -468,9 +597,24 @@ in
           cfg.package
           shijhonClosure
         ];
-        environment = environment // lib.optionalAttrs (runner.home != null) { HOME = "/runner"; };
+        environment =
+          environment
+          // {
+            SHIJHON_INSTALL_KIND = "nixos"; # (Diagnostics' report)
+          }
+          // lib.optionalAttrs (runner.home != null) { HOME = "/runner"; };
         path = runner.packages;
         serviceConfig = isolationWith shijhonPaths // {
+          # Active once Shijhon answers: it tells systemd (READY=1) when its server listens,
+          # after the database's upgrade, whether or not Navidrome answers yet. Under tini,
+          # so from a process that is not the main one; systemd mounts its socket into the
+          # RootDirectory. The upgrade of a large database can take long: no start limit,
+          # as before. When systemd cannot be told (tried for about 3 s), Shijhon stops
+          # with status 1: the start fails and Restart=on-failure tries again, instead of
+          # a start that never ends.
+          Type = "notify";
+          NotifyAccess = "all";
+          TimeoutStartSec = "infinity";
           RootDirectory = "/run/shijhon-root";
           SupplementaryGroups = optional managed socketGroup;
           NoExecPaths =
@@ -564,6 +708,21 @@ in
         };
       };
 
+      # Started by hand: a set kept until you remove it.
+      systemd.services.shijhon-backup = mkIf cfg.backup.enable (backupUnit false);
+      # Started by the timer: an automatic set, the newest backup.keep of them kept.
+      systemd.services.shijhon-backup-scheduled = mkIf cfg.backup.enable (backupUnit true);
+
+      systemd.timers.shijhon-backup-scheduled = mkIf (cfg.backup.enable && cfg.backup.schedule != null) {
+        description = "Shijhon's backup job, on schedule";
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnCalendar = cfg.backup.schedule;
+          Persistent = true;
+          RandomizedDelaySec = "10m";
+        };
+      };
+
       systemd.services.shijhon-usage-export = mkIf usage {
         description = "Shijhon's Navidrome usage export";
         wantedBy = [ "multi-user.target" ];
@@ -609,10 +768,10 @@ in
           message = "services.shijhon: Shijhon is tested with Navidrome ${testedNavidrome}, and services.navidrome.package is Navidrome ${navidromeVersion}. Use a Nixpkgs with Navidrome ${testedNavidrome}, or set services.shijhon.navidrome.allowUntestedVersion = true to try this version.";
         }
         {
-          assertion = lib.all (name: lib.toLower name != "baseurl" || nd.settings.${name} == "") (
+          assertion = lib.all (name: lib.toLower name != "baseurl" || nd.settings.${name} == pathPrefix) (
             lib.attrNames nd.settings
           );
-          message = "services.shijhon needs Navidrome at the root of its address: leave services.navidrome.settings.BaseUrl unset.";
+          message = "services.shijhon keeps Navidrome under the same path as Shijhon: set services.shijhon.settings.server.path_prefix (now \"${pathPrefix}\") and leave services.navidrome.settings.BaseUrl unset.";
         }
         {
           assertion = holds (s: s.Address) "unix:${socket}" && holds (s: s.UnixSocketPerm) "0660";
@@ -653,7 +812,8 @@ in
             # Written out, so that Navidrome ignores a deprecated ReverseProxyUserHeader.
             UserHeader = lib.mkDefault userHeader;
           };
-        };
+        }
+        // lib.optionalAttrs (pathPrefix != "") { BaseUrl = pathPrefix; };
       };
       systemd.services.navidrome.serviceConfig.BindPaths = [ socketDirectory ];
       # Navidrome's module would create a missing music folder as its own, private: the

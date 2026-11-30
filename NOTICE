@@ -94,10 +94,12 @@ HTTP and reads its database's contents; the Compose file names Navidrome's own i
 this project does not distribute.
 
 
-For whoever publishes a built image
------------------------------------
+The published image, and whoever publishes a built image
+--------------------------------------------------------
 
-This project publishes the Dockerfile, not an image. An image built from it holds, besides
+This project publishes an image of each release, built from the Dockerfile at the release's
+tag: ghcr.io/jasshl/shijhon:<version>, for linux/amd64 and linux/arm64. What follows
+applies to it as to any image built from the Dockerfile. Such an image holds, besides
 Shijhon:
 
 - the Python packages above, mutagen included: the image as a whole is then a work that
@@ -121,5 +123,12 @@ Shijhon:
 Whoever distributes such an image names the base image and its digest, says where those
 sources are, and keeps this file, LICENSE and the packages' license texts with it,
 including any upstream NOTICE files required by Apache-2.0. The uv binary is used in the
-build stage only and is not in the final image. docs/development.md ("Publishing an image") has
-the commands that list the packages and fetch their sources.
+build stage only and is not in the final image. The image lists the packages it holds in
+/usr/share/doc/shijhon/: python-packages.txt (each Python package at its exact version, with
+the hashes of its files), debian-packages.txt (each Debian package with its version, its
+source package and the source package's version) and, with catalog adapters,
+adapter-packages.txt. For the published image, the project's release workflow attaches
+these lists to the release on GitHub, for each platform, with a file that names the image's
+digest, the commit it was built from, the base image and where the sources are.
+docs/development.md ("Publishing an image") has the commands that list the packages and
+fetch their sources.

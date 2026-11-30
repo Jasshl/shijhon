@@ -12,8 +12,9 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.routing import Route
 
-from shijhon.dashboard.app import Dashboard, Refused
+from shijhon.dashboard.app import Dashboard
 from shijhon.dashboard.auth import Session
+from shijhon.dashboard.core import Refused
 
 pytestmark = pytest.mark.anyio
 

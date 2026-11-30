@@ -181,6 +181,43 @@ async def test_saved_discographies(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_radio_lists_have_their_own_age(tmp_path: Path) -> None:
+    """The lists of radios and similar artists (keys with ``:radio:``) are refreshed after
+    ``[search] radio_max_age_days``; discographies and top songs after their own age."""
+    store = await Store.open(tmp_path / "db.sqlite3")
+    now = [1000.0]
+    saved = Discographies(
+        store, max_age_seconds=7 * 86400, radio_max_age_seconds=86400, clock=lambda: now[0]
+    )
+    song = release_with_tracks().tracks[0]
+    keys = {
+        "demo.xx:radio:song:demo:1": True,  # a song's radio
+        "demo.xx:radio:artist:someone": True,  # an artist's and an album's
+        "demo.xx:radio:named:someone:a song": True,  # a library song's
+        "demo.xx:top:artist:demo:ar1": False,  # top songs
+        "radio:top:artist:radio:ar1": False,  # ... of a catalog named "radio"
+    }
+    try:
+        for key in keys:
+            await saved.save_songs(key, (song,))
+        await saved.save_artists("demo.xx:radio:similar:someone", (("Other", None),))
+        await saved.save("demo.xx:discography:ar1", (release_with_tracks(),))
+        now[0] += 86400 + 1  # a day later: the radios' lists are old, the rest is not
+        for key, radio in keys.items():
+            found = await saved.get_songs(key)
+            assert found is not None and found.fresh is not radio, key
+        similar = await saved.get_artists("demo.xx:radio:similar:someone")
+        assert similar is not None and not similar.fresh
+        discography = await saved.get("demo.xx:discography:ar1")
+        assert discography is not None and discography.fresh
+        now[0] += 6 * 86400  # a week: everything is
+        top = await saved.get_songs("demo.xx:top:artist:demo:ar1")
+        assert top is not None and not top.fresh
+    finally:
+        await store.close()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("times_out", [False, True])
 async def test_first_artist_fetch_honors_backoff_even_without_a_cached_index(
     times_out: bool,

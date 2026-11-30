@@ -31,10 +31,14 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import anyio
 import anyio.to_thread
+import httpx
 
+from shijhon.locks import Pause, fenced
 from shijhon.navidrome.client import NavidromeError, NavidromeService
 from shijhon.placeholders.engine import PlaceholderEngine, ReplaceError
 from shijhon.store import Store
@@ -44,6 +48,21 @@ log = logging.getLogger(__name__)
 TESTED_VERSION = "0.64.2"  # the Navidrome version the suites run against
 STALE_SECONDS = 3600.0  # a staged file older than this was left by a stop
 UNREACHABLE_SECONDS = 5.0  # how long "Navidrome does not answer" is believed
+DECLARED = "[navidrome] purge_missing"  # the administrator's word for Navidrome's setting
+
+
+@dataclass(frozen=True)
+class WriteDecision:
+    """The gate's last decision. ``state``: "allowed"; "purges" (Navidrome removes missing
+    files); "unknown" (its setting is not shown, and none is declared); "unreachable"
+    (Navidrome did not answer); "unchecked". ``declared``: the value (``value``) is the
+    administrator's ``[navidrome] purge_missing``, not Navidrome's configuration.
+    ``refused``: why nothing is written, in the log's words (None: allowed)."""
+
+    state: str
+    refused: str | None
+    declared: bool = False
+    value: str = ""  # Scanner.PurgeMissing as found ("": not known)
 
 
 class PlaceholderWrites:
@@ -64,6 +83,7 @@ class PlaceholderWrites:
         self._until = 0.0
         self._refused: str | None = "not checked yet"
         self._said: str | None = ""  # the last state logged
+        self.decision = WriteDecision("unchecked", self._refused)
 
     async def refused(self, *, fresh: bool = False) -> str | None:
         """None when placeholders may be written, else why not. ``fresh``: asked of
@@ -73,6 +93,7 @@ class PlaceholderWrites:
         if not fresh and now < self._until:
             return self._refused
         value, source, answered = await self._purge_missing()
+        state = "allowed" if value == "never" else "purges" if value else "unknown"
         if value == "never":
             refused = None
         elif value:
@@ -82,6 +103,7 @@ class PlaceholderWrites:
                 ' playlist entries of placeholders it cannot find; set it to "never"'
             )
         elif not answered:
+            state = "unreachable"
             refused = f"Navidrome does not answer ({source}): placeholders are not written now"
         else:
             refused = (
@@ -90,6 +112,7 @@ class PlaceholderWrites:
                 ' set [navidrome] purge_missing = "never" if Navidrome runs with that'
             )
         self._refused = refused
+        self.decision = WriteDecision(state, refused, source == DECLARED, value)
         self._until = now + (self.recheck if answered else UNREACHABLE_SECONDS)
         if refused != self._said:
             if refused is None:
@@ -100,6 +123,11 @@ class PlaceholderWrites:
                 log.warning("%s", refused)
             self._said = refused
         return refused
+
+    async def decide(self, *, fresh: bool = False) -> WriteDecision:
+        """The decision as ``refused`` makes it, with its state (readiness, Diagnostics)."""
+        await self.refused(fresh=fresh)
+        return self.decision
 
     async def _purge_missing(self) -> tuple[str, str, bool]:
         """(value, where it came from or why not, whether Navidrome answered). Navidrome
@@ -118,7 +146,7 @@ class PlaceholderWrites:
         if isinstance(value, str) and value.strip():
             return value.strip().lower(), "Navidrome's configuration", True
         if self.stated:
-            return self.stated, "[navidrome] purge_missing", True
+            return self.stated, DECLARED, True
         return "", "", True
 
 
@@ -141,17 +169,29 @@ class StartupChecks:
         self.wait = wait_seconds  # then an error is logged, and Navidrome asked less often
         self.retry = retry_seconds
         self.repair = repair_seconds
+        # Library writes pause for a backup's moment (``locks.Pause``; set by the app).
+        self.fence: Pause | None = None
 
     async def run(self) -> None:
         """Once Navidrome answers (it may start after Shijhon, or take long to migrate its
         database after an upgrade: waited for as long as it takes): check and repair."""
         deadline = time.monotonic() + self.wait
-        warned = False
+        warned = hinted = False
         while True:
             try:
                 pong = await self.navidrome.subsonic("ping")
                 break
             except NavidromeError as exc:
+                if not hinted and (other := await self._other_path()) is not None:
+                    # Said at once: this does not pass by waiting.
+                    log.error(
+                        "startup checks: Navidrome answers under the path %s, not under"
+                        " the path of [navidrome] url (%s): give its address with its"
+                        " BaseURL as the path, and nothing else",
+                        other or "/",
+                        urlsplit(self.navidrome.base_url).path or "/",
+                    )
+                    hinted = True
                 if not warned and time.monotonic() > deadline:
                     log.error("startup checks: Navidrome does not answer (%s); the repairs"
                               " wait for it", exc)  # fmt: skip
@@ -165,7 +205,8 @@ class StartupChecks:
                 version,
                 TESTED_VERSION,
             )
-        await self._library()
+        async with fenced(self.fence):
+            await self._library()
         await self._repair(self._stale)
         # The repairs change the library: only while it may be written - asked again
         # until then (Navidrome's setting changes with a restart of it).
@@ -179,9 +220,30 @@ class StartupChecks:
         for repair in (engine.repair_pending, self._staging, engine.repair_removals):
             await self._repair(repair)
 
+    async def _other_path(self) -> str | None:
+        """The path Navidrome is under when it is not the one of ``[navidrome] url``: it
+        answers any path outside its ``BaseURL`` with a redirect to its web interface
+        there ("" for the root). None: it did not say (it is not reachable, or answers
+        this path)."""
+        try:
+            response = await self.navidrome.http.get(
+                f"{self.navidrome.base_url}/rest/ping", follow_redirects=False
+            )
+        except Exception as exc:  # a hint only: it never fails the checks
+            if not isinstance(exc, httpx.HTTPError):
+                log.info("startup checks: Navidrome's path not asked (%s)", type(exc).__name__)
+            return None
+        location = str(response.headers.get("location", ""))
+        if not response.is_redirect or not location.startswith("/"):
+            return None
+        if not location.endswith("/app/") or len(location) > 200:
+            return None
+        return location.removesuffix("/app/")
+
     async def _repair(self, repair: Callable[[], Awaitable[object]]) -> None:
         try:
-            await repair()
+            async with fenced(self.fence):  # (never while a backup notes the stores)
+                await repair()
         except Exception as exc:  # the others still run
             log.warning("startup repair %s failed: %s", repair.__name__, type(exc).__name__)
 
@@ -200,11 +262,12 @@ class StartupChecks:
                     continue
                 if await self.writes.refused(fresh=True):
                     continue
-                await self.engine.repair_pending()
-                if swaps:
-                    await self._staging()
-                if marked:  # (one being taken out now is waited for: its lock)
-                    await self.engine.repair_removals()
+                async with fenced(self.fence):
+                    await self.engine.repair_pending()
+                    if swaps:
+                        await self._staging()
+                    if marked:  # (one being taken out now is waited for: its lock)
+                        await self.engine.repair_removals()
             except Exception as exc:  # the next round tries again
                 log.warning("unfinished library writes not repaired: %s", type(exc).__name__)
 

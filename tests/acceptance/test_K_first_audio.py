@@ -121,15 +121,15 @@ def release(
     world: DeliveryWorld, key: str, sources: dict[str, FakeAddon], count: int = 1
 ) -> tuple[list[str], dict[str, list[FakeTrack]], list[bytes]]:
     """A release of ``count`` songs every source has. Returns (song IDs, each source's fake
-    tracks, each song's audio)."""
+    tracks, each song's audio as a client is sent it: the song's final form)."""
     made = catalog_release(key, f"Title {key}", f"Artist {key}", count)
     result = world.materialize(made)
     songs = [result.created[t.ref] for t in made.tracks]
     fakes: dict[str, list[FakeTrack]] = {name: [] for name in sources}
     audio: list[bytes] = []
-    for track in made.tracks:
+    for track, song in zip(made.tracks, songs, strict=True):
         path = world.audio(f"{key}-{track.number}")
-        audio.append(path.read_bytes())
+        audio.append(world.final_form(song, path))
         assert track.isrc is not None
         for name, addon in sources.items():
             fakes[name].append(addon.add(FakeTrack(isrc=track.isrc, audio=path)))
@@ -296,7 +296,7 @@ def test_a_length_within_the_tolerance_plays(
     near = world.audio("near-length-4", "flac", seconds=4)
     fakes["primary"][0].audio = near
     with tolerance(world, 2.0):
-        assert play(world, song).content == near.read_bytes()
+        assert play(world, song).content == world.final_form(song, near)
     [line] = lines_with(playback_log, "playing 'Title near-length Song 1' from Primary")
     assert ", length 4.0s" in line
 
@@ -314,7 +314,7 @@ def test_the_tolerance_can_be_a_share_of_the_length(
     settings.length_tolerance_percent = 50.0
     try:
         with tolerance(world, 0.5):
-            assert play(world, songs[0]).content == near.read_bytes()
+            assert play(world, songs[0]).content == world.final_form(songs[0], near)
             assert play(world, songs[1]).content == audio[1]
     finally:
         settings.length_tolerance_percent = 0.0

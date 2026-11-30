@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
 import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
+import aiosqlite
 import anyio
 from mcp.server import MCPServer
 from mcp.server.auth.provider import AuthorizationParams
@@ -27,10 +29,20 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from shijhon.access import AccessUnavailable
 from shijhon.agents.library import LibraryAdditions
 from shijhon.agents.oauth import FLOW_SECONDS, SCOPES, OAuth
 from shijhon.agents.tools import register_tools
-from shijhon.dashboard.auth import Attempts, client_key, same
+from shijhon.dashboard.auth import (
+    SUPERSEDED,
+    Attempts,
+    Superseded,
+    client_key,
+    restore_proof,
+    same,
+    signed_in_with,
+    token_epoch,
+)
 from shijhon.dashboard.context import legal_context
 from shijhon.playlists.model import Connection, PlaylistError, UpstreamUnavailable
 from shijhon.playlists.requests import RequestError, digest
@@ -38,6 +50,8 @@ from shijhon.playlists.requests import RequestError, digest
 if TYPE_CHECKING:
     from shijhon.app import ShijhonApp
     from shijhon.playlists.service import Playlists
+
+log = logging.getLogger(__name__)
 
 COOKIE = "shijhon_agent_signin"
 PRIVATE = {
@@ -151,12 +165,12 @@ class Agents:
                 "first, then add what the user agreed to by the preview's album_ids, not by "
                 "the artist_id again (the artist's list can change between two calls); say "
                 "so when a daily limit left releases out. "
-                "get_review_list, settle_review_album and get_server_status are for Navidrome "
-                "administrators with the admin permission; they act for the whole "
-                "installation, so settle an album only as the user decided. A review "
+                "get_album_completion, change_album_completion and get_server_status are for "
+                "Navidrome administrators with the admin permission; they act for the whole "
+                "installation, so change an album only as the user decided. An album "
                 "action's idempotency key is remembered for an hour and forgotten by a "
-                "restart: after an uncertain result read the album with get_review_list "
-                "(last_action, in_review_list) before deciding anything again. "
+                "restart: after an uncertain result read the album with get_album_completion "
+                "(last_action, list) before deciding anything again. "
                 "Missing setup blocks only affected features. Preserve all user constraints. "
                 "Creating or changing a playlist authorizes publication; confirm success with "
                 "get_playlist_request. Never repeat a change under a new idempotency key after "
@@ -182,7 +196,8 @@ class Agents:
         )
         services = getattr(host, "services", None)
         # Catalog releases agents add to their accounts' libraries (its worker: ``run``).
-        self.additions = LibraryAdditions(
+        # The installation's one, shared with the Collection page (``app.py`` runs it).
+        self.additions = getattr(services, "library_additions", None) or LibraryAdditions(
             service,
             getattr(services, "additions", None),
             getattr(services, "collection_requests", None),
@@ -224,12 +239,22 @@ class Agents:
             max_body_size=128_000,
         )
 
+    def well_known(self, path: str) -> bool:
+        """The two metadata paths the OAuth standards put at the root of the host (RFC
+        8414, RFC 9728): each names the issuer's or the resource's own path after its
+        beginning, so under a path prefix they hold it and come without it in front."""
+        return path in (
+            self.metadata_path,
+            "/.well-known/oauth-protected-resource" + urlsplit(self.oauth.resource).path,
+        )
+
     def owns(self, path: str) -> bool:
+        """``path``: as Shijhon routes it (a path prefix taken off)."""
         return (
-            path in ("/shijhon/mcp", self.metadata_path)
+            path == "/shijhon/mcp"
             or path.startswith("/shijhon/agents/")
             or path == "/shijhon/agents"
-            or path == "/.well-known/oauth-protected-resource" + urlsplit(self.oauth.resource).path
+            or self.well_known(path)
         )
 
     async def run(self) -> None:
@@ -385,6 +410,32 @@ class Agents:
                     form.get("password", ""),
                     str(client_address or "127.0.0.1"),
                 )
+                epoch = token_epoch(login.get("token"), login["id"])
+                try:
+                    # As at a dashboard sign-in: a lower token epoch than the account's
+                    # recorded one counts only when Navidrome still accepts this sign-in's
+                    # token (it was restored from a backup).
+                    restored = await restore_proof(
+                        self.service.repo.store,
+                        self.service.client.access,
+                        login["id"],
+                        epoch,
+                        str(login.get("token") or ""),
+                    )
+                except Superseded:
+                    raise RequestError(SUPERSEDED, 409) from None
+                except AccessUnavailable:
+                    raise RequestError(
+                        "Account access could not be verified. Try again later.", 503
+                    ) from None
+                ended = False
+
+                async def renewed(db: aiosqlite.Connection) -> None:
+                    # A password change since the account's previous sign-in ends its
+                    # dashboard sessions, as a dashboard sign-in would; agent grants stay.
+                    nonlocal ended
+                    ended = await signed_in_with(db, login["id"], epoch, restored=restored)
+
                 async with self.service.changes:
                     old = await self.service.repo.connection(login["id"])
                     values = {
@@ -392,11 +443,22 @@ class Agents:
                         "username": login["username"],
                         "token": SecretStr(login["subsonicToken"]),
                         "salt": SecretStr(login["subsonicSalt"]),
+                        "epoch": epoch,
                     }
                     connection = old.model_copy(update=values) if old else Connection(**values)
                     if not old:
                         connection = connection.model_copy(update={"use_shared_ai": True})
-                    await self.service.save_connection(connection)
+                    # Saved as the dashboard saves a sign-in: on Navidrome's own check of the
+                    # password and of the account's identity and library access (``login``),
+                    # with no Subsonic check of the new token, which Navidrome's limit on
+                    # failed logins may refuse for a while after a password change. The
+                    # settings kept are the account's own (no server AI is configured here).
+                    try:
+                        await self.service.repo.connect(connection, also=renewed)
+                    except Superseded:
+                        raise RequestError(SUPERSEDED, 409) from None
+                    if ended:
+                        log.info("agents: a password change ended the account's dashboard sessions")
                     async with self.oauth.store.transaction() as db:
                         changed = await db.execute(
                             "UPDATE agent_oauth_flows SET owner=?"

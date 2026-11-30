@@ -35,7 +35,7 @@ Neither of these has been tried yet.
    ```nix
    {
      inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-     inputs.shijhon.url = "github:Jasshl/shijhon/v0.10.0"; # a release tag
+     inputs.shijhon.url = "github:Jasshl/shijhon/v0.11.0"; # a release tag
 
      outputs = { nixpkgs, shijhon, ... }: {
        nixosConfigurations.yourhost = nixpkgs.lib.nixosSystem {
@@ -89,10 +89,11 @@ Neither of these has been tried yet.
    systemctl status navidrome shijhon-prepare shijhon-accounts shijhon shijhon-usage-export
    ```
 
-   `systemctl status` shows Shijhon as active a little before it answers, so if the
-   dashboard doesn't open yet, wait until `journalctl -u shijhon` says "Application startup
-   complete". The first start creates your account as an admin, and an account for Shijhon
-   itself, `shijhon`. One "Unsuccessful login" warning in Navidrome's log
+   Shijhon is active once it answers, also while Navidrome doesn't yet. Whether apps can use your library yet, and what to do
+   when they can't, `shijhon check --url http://127.0.0.1:4533` says (with
+   `config.services.shijhon.package` in `environment.systemPackages`; the
+   [health check](deployment.md#health-and-readiness) has the details). The first start
+   creates your account as an admin, and an account for Shijhon itself, `shijhon`. One "Unsuccessful login" warning in Navidrome's log
    (`journalctl -u navidrome`) is expected: it comes from the first try to sign in as
    `shijhon` before that account exists. If something needs fixing first, such as a wrong
    password, `journalctl -u shijhon-accounts` says what, and Shijhon doesn't start. After
@@ -198,8 +199,8 @@ A music folder that Navidrome's own NixOS module created can only be read by Nav
 
 The module takes over the `services.navidrome` you have and sets it up for Shijhon.
 Navidrome keeps its accounts, passwords, playlists, favorites and play counts, and your
-songs keep their IDs. If you added more than one library in Navidrome, Shijhon uses the
-first one.
+songs keep their IDs. If you added more than one library in Navidrome, Shijhon adds music
+to the first one, and each account keeps access to the other libraries it may read.
 
 If your Navidrome settings have no `MusicFolder`, your music is in
 `/var/lib/navidrome/music`, where Shijhon can't read it. Move it out first, with Navidrome
@@ -290,8 +291,8 @@ it can see them at a different path. If its library isn't the first one, set
 `settings.navidrome.library_id`. For the usage export
 ([what it is](deployment.md#the-usage-export)), also set `usageExport.enable = true`,
 `usageExport.navidromeDataDirectory` and `usageExport.user`. Without it, the cleanup
-doesn't run, and when an album is filled from another release, the earlier release's
-songs stay in the library.
+doesn't run, and the edition of an album whose songs were added cannot be changed, nor can
+such an album be left with only its own songs.
 
 Steps 4 and 5 then differ a little. There is no `navidrome` unit of Shijhon's, and
 `shijhon-usage-export` only with the usage export, so check with:
@@ -315,7 +316,7 @@ Shijhon updates its database at the first start, and an older version won't star
 updated one. Before it changes the database, that start writes a checked snapshot of it
 into `/var/lib/shijhon/snapshots`, as the [deployment guide](deployment.md#upgrades)
 describes, also for when the snapshot can't be written. `journalctl -u shijhon` then says
-why; make a backup with `shijhon backup` ([below](#backups)). Setting
+why; make a backup set ([below](#backups)). Setting
 `services.shijhon.settings.upgrade_snapshots = false` updates without a snapshot. With
 music imports, back up the imports folder before you switch.
 
@@ -332,7 +333,7 @@ sudo -u shijhon sh -c 'cd /var/lib/shijhon &&
 
 Restore what changed since with it, from the same time: Navidrome's data, the placeholder
 folder and, with music imports, the imports folder
-([in detail](reference/advanced-deployment.md#restoring-a-backup)). Only then switch to the
+([in detail](reference/advanced-deployment.md#restoring-a-snapshot)). Only then switch to the
 older tag, which starts Shijhon again. Work done since the update is lost.
 
 ### The Navidrome version
@@ -346,45 +347,101 @@ the version, so only the log warns.
 
 ## Backups
 
-`shijhon backup` copies Shijhon's database while Shijhon runs, and checks the copy. Add
-`config.services.shijhon.package` to `environment.systemPackages` to get the command, and
-run it as the service's user, which it needs
-([in detail](reference/advanced-deployment.md#backups-in-detail)):
-
-```sh
-sudo -u shijhon shijhon backup --database /var/lib/shijhon/shijhon.sqlite3
-```
-
-It writes a folder into `/var/lib/shijhon/backups` with the copy and a `README.txt`, and
-prints what it holds. Run this way, it holds neither your settings, which are in your NixOS
-configuration, nor the service account's password file. The database holds the settings
-saved on the dashboard, secrets included, so the folder is readable by the service's user
-only. Copy it somewhere safe and remove it from the state folder.
-
-For a set to restore together, stop Shijhon and save its state folder and the placeholder
-folder together, then start it again. This also keeps the password file the module created.
-With music imports, save the imports folder too. With `libraryWritable` and **Also fix files
-in your music folder** on, Shijhon changes the artist tags of files in your library and
-records in its state what undoes each change, so back up the library at the same time. The
-archive contains the settings saved on the dashboard, secrets included, so keep it private.
-
-```sh
-sudo systemctl stop shijhon
-sudo sh -c 'umask 077; tar -czf /root/shijhon-backup.tar.gz -C / var/lib/shijhon srv/music/_shijhon'
-sudo systemctl start shijhon
-```
-
-Navidrome can make its own backups:
+The backup job makes backup sets: Shijhon's database, Navidrome's database and the
+placeholder folder as they were at one moment, checked, with a manifest
+([what a set is](deployment.md#backups)). It is a unit of its own, `shijhon-backup`, run as
+its own account: it may read Shijhon's state, Navidrome's data and the placeholder folder,
+write only to its backup directory, and open Shijhon's backup channel, through which
+Shijhon pauses its library writes for the set's moment; it has no network. Shijhon never
+reads the sets or Navidrome's database. It is off until you turn it on; this makes a set
+every day and keeps the newest seven:
 
 ```nix
-services.navidrome.settings.Backup = {
-  Path = "/var/backup/navidrome";
-  Schedule = "30 0 * * *";
-  Count = 14;
+services.shijhon.backup = {
+  enable = true;
+  schedule = "daily";
+  keep = 7;
 };
 ```
 
-The other way is to save `/var/lib/navidrome` with Navidrome stopped.
+Sets go into `/var/backup/shijhon` (`backup.directory`), readable by the backup account
+alone: they hold the settings saved on the dashboard and Navidrome's secrets.
+`sudo systemctl start shijhon-backup` makes a set now, one that stays until you remove it;
+the timer starts `shijhon-backup-scheduled`, whose sets are the automatic ones, the newest
+`keep` of them kept. `journalctl -u shijhon-backup -u shijhon-backup-scheduled` says how
+they went, and the Diagnostics page shows the last result. The module refuses a backup
+directory inside the state folder, the library or Navidrome's data. Unchanged placeholder files are shared between sets as hard links, after both
+copies were read and found equal; shared files share damage too, so copy sets to another
+device. Your music, the service account's password file, and with music imports the
+imports folder, are not in a set.
+
+To practice a restore with a set, without touching the installation
+([what it does](deployment.md#practicing-a-restore)), with your Nixpkgs' Navidrome:
+
+```sh
+sudo -u shijhon-backup shijhon practice-restore \
+    /var/backup/shijhon/shijhon-backup-20261127T030000Z --navidrome "$(command -v navidrome)" \
+    --work /var/backup/shijhon
+```
+
+Add `config.services.shijhon.package` and `pkgs.navidrome` to `environment.systemPackages`
+to have both commands. It uses a scratch folder in `--work` and removes it at the end.
+
+To restore a set, follow these steps in order, going on only when the one before ended as
+it says. Use your own paths (`stateDirectory`, Navidrome's data folder, the library with
+its placeholder folder, `placeholderPath` when it is elsewhere) and users.
+
+1. Stop everything that reads or writes the stores, the backup job included:
+
+   ```sh
+   sudo systemctl stop shijhon-backup-scheduled.timer shijhon-backup shijhon-backup-scheduled \
+       shijhon shijhon-usage-export navidrome
+   ```
+
+2. Keep a copy of what is there now, to go back to if something goes wrong:
+
+   ```sh
+   sudo sh -ec 'umask 077; mkdir -p /root/shijhon-before-restore
+     cp -a /var/lib/shijhon /var/lib/navidrome /srv/music/_shijhon /root/shijhon-before-restore/' \
+     && echo kept
+   ```
+
+3. Put the set's three parts in place (each database beside its place first, then its
+   `-wal` and `-shm` removed and the copy renamed; the files keep their owners and times),
+   and compare them with the set:
+
+   ```sh
+   SET=/var/backup/shijhon/shijhon-backup-20261127T030000Z
+   sudo env SET="$SET" sh -ec '
+     test -f "$SET/manifest.json" && test -d "$SET/placeholders"
+     install -m 600 -o shijhon -g shijhon "$SET/shijhon.sqlite3" /var/lib/shijhon/restored.sqlite3
+     install -m 600 -o navidrome -g navidrome "$SET/navidrome.db" /var/lib/navidrome/restored.db
+     rm -f /var/lib/shijhon/shijhon.sqlite3-wal /var/lib/shijhon/shijhon.sqlite3-shm
+     rm -f /var/lib/navidrome/navidrome.db-wal /var/lib/navidrome/navidrome.db-shm
+     mv /var/lib/shijhon/restored.sqlite3 /var/lib/shijhon/shijhon.sqlite3
+     mv /var/lib/navidrome/restored.db /var/lib/navidrome/navidrome.db
+     find /srv/music/_shijhon -mindepth 1 -delete
+     cp -a "$SET/placeholders/." /srv/music/_shijhon/
+     chown -R shijhon:navidrome /srv/music/_shijhon && chmod -R u=rwX,go=rX /srv/music/_shijhon
+     cmp "$SET/shijhon.sqlite3" /var/lib/shijhon/shijhon.sqlite3
+     cmp "$SET/navidrome.db" /var/lib/navidrome/navidrome.db
+     diff -r "$SET/placeholders" /srv/music/_shijhon' && echo restored
+   ```
+
+   Go on only when it printed `restored`; otherwise start nothing, and run it again or put
+   back what step 2 kept.
+
+4. Put back what is not in a set: your NixOS configuration as it was then, if Shijhon's
+   settings changed since (the set's `shijhon.toml` shows them), and the service account's
+   password: the module's password file must hold the password that account has in the
+   restored Navidrome. With music imports, restore the imports folder from the same moment
+   into the existing folder ([imports and backups](deployment.md#imports-and-backups)).
+
+5. Start everything again:
+
+   ```sh
+   sudo systemctl start navidrome shijhon-usage-export shijhon shijhon-backup-scheduled.timer
+   ```
 
 ## More
 

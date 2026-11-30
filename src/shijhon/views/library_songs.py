@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 from urllib.parse import urlencode
 
@@ -88,6 +88,14 @@ def same_recording(track: CatalogTrack, song: dict[str, Any]) -> bool:
         return False
     known = isrcs(song)
     return not (track.isrc and known and track.isrc.upper() not in known)
+
+
+def _recording(track: CatalogTrack, songs: Sequence[dict[str, Any]]) -> str | None:
+    """The library's song among ``songs`` that is the catalog track's recording, if any."""
+    for song in songs:  # the same recording first, whatever its title's form
+        if track.isrc and track.isrc.upper() in isrcs(song):
+            return str(song["id"])
+    return next((str(song["id"]) for song in songs if same_recording(track, song)), None)
 
 
 def as_caller(call: RestCall, name: str, params: Iterable[tuple[str, str]]) -> RestCall:
@@ -205,9 +213,27 @@ class LibrarySongs:
             raise Unknown(failed[0])
         return found
 
-    async def _by_title(self, track: CatalogTrack) -> str | None:
+    async def titled(self, title: str, *, alone: bool = False) -> list[dict[str, Any]]:
+        """Navidrome's songs found by this title (the service account's search, as
+        ``native`` searches: with the other views' requests to Navidrome, a few at a time -
+        ``alone``: apart from them, at a limit of the caller's own). At most ``CANDIDATES``:
+        a full page may leave songs of that title out. :class:`NavidromeError` when it
+        fails."""
+        if self.navidrome is None:
+            return []
+        if alone:
+            return await self._titled(title)
+        async with self._few():
+            return await self._titled(title)
+
+    def note(self, track: CatalogTrack, title: str, songs: Sequence[dict[str, Any]]) -> None:
+        """What a search by ``title`` (``titled``) found, for a catalog song of that title:
+        which of them is its recording is remembered, as ``native`` would find it."""
+        if title == (core_title(track.title) or track.title):
+            self._remember(track.ref, _recording(track, songs))
+
+    async def _titled(self, title: str) -> list[dict[str, Any]]:
         assert self.navidrome is not None
-        title = core_title(track.title) or track.title
         self.searches += 1
         answer = await self.navidrome.subsonic(
             "search3",
@@ -219,11 +245,11 @@ class LibrarySongs:
             ],
         )
         songs = (answer.get("searchResult3") or {}).get("song") or []
-        songs = [song for song in songs if isinstance(song, dict) and song.get("id")]
-        for song in songs:  # the same recording first, whatever its title's form
-            if track.isrc and track.isrc.upper() in isrcs(song):
-                return str(song["id"])
-        return next((str(song["id"]) for song in songs if same_recording(track, song)), None)
+        return [song for song in songs if isinstance(song, dict) and song.get("id")]
+
+    async def _by_title(self, track: CatalogTrack) -> str | None:
+        assert self.navidrome is not None
+        return _recording(track, await self._titled(core_title(track.title) or track.title))
 
     def _remember(self, ref: CatalogRef, song: str | None) -> None:
         now = self.clock()

@@ -2,6 +2,10 @@
 # file, the configuration in config/ and the accounts. For a Navidrome you already run,
 # compose.existing-navidrome.yaml goes with this file (docs/deployment.md).
 #
+# Shijhon's image is the one published for this release, pulled from the GitHub container
+# registry. To build it from this checkout instead (with catalog adapters, or from a
+# checkout that is not a release's), add compose.build.yaml to COMPOSE_FILE in .env.
+#
 # The databases and caches are kept in Docker volumes. To keep one in a folder instead, give
 # the folder's absolute path in .env: NAVIDROME_DATA, SHIJHON_DATA, USAGE_EXPORT_DATA. On
 # Docker Desktop keep the volumes: databases in a folder shared from macOS or Windows can be
@@ -33,7 +37,7 @@ services:
       - /bin/sh
       - -c
       - |
-        for folder in /data /shijhon-data /usage; do
+        for folder in /data /shijhon-data /usage /backups; do
           if [ "$$(stat -c %u:%g "$$folder")" != "${PUID:-1000}:${PGID:-1000}" ] &&
               [ -z "$$(ls -A "$$folder")" ]; then
             chown "${PUID:-1000}:${PGID:-1000}" "$$folder" || exit 1
@@ -43,6 +47,7 @@ services:
       - ${NAVIDROME_DATA:-navidrome-data}:/data
       - ${SHIJHON_DATA:-shijhon-data}:/shijhon-data
       - ${USAGE_EXPORT_DATA:-usage-export}:/usage
+      - ${BACKUP_DATA:-backups}:/backups
 
   navidrome:
     <<: *hardening
@@ -56,6 +61,10 @@ services:
       # Navidrome takes the client's address from Shijhon. Trust only Shijhon's fixed
       # address, written as a network ("/32"), without spaces.
       ND_EXTAUTH_TRUSTEDSOURCES: ${SHIJHON_NETWORK:-172.30.99}.10/32
+      # Under a path of your address (docs/deployment.md, "Under a path of your address"):
+      # SHIJHON_PATH_PREFIX=/music in .env puts Navidrome under it; the configuration
+      # names the same path for Shijhon ([server] path_prefix) and in [navidrome] url.
+      ND_BASEURL: ${SHIJHON_PATH_PREFIX:-}
     depends_on:
       data-owner: {condition: service_completed_successfully}
     volumes:
@@ -64,14 +73,9 @@ services:
 
   shijhon:
     <<: *hardening
-    build:
-      context: ..
-      args:
-        # Catalog adapters to install into the image (docs/catalogs.md):
-        # SHIJHON_ADAPTERS in .env, then build again: docker compose up -d --build
-        ADAPTERS: ${SHIJHON_ADAPTERS:-}
-    # Named for the Compose project, so that each installation on this machine has its own.
-    image: ${COMPOSE_PROJECT_NAME:-shijhon}:local
+    # The image of this release (the version in pyproject.toml); compose.build.yaml builds
+    # one from the checkout in its place.
+    image: &shijhon-image ghcr.io/jasshl/shijhon:0.11.0
     user: "${PUID:-1000}:${PGID:-1000}"
     read_only: true
     tmpfs: [/tmp]
@@ -80,6 +84,16 @@ services:
       navidrome: {condition: service_started}
     # Time for a library write under way to finish before Docker kills the process.
     stop_grace_period: 30s
+    # Healthy once apps can use the library: Shijhon's /health answers 200 (docs/deployment.md,
+    # "Health and readiness"). A first start reads the library first: a large one can take
+    # minutes, so failures count only after start_period.
+    healthcheck:
+      # (The address comes from the configuration, as shijhon check's: health.probe_url.)
+      test: ["CMD", "python", "-m", "shijhon.health", "--config", "/config/shijhon.toml"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10m
     networks:
       default:
         ipv4_address: ${SHIJHON_NETWORK:-172.30.99}.10  # the address Navidrome trusts
@@ -105,9 +119,8 @@ services:
   # export").
   usage-export:
     <<: *hardening
-    # The image the shijhon service builds.
-    image: ${COMPOSE_PROJECT_NAME:-shijhon}:local
-    pull_policy: never
+    # Shijhon's image.
+    image: *shijhon-image
     user: "${PUID:-1000}:${PGID:-1000}"
     read_only: true
     tmpfs: [/tmp]
@@ -120,6 +133,34 @@ services:
     volumes:
       - ${NAVIDROME_DATA:-navidrome-data}:/navidrome-data:ro
       - ${USAGE_EXPORT_DATA:-usage-export}:/usage
+
+  # The backup job (docs/deployment.md, "Backups"): backup sets of Shijhon's database,
+  # Navidrome's database and the placeholder folder, as of one moment. Not started unless
+  # COMPOSE_PROFILES in .env names "backup": then a set every BACKUP_EVERY_HOURS (24) hours,
+  # the newest BACKUP_KEEP (7) kept. `docker compose run --rm backup` with the backup
+  # command makes one now. It reads Shijhon's and Navidrome's data and the placeholder
+  # folder (read-only), writes only its own volume, and has no network; Shijhon's service
+  # never sees that volume, and only pauses its library writes for the job (backup.sock in
+  # Shijhon's data).
+  backup:
+    <<: *hardening
+    image: *shijhon-image
+    profiles: [backup]
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    tmpfs: [/tmp]
+    network_mode: none
+    depends_on:
+      data-owner: {condition: service_completed_successfully}
+    command: ["--config", "/config/shijhon.toml", "backup",
+              "--navidrome-db", "/navidrome-data/navidrome.db", "--to", "/backups",
+              "--every-hours", "${BACKUP_EVERY_HOURS:-24}", "--keep", "${BACKUP_KEEP:-7}"]
+    volumes:
+      - ./config:/config:ro
+      - ${SHIJHON_DATA:-shijhon-data}:/data:ro
+      - ${NAVIDROME_DATA:-navidrome-data}:/navidrome-data:ro
+      - ${MUSIC_DIR:?set MUSIC_DIR}/_shijhon:/music/_shijhon:ro
+      - ${BACKUP_DATA:-backups}:/backups
 
 # A fixed range, so that Navidrome knows Shijhon's address (.10). SHIJHON_NETWORK in .env
 # gives its first three numbers when 172.30.99 is taken on this machine; setup.sh picks a
@@ -135,3 +176,4 @@ volumes:
   navidrome-data:
   shijhon-data:
   usage-export:
+  backups:

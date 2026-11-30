@@ -41,11 +41,12 @@ from typing import TYPE_CHECKING, Any, Protocol
 import anyio
 import anyio.abc
 
+from shijhon.locks import fenced
 from shijhon.music_imports.model import ImportError
 from shijhon.quality import Minimum, Quality
 
 if TYPE_CHECKING:
-    from shijhon.music_imports.service import MusicImports
+    from shijhon.music_imports.intake import Intake
 
 log = logging.getLogger(__name__)
 
@@ -69,7 +70,7 @@ class Upgrades:
     """Upgrades of imported songs (module docstring), under the import service's worker
     lock: never beside a publication, a removal or another upgrade."""
 
-    def __init__(self, imports: MusicImports) -> None:
+    def __init__(self, imports: Intake) -> None:
         self.imports = imports
 
     async def own_import(self, user_id: str, song_id: str) -> dict[str, Any] | None:
@@ -104,7 +105,8 @@ class Upgrades:
             item = await self.own_import(user_id, song_id)
             if item is None:
                 return "not the person's own imported song"
-            async with imports._locks.hold(item["job_id"]):
+            async with imports._locks.hold(item["job_id"]), fenced(imports.fence):
+                # (A file replaced, scanned and recorded: inside the backup fence.)
                 await self.recover()
                 item = await self.own_import(user_id, song_id)
                 if item is None:
@@ -315,6 +317,10 @@ class Upgrades:
         """Roll back every upgrade a stop interrupted (its intent is still recorded), each
         on its own: one that cannot finish yet (its owner's native read is not at hand,
         say) waits for a later turn. Returns how many were put right."""
+        async with fenced(self.imports.fence):
+            return await self._recover()
+
+    async def _recover(self) -> int:
         rows = await self.imports.store.fetchall(
             "SELECT i.*,j.owner_id FROM music_import_items i"
             " JOIN music_import_jobs j ON j.id=i.job_id WHERE i.upgrade<>''"

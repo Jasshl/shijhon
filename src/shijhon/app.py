@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 import traceback
@@ -10,7 +11,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import aiosqlite
 import anyio
@@ -19,11 +20,13 @@ import anyio.to_thread
 
 from shijhon.access import AccessService, Principal
 from shijhon.agents.app import Agents
+from shijhon.agents.library import LibraryAdditions
 from shijhon.artist_lists.files import LibraryFiles
 from shijhon.artist_lists.repair import ArtistLists
 from shijhon.artist_lists.sources import Sources
 from shijhon.artist_pictures import ArtistPictures
 from shijhon.audiomuse import AudioMuse, AudioMuseClient
+from shijhon.backups.control import Control
 from shijhon.catalog.addon import AddonCatalog, AddonCatalogs
 from shijhon.catalog.artwork import ArtworkCache, ArtworkIndex
 from shijhon.catalog.base import Catalog
@@ -45,8 +48,9 @@ from shijhon.collection.service import Collection
 from shijhon.collection.visibility import Visibility
 from shijhon.collection.written import Written
 from shijhon.config import Settings
-from shijhon.dashboard.app import PATH as DASHBOARD_PATH
-from shijhon.dashboard.app import Dashboard, printable
+from shijhon.dashboard.app import Dashboard
+from shijhon.dashboard.core import PATH as DASHBOARD_PATH
+from shijhon.dashboard.core import printable
 from shijhon.dashboard.live import addon_limits, ahead_wait
 from shijhon.dashboard.saved import (
     CONFIGURATION,
@@ -62,7 +66,8 @@ from shijhon.dashboard.saved import (
 from shijhon.dashboard.sections import NAMING, fields_of, rename_writes
 from shijhon.delivery.ahead import AheadGate
 from shijhon.delivery.bulk import BulkAcquisition
-from shijhon.delivery.dash import Dash, ffmpeg_path
+from shijhon.delivery.converting import Conversions
+from shijhon.delivery.dash import Dash, ffmpeg_path, ffprobe_path
 from shijhon.delivery.download_first import DownloadFirst
 from shijhon.delivery.expiry import DeliveredAudio
 from shijhon.delivery.intercept import Interceptor
@@ -70,17 +75,19 @@ from shijhon.delivery.lengths import OnePiece
 from shijhon.delivery.limits import UserLimits
 from shijhon.delivery.listening import Listening
 from shijhon.delivery.netpolicy import Reach, Resolver, system_resolver
-from shijhon.delivery.playback import Deliverer, PlaybackSettings
+from shijhon.delivery.playback import Deliverer
+from shijhon.delivery.plays import PlaybackSettings
 from shijhon.delivery.quality_gate import Minimums, QualityGate
 from shijhon.delivery.retain import Retention
 from shijhon.delivery.sources import SourceRegistry
 from shijhon.delivery.warm import WarmAhead
 from shijhon.downloads import Preparation
-from shijhon.fill.fills import FillPolicy, Fills
+from shijhon.fill.fills import Fills
 from shijhon.fill.library_pass import LibraryPass
 from shijhon.fill.refresh import Refresh
 from shijhon.fill.replacements import Replacements, first_reply
 from shijhon.fill.track_lists import TrackLists
+from shijhon.health import Report, health_path
 from shijhon.matching.matcher import Matcher
 from shijhon.music_imports import AssetResolver, ImportError, ImportLimits, MusicImports
 from shijhon.music_imports.catalog_audio import CatalogSongAudio
@@ -105,11 +112,14 @@ from shijhon.playlists.model import PlaylistError, UpstreamUnavailable
 from shijhon.playlists.service import Playlists
 from shijhon.playlists.similar import Similarity
 from shijhon.proxy.app import Handler, ProxyApp
+from shijhon.proxy.apps import ConnectedApps
 from shijhon.proxy.auth import CredentialChecker
 from shijhon.proxy.forwarding import Forwarding, learn_user_header
 from shijhon.proxy.params import RestCall
+from shijhon.proxy.prefix import mounted, outside_prefix, under_prefix
 from shijhon.proxy.upstream import Receive, Scope, Send, Upstream
 from shijhon.quality import Minimum
+from shijhon.readiness import Readiness
 from shijhon.store import Store, skipped
 from shijhon.store.writer import WriterLock
 from shijhon.views.additions import CatalogAdditions
@@ -118,13 +128,15 @@ from shijhon.views.catalog_ids import CatalogIds
 from shijhon.views.collection_requests import CollectionRequests, CollectionRestorer
 from shijhon.views.commits import COMMITS, Commits
 from shijhon.views.complete import LISTS, CompleteAlbums
+from shijhon.views.complete import VIEWS as ALBUM_VIEWS
 from shijhon.views.covers import CoverPrefetch, CoverSizes
 from shijhon.views.discographies import Discographies
 from shijhon.views.library_artists import LibraryArtists
 from shijhon.views.native_collection_requests import NativeCollectionRequests
-from shijhon.views.newest import METHOD as NEWEST
+from shijhon.views.newest import METHODS as NEWEST
 from shijhon.views.newest import NewestReleases
-from shijhon.views.radio import CallerKeys, CatalogRadio
+from shijhon.views.now_playing import NowPlaying
+from shijhon.views.radio import CallerKeys, Radio
 from shijhon.views.real_audio import RealAudio, RealAudioAccounts
 from shijhon.views.removed import RemovedViews
 from shijhon.views.reports import REPORTS, Reports
@@ -136,6 +148,7 @@ log = logging.getLogger(__name__)
 CLOSE_SECONDS = 10.0  # the longest the shutdown waits for one thing it closes
 RESTART_AFTER = 0.5  # seconds after "Restart Shijhon": its answer reaches the browser first
 RESTART_WRITE_WAIT = 30.0  # ... and the longest it waits for a library write under way
+HEALTH_WAIT = 6.0  # /health waits this long for the check (its own deadline is 5 s)
 REPORT_SECONDS = 60.0  # a failing kind of background work is an error in the log this often
 
 
@@ -176,10 +189,13 @@ class Services:
     artist_pictures: ArtistPictures | None = None  # pictures for artists without one
     artist_lists: ArtistLists | None = None  # each artist of files naming several in one text
     notices: Notices | None = None  # notifications of states that need a person
+    backups: Control | None = None  # the backup job's channel: a pause, its outcome
     new_releases: NewReleases | None = None  # new releases of the artists accounts follow
-    radio: CatalogRadio | None = None  # similar songs and artists of catalog items
+    radio: Radio | None = None  # similar songs and artists
     listenbrainz: ListenBrainz | None = None  # songs and artists listened together
     daily_cap: DailyCap | None = None  # how many releases an account may add in a day
+    # Catalog releases added to accounts' libraries on request (agents, Collection).
+    library_additions: LibraryAdditions | None = None
 
 
 class ShijhonApp:
@@ -216,14 +232,26 @@ class ShijhonApp:
             settings.server.reverse_proxy_user_header,
             user_auth=settings.server.reverse_proxy_auth,
         )
+        # The path Shijhon is reached under at its public address ([server] path_prefix):
+        # taken off every request where it comes in (``__call__``), so that everything
+        # behind works on the same paths as at the root.
+        self.prefix = settings.server.path_prefix
         self.proxy = ProxyApp(
             self.upstream,
             self.checker,
             max_parsed_body=settings.server.max_parsed_body_bytes,
             handlers=handlers,
             forwarding=self.forwarding,
+            prefix=self.prefix,
+            navidrome_prefix=urlsplit(settings.navidrome.url).path,
         )
+        # The apps seen in requests, for Diagnostics (it only informs: no answer depends on
+        # it).
+        self.apps = ConnectedApps()
+        self.proxy.apps = self.apps
         self.services: Services | None = None
+        # Whether apps can use the library (``/health``, Diagnostics); set by startup.
+        self.readiness: Readiness | None = None
         self.agents: Agents | None = None
         self.dashboard: Dashboard = Dashboard(self, resolver=resolver)
         if settings.server.dashboard:
@@ -247,8 +275,8 @@ class ShijhonApp:
 
     async def startup(self) -> None:
         self.loop = asyncio.get_running_loop()  # lets tests and tools schedule work on it
-        # One process writes the library: a second service on this state, or
-        # `shijhon fills-undo --apply` while this one runs, is refused. Before anything
+        # One process writes the library: a second service on this state is refused, as is
+        # a command that writes it while this one runs. Before anything
         # else is opened - and without the lock, nothing is: a state folder that cannot
         # hold one fails the start (AlreadyRunning and OSError alike).
         writer = WriterLock(self.configured.database_path)
@@ -350,10 +378,12 @@ class ShijhonApp:
         replacements = Replacements(store, engine, navidrome, spawn=self.try_spawn)
         await replacements.load()
         checks = StartupChecks(navidrome, engine, store, writes)
+        checks.fence = engine.pause
         self.spawn(checks.run)
         self.spawn(checks.keep_repairing)
         self.forwarding.learning()  # requests wait for it (briefly)
-        if not self.try_spawn(lambda: learn_user_header(self.forwarding, navidrome)):
+        header = partial(learn_user_header, self.forwarding, navidrome, public_prefix=self.prefix)
+        if not self.try_spawn(header):
             self.forwarding.learned()
         # Notifications of states that need a person: the states kept from before are read
         # first, so that nothing found from here on is sent again.
@@ -451,7 +481,7 @@ class ShijhonApp:
         # A request waits for a replacement as long as one for audio may wait
         # ([delivery] max_wait_seconds, as it is now).
         replacements.waits = lambda: deliverer.settings.max_wait_seconds
-        # DASH links: joined into files (in a folder of their own; what a stop left there
+        # DASH and HLS links: joined into files (in a folder of their own; what a stop left there
         # goes, before any request).
         dash = Dash(
             settings.state_dir / "dash",
@@ -463,16 +493,22 @@ class ShijhonApp:
         dash.joins_at_once = delivery.dash_joins_at_once
         if await anyio.to_thread.run_sync(dash.clear):
             log.info("startup: joined DASH audio from before removed")
-        if not delivery.dash:
-            deliverer.dash_off = "turned off in the settings"
-        elif (ffmpeg := ffmpeg_path()) is None:
+        if (ffmpeg := ffmpeg_path()) is None:
             deliverer.dash_off = "ffmpeg was not found"
             log.warning(
-                "DASH links of add-ons are not played: ffmpeg was not found on the PATH"
+                "DASH and HLS links of add-ons are not played: ffmpeg was not found on the PATH"
                 " (direct links are not affected)"
             )
         else:
             dash.ffmpeg = ffmpeg
+            dash.ffprobe = ffprobe_path(ffmpeg) or ""
+            if not dash.ffprobe:
+                log.warning(
+                    "HLS links of add-ons are not played: ffprobe was not found beside ffmpeg"
+                    " or on the PATH (DASH and direct links are not affected)"
+                )
+            if not delivery.dash:  # (DASH manifests only: HLS playlists are joined still)
+                dash.dash_off = "turned off in the settings"
             deliverer.dash = dash
         # The fallbacks' order by measurement, kept across restarts.
         await sources.load_attempts(deliverer.clock)
@@ -522,6 +558,16 @@ class ShijhonApp:
         retention.spawn = self.try_spawn
         retention.reads_on = sources.allows_downloads
         deliverer.retention = retention
+
+        def silent_size(relative: str) -> int | None:
+            """A silent placeholder's size (a FLAC file served in final form avoids it)."""
+            try:
+                return engine.layout.absolute(relative).stat().st_size
+            except OSError:
+                return None
+
+        deliverer.silent_size = silent_size
+        retention.exact = deliverer.kept_exactly
         dash.completed = retention.dash_completed
         self.spawn(retention.run)
         self.spawn(expiry.run)
@@ -569,6 +615,7 @@ class ShijhonApp:
             enabled=settings.catalog.artist_pictures,
             stopping=self._stopping,
         )
+        pictures.fence = engine.pause  # (an upload and its record span both databases)
         self.spawn(pictures.run)
         listening = Listening(memory_seconds=delivery.prefetch_memory_seconds)
 
@@ -614,9 +661,14 @@ class ShijhonApp:
             recordings=recordings,
             limits=limits,
             quality=quality,
+            conversions=Conversions(navidrome, limit=delivery.stream_conversions),
         )
         self.proxy.handlers.update(interceptor.handlers())
         self.proxy.path_interceptors["/share/"] = interceptor.share
+        # A play from the add-ons as it is, in "now playing" (placeholders only).
+        self.proxy.handlers["getNowPlaying"] = NowPlaying(store, self.upstream, interceptor).wrap(
+            self.proxy.handlers.get("getNowPlaying")
+        )
         library_artists = LibraryArtists(
             navidrome, library_id=settings.navidrome.library_id, spawn=self.spawn
         )
@@ -676,7 +728,9 @@ class ShijhonApp:
         self.proxy.fallback = catalog_ids.handle
         search = settings.search
         discographies = Discographies(
-            store, max_age_seconds=search.discography_max_age_days * 86400
+            store,
+            max_age_seconds=search.discography_max_age_days * 86400,
+            radio_max_age_seconds=search.radio_max_age_days * 86400,
         )
         additions = CatalogAdditions(
             catalog,
@@ -722,21 +776,26 @@ class ShijhonApp:
         )
         additions.prefetch = prefetch
         self.proxy.handlers.update(
-            additions.handlers(get_artist=virtual["getArtist"], ids=catalog_ids.handle)
+            additions.handlers(
+                get_artist=virtual["getArtist"],
+                ids=catalog_ids.handle,
+                get_directory=virtual["getMusicDirectory"],
+            )
         )
         # The newest albums of an account that follows artists begin with their new
         # releases (before the lists' complete counts below, which wrap it).
         newest = NewestReleases(additions, AccessService(navidrome), self.upstream)
-        if catalog is not None:
-            self.proxy.handlers[NEWEST] = newest.wrap(
-                self.proxy.handlers.get(NEWEST, self.proxy.fallback)
+        for method in NEWEST if catalog is not None else ():
+            self.proxy.handlers[method] = newest.wrap(
+                self.proxy.handlers.get(method, self.proxy.fallback)
             )
-        # Radio from catalog items: their similar songs and artists, from Last.fm (once
-        # playlists are there, below).
-        radio = CatalogRadio(
+        # Radio from library and catalog items: their similar songs and artists, from
+        # Last.fm and ListenBrainz (once playlists are there, below).
+        radio = Radio(
             catalog,
             additions,
             enabled=search.radio,
+            varied=search.radio_varied_picks,
             native=catalog_ids.native,
             shown=shown,
             # A client asking for many lists has the artist pages' sync settings, counted
@@ -747,6 +806,8 @@ class ShijhonApp:
         )
         self.proxy.handlers.update(radio.handlers(ids=catalog_ids.handle))
         views.similar = radio.similar_artists
+        for method in ("getArtistInfo", "getArtistInfo2"):  # ... and a library artist's
+            self.proxy.handlers[method] = radio.artist_info(self.proxy.handlers.get(method))
         fills: Fills | None = None
         library_pass: LibraryPass | None = None
         background: PacedCatalog | None = None  # (the catalog at the background pace)
@@ -763,14 +824,13 @@ class ShijhonApp:
                 spawn=self.spawn,
                 syncs=Bursts(fill.sync_albums, fill.sync_seconds),
                 pause_seconds=fill.background_pause_seconds,
-                policy=FillPolicy(fill.auto_min_songs, fill.auto_min_share),
-                auto_pick=fill.auto_pick,
                 replacements=replacements,
             )
             self.spawn(replacements.run)
             # Owned albums shown complete from their first view, filled on first use.
             albums = CompleteAlbums(fills, self.upstream, library_artists=library_artists)
-            self.proxy.handlers["getAlbum"] = albums.wrap(self.proxy.handlers.get("getAlbum"))
+            for method in ALBUM_VIEWS:  # (the album's page, and its directory)
+                self.proxy.handlers[method] = albums.wrap(self.proxy.handlers.get(method))
             for method in LISTS if fill.complete_lists else ():  # ... also in lists
                 listed = self.proxy.handlers.get(method, self.proxy.fallback)
                 self.proxy.handlers[method] = albums.wrap_list(method, listed)
@@ -779,8 +839,11 @@ class ShijhonApp:
             views.album_of = navidrome.album
             additions.exposed = fills.exposed
             additions.unsettled = fills.unsettled
-            # The pass has a small cache of its own: its thousands of lookups must not push
-            # listeners' answers out of the shared one.
+            additions.excluded = fills.excluded
+            additions.completing = fills.completing
+            additions.not_completed = fills.not_completed
+            # The background check has a small cache of its own: its thousands of lookups
+            # must not push listeners' answers out of the shared one.
             own = CachedCatalog(
                 catalog.inner, ttl=settings.catalog.cache_seconds, maxsize=64, remember=0
             )
@@ -789,7 +852,6 @@ class ShijhonApp:
                 fills,
                 navidrome,
                 Matcher(background, twins=twins),
-                mode=fill.library_pass,  # a dry run: nothing fills automatically
                 start_seconds=fill.pass_start_seconds,
                 interval_seconds=fill.pass_interval_hours * 3600,
                 pause_seconds=fill.background_pause_seconds,
@@ -842,7 +904,10 @@ class ShijhonApp:
         interceptor.use_old_id = old_ids.use  # a stream that needs converting
         for method in COMMITS:
             self.proxy.handlers[method] = commits.wrap(method, self.proxy.handlers.get(method))
-        reports = Reports(store, listening, enabled=lambda: deliverer.settings.warm_ahead_depth > 0)
+        reports = Reports(
+            store, listening, enabled=lambda: deliverer.settings.warm_ahead_depth > 0,
+            heard=interceptor.note_report,
+        )  # fmt: skip
         for method in REPORTS:
             self.proxy.handlers[method] = reports.wrap(method, self.proxy.handlers.get(method))
         removed = RemovedViews(engine, self.upstream, views=views, artwork=artwork)
@@ -872,6 +937,11 @@ class ShijhonApp:
         self.services.daily_cap = engine.daily_cap
         self.services.artist_pictures = pictures
         self.services.notices = notices
+        # The backup job's channel: it pauses every write that spans the placeholder
+        # folder and the two databases (``engine.pause``, the fence of the others).
+        backups = Control(self.configured.state_dir, engine.pause)
+        self.services.backups = backups
+        self.spawn(backups.run)
         # Imports also ask the catalogs of the add-ons, as the Add-ons page has them now.
         addon_catalogs = AddonCatalogs(
             sources,
@@ -885,6 +955,7 @@ class ShijhonApp:
         playlists = Playlists(
             store, navidrome, catalog, commits, settings.playlists, addons=addon_catalogs
         )
+        playlists.fence = engine.pause  # (a publication spans both databases)
         self.services.playlists = playlists
         self._opened.append(playlists.aclose)
         # ListenBrainz's songs and artists listened together, for everyone: radio, discovery
@@ -1001,6 +1072,7 @@ class ShijhonApp:
                 )
                 log.warning("music imports unavailable: check the dedicated mount and permissions")
             else:
+                imports.fence = engine.pause
                 self.services.music_imports = imports
                 self.spawn(imports.run)
                 interceptor.upgrade_after = AfterPlay(
@@ -1030,7 +1102,7 @@ class ShijhonApp:
         # text is exactly those names (library files, imports' files; placeholders: the
         # credit repair, which asks the add-on catalogs too while the setting is on).
         # (The catalog is asked by ISRC and search too: as background work, sharing the
-        # library pass's pace, so that together they keep to it. The catalogs asked for
+        # background check's pace, so that together they keep to it. The catalogs asked for
         # artist lists only each have that pace of their own.)
         if background is None and catalog is not None:
             background = PacedCatalog(catalog, settings.fill.pass_requests_per_second)
@@ -1102,6 +1174,7 @@ class ShijhonApp:
             )
             if imported is not None:
                 imported.lists = lists.imports
+            lists.fence = engine.pause
             self.services.artist_lists = lists
             repair.lists = lists_sources
             repair.lookups = lists.lookups
@@ -1150,6 +1223,7 @@ class ShijhonApp:
             artist_participations=settings.navidrome.artist_participations,
             complete_albums=settings.fill.complete_lists,
         )
+        visibility.dashboard = self.dashboard.path
         # Songs Shijhon wrote since the last full refresh join the library index from apps'
         # own requests, within a minute (a full refresh comes at most every five).
         written = Written(
@@ -1182,6 +1256,21 @@ class ShijhonApp:
 
         NativeVisibility(visibility, verified=native_verified, service=True).attach(self.proxy)
         self.spawn(source_refresh.run)
+
+        async def library_usable() -> bool:
+            """The library's snapshot is complete, and so are its facts in the query index
+            (written after the snapshot: until then lists answer "indexing")."""
+            return await collection.prepared(library_id) and await query_index.usable(library_id)
+
+        self.readiness = Readiness(
+            navidrome,
+            writes,
+            prepared=library_usable,
+            problem=lambda: source_refresh.problem,
+            settled=lambda: self.forwarding.is_settled,
+            optional=self.dashboard.capabilities,
+            spawn=self.try_spawn,
+        )
         NativeCollectionRequests(collection_requests, caller_library).attach(self.proxy)
         self.proxy.music_gate = MusicGate(access, settings.navidrome.library_id)
         # Accounts that get real audio only (an analyzer's): last, around every handler.
@@ -1203,14 +1292,20 @@ class ShijhonApp:
         self.services.downloads = downloads
         self._opened.append(downloads.aclose)
         self.dashboard.attach(store, settings, problems)
+        # Catalog releases added to accounts' libraries on request: an agent's, or the
+        # account's own on the Collection page.
+        library_additions = LibraryAdditions(
+            playlists, self.services.additions, self.services.collection_requests
+        )
+        self.services.library_additions = library_additions
         if settings.agents.public_url:
-            self.agents = Agents(self, playlists, settings.agents.public_url)
+            # (At the public path: the issuer and the MCP resource are under it.)
+            self.agents = Agents(self, playlists, settings.agents.public_url + self.prefix)
             if self.try_spawn(self.agents.run):
                 with anyio.fail_after(10):
                     await self.agents.ready.wait()
-            # What agents were asked to add to their accounts' libraries, also what a
-            # restart left unfinished.
-            self.spawn(self.agents.additions.run)
+        # What was asked to be added, also what a restart left unfinished.
+        self.spawn(library_additions.run)
         self.spawn(playlists.run)
         self.spawn(downloads.run)
         self.spawn(collection.run)
@@ -1264,10 +1359,56 @@ class ShijhonApp:
         if scope["type"] == "lifespan":
             await self._lifespan(receive, send)
             return
+        if self.prefix and scope["type"] in ("http", "websocket"):
+            # Two paths the OAuth standards put at the root of the host name the prefix
+            # after their own beginning: they come as they are.
+            if self.agents and scope["type"] == "http" and self.agents.well_known(scope["path"]):
+                await self.agents(scope, receive, send)
+                return
+            inner = under_prefix(self.prefix, scope)
+            if inner is None:
+                await outside_prefix(self.prefix, scope, send)
+                return
+            scope = inner
+        if scope["type"] == "http" and scope["path"] == health_path(self.configured.server):
+            await self._health(scope, send)
+            return
         if self.agents and scope["type"] == "http" and self.agents.owns(scope["path"]):
-            await self.agents(scope, receive, send)
+            await self.agents(mounted(scope, self.forwarding.from_proxy), receive, send)
             return
         await self.proxy(scope, receive, send)
+
+    async def _health(self, scope: Scope, send: Send) -> None:
+        """``/health``: whether apps can use the library, for Docker's health check, uptime
+        monitors and reverse proxies. No sign-in; coarse states only (``Report.health``), no
+        addresses, names or versions. 200 when apps can use the library, else 503; not in
+        the access log (a monitor would fill it)."""
+        head = scope["method"] == "HEAD"
+        answer: dict[str, Any]
+        if scope["method"] not in ("GET", "HEAD"):
+            status, answer = 405, {"status": "method not allowed"}
+        elif self.readiness is None:  # (startup is not done)
+            status, answer = 503, {"status": "starting", "serving": True}
+        else:
+            # (The check has its own deadline; this one holds whatever happens in it, and
+            # a failure is still Shijhon's recognized "not ready".)
+            report = Report.unknown()
+            try:
+                with anyio.move_on_after(HEALTH_WAIT):
+                    report = await self.readiness.check()
+            except Exception as exc:
+                log.warning("/health: the readiness check failed: %s", type(exc).__name__)
+            status, answer = (200 if report.ready else 503), report.health()
+        body = json.dumps(answer).encode()
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+            (b"cache-control", b"no-store"),
+        ]
+        if status == 405:
+            headers.append((b"allow", b"GET, HEAD"))
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": b"" if head else body})
 
     @property
     def can_restart(self) -> bool:
@@ -1367,7 +1508,7 @@ class ShijhonApp:
     async def _contained(self, work: Callable[[], Coroutine[Any, Any, None]]) -> None:
         """One piece of background work: an exception ends it alone (logged by its type
         only: messages may carry an add-on's link; an error line a minute at most for each
-        kind of work), never the app's other background work - the library pass, the
+        kind of work), never the app's other background work - the background check, the
         cleanup, expiry, fills, warm-ahead, cover prefetch. What it adds to the library
         is the installation's own work unless it says whose it is: never the person's whose
         request started it (the daily cap on adding)."""
@@ -1386,6 +1527,11 @@ class ShijhonApp:
             # Where, for a debug log: the frames only - never the exception's message.
             where = "".join(traceback.format_tb(exc.__traceback__))
             log.debug("background work %s failed at:\n%s", name, where)
+
+
+async def _navidrome_version(navidrome: NavidromeService) -> str:
+    pong = await navidrome.subsonic("ping")
+    return str(pong.get("serverVersion") or "").split(" ")[0]
 
 
 async def account_name(navidrome: NavidromeService, user_id: str) -> str | None:

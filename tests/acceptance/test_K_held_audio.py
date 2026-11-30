@@ -148,7 +148,7 @@ def test_a_song_loaded_ahead_is_read_on_while_the_app_waits(
     file meanwhile, the add-on's answer is over, and the app still gets every byte, in
     order. Not kept in the library while the setting is off."""
     song_id, fake = song(world, a, "held-ahead", chunk_delay=0.001)
-    data = fake.audio.read_bytes()
+    data = world.final_form(song_id, fake.audio)
     paused = Paused(world, song_id)
     wait_for(lambda: held(world, song_id) == [(0, len(data))])
     assert len(a.requests("audio")) == 1
@@ -164,7 +164,7 @@ def test_a_song_read_on_in_full_is_kept_while_songs_are_kept(
     assert retention is not None
     retention.enabled = True
     song_id, fake = song(world, a, "held-kept")
-    data = fake.audio.read_bytes()
+    data = world.final_form(song_id, fake.audio)
     paused = Paused(world, song_id)
     wait_for(lambda: state(world, song_id) == "delivered")
     paused.close()
@@ -177,7 +177,7 @@ def test_a_seek_after_the_link_expired_is_served_from_the_audio_held(
     """The song's link expired and the add-on gives none now: the play's seek gets its own
     file's bytes from what Shijhon holds, at once, without asking the add-on."""
     song_id, fake = song(world, a, "held-expired")
-    data = fake.audio.read_bytes()
+    data = world.final_form(song_id, fake.audio)
     paused = Paused(world, song_id)
     wait_for(lambda: held(world, song_id) == [(0, len(data))])
     paused.close()
@@ -200,7 +200,7 @@ def test_a_kept_song_s_play_never_gets_the_library_copy_at_its_offsets(
     assert retention is not None
     retention.enabled = True
     song_id, fake = song(world, a, "held-library")
-    data = fake.audio.read_bytes()
+    data = world.final_form(song_id, fake.audio)
     paused = Paused(world, song_id)
     wait_for(lambda: state(world, song_id) == "delivered")
     paused.close()
@@ -214,7 +214,7 @@ def test_a_range_beyond_what_is_held_goes_to_the_add_on(world: DeliveryWorld, a:
     """The app left early: what came is held. A range within it is served from it, one past
     it from the play's link."""
     song_id, fake = song(world, a, "held-partial", chunk_delay=0.02)
-    data = fake.audio.read_bytes()
+    data = world.final_form(song_id, fake.audio)
     paused = Paused(world, song_id, read=16384)
     time.sleep(0.3)
     paused.close()  # it leaves: the reading on stops
@@ -235,7 +235,7 @@ def test_a_file_served_from_is_not_removed_under_its_answer(
     """A seek served from the file held while its place is taken for other songs: the file
     stays until the answer is done with it, then goes."""
     song_id, fake = song(world, a, "held-evicted")
-    data = fake.audio.read_bytes()
+    data = world.final_form(song_id, fake.audio)
     paused = Paused(world, song_id)
     wait_for(lambda: held(world, song_id) == [(0, len(data))])
     paused.close()
@@ -273,7 +273,7 @@ def test_a_new_link_to_another_file_of_the_same_size_is_refused_by_its_first_byt
     retention.holding = False  # (nothing held: the add-on's new link decides)
     try:
         song_id, fake = song(world, a, "held-other", etag=False)
-        data = fake.audio.read_bytes()
+        data = world.final_form(song_id, fake.audio)
         assert stream(world, song_id, "bytes=0-").content == data
         world.services.deliverer.settings.pin_ttl_seconds = 0.0
         other = noise(world, "held-other", seed=2).read_bytes()
@@ -297,7 +297,7 @@ def test_a_seek_served_from_the_audio_held_is_quicker_than_a_new_link(
     """(Times printed for the record.) A new link takes the add-on's time to answer; the
     audio held answers at once. An ordinary seek on a live link stays as quick."""
     song_id, fake = song(world, a, "held-timing", resolve_delay=0.5, first_byte_delay=0.2)
-    data = fake.audio.read_bytes()
+    data = world.final_form(song_id, fake.audio)
     paused = Paused(world, song_id)
     wait_for(lambda: held(world, song_id) == [(0, len(data))])
     paused.close()
@@ -340,7 +340,7 @@ def test_an_add_on_that_asks_not_to_be_used_for_downloads_is_not_read_on(
         song_id, fake = song(
             world, addon, "held-no-downloads", seconds=LONG_SECONDS, chunk_delay=0.001
         )
-        data = fake.audio.read_bytes()
+        data = world.final_form(song_id, fake.audio)
         paused = Paused(world, song_id)
         # The add-on stops once the connections' buffers are full (an answer read on would
         # go on to the file's end): what the app read, and those buffers - their size is
@@ -385,7 +385,7 @@ def test_another_file_refused_once_is_refused_again(
     """A rejected new link leaves what the play is known by as it was: the next try is
     told apart the same way, never taken for want of the play's first bytes."""
     song_id, fake = song(world, a, "held-twice", etag=False)
-    data = fake.audio.read_bytes()
+    data = world.final_form(song_id, fake.audio)
     assert stream(world, song_id, "bytes=0-").content == data
     world.services.deliverer.settings.pin_ttl_seconds = 0.0
     fake.audio = other_file(world, "held-twice", len(data))
@@ -401,7 +401,7 @@ def test_a_second_renewal_is_told_apart_as_the_first(
     the add-on links another file of the same size: told apart by the play's first bytes,
     which the first renewal kept."""
     song_id, fake = song(world, a, "held-renewed", etag=False)
-    data = fake.audio.read_bytes()
+    data = world.final_form(song_id, fake.audio)
     assert stream(world, song_id, "bytes=0-").content == data
     world.services.deliverer.settings.pin_ttl_seconds = 0.0
     assert stream(world, song_id, "bytes=5000-").content == data[5000:]  # (the same file)
@@ -416,7 +416,7 @@ def test_the_first_bytes_are_known_also_from_small_first_chunks(
     length is read from it alone): the play's first bytes are noted as the answer comes, and
     another file behind a new link is refused."""
     song_id, fake = song(world, a, "held-small", etag=False, chunk_size=42)
-    data = fake.audio.read_bytes()
+    data = world.final_form(song_id, fake.audio)
     assert stream(world, song_id, "bytes=0-").content == data
     world.services.deliverer.settings.pin_ttl_seconds = 0.0
     fake.audio = other_file(world, "held-small", len(data))
@@ -443,7 +443,7 @@ def test_a_new_link_that_adds_an_etag_is_still_told_apart_by_its_first_bytes(
     """The play's file had no strong ETag; the add-on's new link to another file of the same
     size sends one: the play still holds it to its first bytes."""
     song_id, fake = song(world, a, "held-tagged", etag=False)
-    data = fake.audio.read_bytes()
+    data = world.final_form(song_id, fake.audio)
     assert stream(world, song_id, "bytes=0-").content == data
     world.services.deliverer.settings.pin_ttl_seconds = 0.0
     fake.audio = other_file(world, "held-tagged", len(data))
@@ -456,7 +456,7 @@ def test_two_listeners_of_two_files_each_keep_their_own(world: DeliveryWorld, a:
     a second app's play gets that one. The first app's seek gets its own file, from what is
     held of it - not the second's, at its offsets."""
     song_id, fake = song(world, a, "held-two")
-    first = fake.audio.read_bytes()
+    first = world.final_form(song_id, fake.audio)
     paused = Paused(world, song_id)
     wait_for(lambda: held(world, song_id) == [(0, len(first))])
     paused.close()
@@ -465,7 +465,7 @@ def test_two_listeners_of_two_files_each_keep_their_own(world: DeliveryWorld, a:
     fake.audio = world.tmp / "held-two-second.flac"
     fake.audio.write_bytes(second)
     other = world.client(client="second-app")
-    assert other.request("stream", {"id": song_id}).content == second
+    assert other.request("stream", {"id": song_id}).content == world.final_form(song_id, second)
     seek = stream(world, song_id, "bytes=100000-")
     assert seek.status_code == 206 and seek.content == first[100000:]
 
@@ -476,7 +476,7 @@ def test_a_file_of_untold_size_is_read_on_and_its_seeks_served_from_it(
     """An add-on that tells no size (a chunked answer) and ignores ranges: the song is read
     on to its end while the app waits, and a later range of the play is served from it."""
     song_id, fake = song(world, a, "held-untold", untold_size=True, ranges=False)
-    data = fake.audio.read_bytes()
+    data = world.final_form(song_id, fake.audio)  # (its final file, of a size not told)
     paused = Paused(world, song_id)
     wait_for(lambda: held(world, song_id) == [(0, len(data))])
     assert paused.rest() == data
@@ -495,14 +495,14 @@ def test_a_new_link_shown_to_be_one_play_s_file_is_not_another_play_s(
     file, shown so by its first bytes. The second app's seek, on that same new link, is held
     to its own file's first bytes: refused, never the first file at its offsets."""
     song_id, fake = song(world, a, "held-shared", etag=False, link_seconds=6.0)
-    first = fake.audio.read_bytes()
+    first = world.final_form(song_id, fake.audio)
     one = world.client(client="first-app")
     assert one.request("stream", {"id": song_id}).content == first
     time.sleep(1.3)  # its link expired (5 s before its time)
     second_path = other_file(world, "held-shared", len(first))
     fake.audio = second_path
     two = world.client(client="second-app")
-    assert two.request("stream", {"id": song_id}).content == second_path.read_bytes()
+    assert two.request("stream", {"id": song_id}).content == world.final_form(song_id, second_path)
     time.sleep(1.3)
     fake.link_seconds = None  # (the new link stays)
     fake.audio = noise(world, "held-shared")  # the first file again

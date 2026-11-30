@@ -20,7 +20,7 @@ def titles(playlist: dict[str, Any]) -> list[str]:
     return [s["title"] for s in playlist.get("entry", [])]
 
 
-def test_recheck_keeps_native_edits_and_adds_found_songs_next_to_their_neighbours(
+def test_recheck_keeps_native_edits_and_adds_found_songs_next_to_their_neighbors(
     world: tuple[DeliveryWorld, Browser],
 ) -> None:
     w, browser = world
@@ -88,7 +88,7 @@ def test_recheck_keeps_native_edits_and_adds_found_songs_next_to_their_neighbour
     assert edited["comment"] == "Owner note" and edited["public"] is True
     page = browser.get(f"playlists/import/{ident}")
     assert "Recheck 2 missing entries" in page.text
-    assert "2 not found" in browser.get("playlists/import").text
+    assert "2 not found" in browser.get("playlists").text  # (Your playlists)
     missing = browser.get(f"playlists/import/{ident}?show=missing")
     assert 'data-label="Entry">3' in missing.text and 'data-label="Entry">5' in missing.text
     assert 'data-label="Entry">1<' not in missing.text

@@ -151,8 +151,9 @@ status. Changed input for the same owner/key returns `409`.
   recording as the track at `same_as`); `artist_limit` (found, but the playlist already
   has `limit` songs by its `artist`, the `max_per_artist` of the request, as when a
   featured credit resolves to the main artist's recording); `library_refused` (found, but the library would
-  not add it to its album, such as an owned album kept as it is; `detail` says what to
-  review in Library; without the library permission it reads `not_added`). Status after a run that published nothing still
+  not add it to its album, such as an owned album an administrator chose not to complete;
+  `detail` says why and that an administrator can look at that album; without the library
+  permission it reads `not_added`). Status after a run that published nothing still
   has `tracks`.
 - `POST /requests/{id}/tracks` (MCP: `add_playlist_tracks`) with
   `{"tracks":[...]}` and a new `Idempotency-Key` adds 1..100 tracks to an explicit-track
@@ -328,24 +329,26 @@ administrator role is checked at every call; without it the tools answer
 
 | Tool | Input | Result |
 | --- | --- | --- |
-| `get_review_list` | `page=1`, or `album_id` | The review list's `albums` (25 a page) with `why`, `detail` and the `releases` offered, or one album's `in_review_list` and `last_action` |
-| `settle_review_album` | `album_id`, `action` (`fill`, `keep`, `rematch`), `release` with `fill`, `idempotency_key` | `result` with `state` and the dashboard's `message`; `next` while it runs |
-| `get_server_status` | none | Versions, Navidrome, the catalog, add-ons, the review list's length, the cleanup, a pending restart and `needs_attention` |
+| `get_album_completion` | `list` (`needs_a_look`, `completed`, `not_completed`) and `page=1`, or `album_id` | The list's `albums` (25 a page), each with its `actions`: a `question` and `suggested_action` for one that needs a look; the `edition`, `other_editions`, `songs_added` and `added_songs_used` for a completed one; `why` for one not completed. With `album_id`: the `list` that holds it and its `last_action` |
+| `change_album_completion` | `album_id`, `action` (`change_edition`, `dont_complete`, `check_again`, `complete_again`), `release` with `change_edition`, `idempotency_key` | `result` with `state` and the dashboard's `message`; `next` while it runs |
+| `get_server_status` | none | Versions, Navidrome, the catalog, add-ons, `albums_needing_a_look`, the cleanup, a pending restart and `needs_attention` |
 
-A `result` state is `kept`, `running`, `finished`, `failed`, `refused`, `busy`,
-`catalog_resting`, `not_in_review_list`, `not_started` or `unknown`. Settle one album a
-call, and only as the user decided.
+A `result` state is `running`, `finished`, `failed`, `refused`, `busy`,
+`catalog_resting`, `no_match`, `not_started` or `unknown`. No action adds songs, Change
+edition included: they are added when someone uses one, and once one was used, the
+album's edition stays. An album that is not completed can't be completed by hand and has
+no Don't complete. Change one album a call, and only as the user decided.
 
 An `idempotency_key` stands for one action: the same key and input never start it again
 and return that action's own result with `replayed`, and other input under the key is a
 `conflict`. Keys are kept in the server's memory for one hour, the newest 500, and a
 restart forgets them. After an uncertain result (an error, a timeout, `running` or
-`unknown`), read the album with `get_review_list` and its `album_id` before deciding
+`unknown`), read the album with `get_album_completion` and its `album_id` before deciding
 anything again: `last_action` says how the last action went while it is remembered, and
-`in_review_list` whether the album still waits. A rematch can leave an album in the
-list, so being in the list is not the test. A result that says nothing was started
-(`refused`, `busy`, `catalog_resting`, `not_started`, `not_in_review_list`) stays that
-key's result; a later attempt takes a new key.
+`list` which list holds the album now. A check can leave an album in the same list, so
+its list is not the test. A result that says nothing was started (`refused`, `busy`,
+`catalog_resting`, `not_started`, `no_match`) stays that key's result; a later attempt
+takes a new key.
 
 ## Song facts and sound analysis (MCP)
 
@@ -448,8 +451,8 @@ URLs or filesystem paths are returned. Listing returns batch summaries only.
 `queued` and `running` are in progress; song stages include `waiting`, `preparing`,
 `fetching` and `verifying`. `complete` confirms every snapshot entry's audio was
 verified available on the server. `finished` can include failed songs; `paused`
-requires explicit recovery, and `cancelling` may still have active work before
-`cancelled`. Poll at most 30 times at intervals of at least two seconds, then
+requires explicit recovery, and `canceling` may still have active work before
+`canceled`. Poll at most 30 times at intervals of at least two seconds, then
 report the pending batch ID. Completion does not establish device copies.
 
 `retry` requeues failed songs; `resume` requeues paused songs. Both use the frozen

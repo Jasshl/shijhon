@@ -111,6 +111,7 @@ class ManifestInfo:
     # False: it declares no ``stream`` resource - a catalog only, never asked for audio.
     streams: bool = True
     resources: frozenset[str] = frozenset()  # what it declares it serves (in lower case)
+    catalog: bool = False  # it can be the catalog (``Manifest.catalog``)
 
 
 @dataclass(frozen=True)
@@ -297,6 +298,7 @@ def parse_manifest(data: Any) -> ManifestInfo:
         allows_downloads(data.get("allowDownloads")),
         parsed.streams,
         parsed.resources,
+        parsed.catalog,
     )
 
 

@@ -2,9 +2,9 @@
 
 Each field's type, limits and built-in default decide its control and its checks; the table
 below only adds words (label, help, unit, group). A setting without an entry still appears,
-in its section's last group (under "Advanced settings"), with a label made from its key and
-the field's description as its help: settings added elsewhere show up without new dashboard
-code.
+in its section's last group (under "Advanced settings", perhaps under its "Rarely changed"),
+with a label made from its key and the field's description as its help: settings added
+elsewhere show up without new dashboard code.
 
 Numbers are text fields: a comma or a dot is the decimal separator ("4,5" and "4.5"),
 spaces are ignored, and the value and its default are written by one formatter (a dot, no
@@ -62,6 +62,9 @@ class Group:
     # Under the page's "Advanced settings", collapsed: settings few people change. A section's
     # last group takes the settings the words table does not know, so it is one of these.
     more: bool = False
+    # One level deeper, under "Rarely changed" inside "Advanced settings" (with ``more``):
+    # the inner workings that virtually nobody needs to change.
+    rare: bool = False
 
 
 # The ends of a DASH quality range.
@@ -74,8 +77,10 @@ _QUALITIES = {
 }
 
 # Each section's groups in page order: those most people change first, then the ones under
-# "Advanced settings". A group's key stays as it is (a catalog adapter names "connection",
-# "albums" or "advanced" for its own settings).
+# "Advanced settings": those an advanced user may want, then (``rare``) the inner workings
+# under its "Rarely changed". A group's key stays as it is (a catalog adapter names
+# "connection", "albums" or "advanced" for its own settings, so the catalog's "advanced"
+# stays under "Advanced settings" itself).
 GROUPS: dict[str, list[Group]] = {
     "delivery": [
         Group(
@@ -92,11 +97,17 @@ GROUPS: dict[str, list[Group]] = {
         ),
         Group(
             "dash",
-            "DASH links",
-            "Some add-ons link to a DASH stream instead of a file. Shijhon joins its"
+            "DASH and HLS links",
+            "Some add-ons link to a DASH or HLS stream instead of a file. Shijhon joins its"
             " segments into one file without converting the audio (this needs ffmpeg).",
         ),
-        Group("timing", "Timing", more=True),
+        Group("timing", "Waiting for audio", more=True),
+        Group(
+            "ready",
+            "Ready check",
+            "For the add-ons the plan on the Add-ons page asks whether they have a song ready.",
+            more=True,
+        ),
         Group(
             "fallbacks",
             "Another recording",
@@ -119,6 +130,14 @@ GROUPS: dict[str, list[Group]] = {
             more=True,
         ),
         Group(
+            "limits",
+            "Limits per user",
+            "Keep one user's apps from tying up the add-ons for everyone. Over a limit,"
+            " requests wait their turn; the song being played never waits.",
+            more=True,
+        ),
+        Group("joining", "Joining DASH streams", more=True),
+        Group(
             "downloads",
             "Saved audio",
             "Songs fetched whole, and streamed songs when they are kept, replace their silent"
@@ -126,14 +145,10 @@ GROUPS: dict[str, list[Group]] = {
             " on the Cleanup page.",
             more=True,
         ),
-        Group(
-            "limits",
-            "Limits per user",
-            "Keep one user's apps from tying up the add-ons for everyone. Over a limit,"
-            " requests wait their turn; the song being played never waits.",
-            more=True,
-        ),
-        Group("bulk_more", "New audio preparation", more=True),
+        # Rarely changed: how these features work inside.
+        Group("slow", "Slow add-ons", more=True, rare=True),
+        Group("ahead", "Apps that fetch ahead", more=True, rare=True),
+        Group("warm_more", "How the next songs are opened", more=True, rare=True),
         Group(
             "addons",
             "Limits per add-on",
@@ -141,22 +156,39 @@ GROUPS: dict[str, list[Group]] = {
             " address count separately. An add-on can be given other limits on the Add-ons"
             " page.",
             more=True,
+            rare=True,
         ),
-        Group("joining", "Joining DASH streams", more=True),
-        Group("advanced", "Connections to the add-ons", more=True),
+        Group("joining_more", "Fetching and keeping DASH streams", more=True, rare=True),
+        Group("advanced", "Connections to the add-ons", more=True, rare=True),
     ],
     "fill": [
-        Group("policy", "Fill policy"),
-        Group("pass", "Library pass"),
-        Group("albums", "Partly owned albums", more=True),
+        # The page's main switch, beside the sentence that says what it does.
+        Group("main", "Completing albums"),
+        Group("albums", "Completed albums", more=True),
+        # Rarely changed: how matching works inside.
         Group(
             "matching",
             "Matching",
             "Albums are matched with a catalog release when an app opens them, and in the"
             " background.",
             more=True,
+            rare=True,
         ),
-        Group("advanced", "Library pass schedule", more=True),
+        Group(
+            "background",
+            "Background matching",
+            "Albums an app opens while it syncs, failed matches and the background check are"
+            " matched in the background.",
+            more=True,
+            rare=True,
+        ),
+        Group(
+            "pace",
+            "Background check",
+            "The paced check of every album in your library while completing albums is on.",
+            more=True,
+            rare=True,
+        ),
     ],
     "cleanup": [Group("cleanup", "Cleanup settings")],
     "agents": [Group("address", "Address")],
@@ -181,7 +213,16 @@ GROUPS: dict[str, list[Group]] = {
     "catalog": [
         Group("connection", "Connection"),
         Group("albums", "Albums and songs"),
+        Group("artists", "Artist pictures and credits", more=True),
         Group("covers", "Covers", more=True),
+        Group(
+            "cover_cache",
+            "Cover cache and fetching ahead",
+            "Resized covers are kept on disk, and the first covers of a page with catalog"
+            " items are fetched before the app asks for them.",
+            more=True,
+            rare=True,
+        ),
         Group(
             "releases",
             "New releases",
@@ -213,15 +254,6 @@ META: dict[str, dict[str, Meta]] = {
             "bulk",
             unit="songs",
         ),
-        "addon_preparations": Meta(
-            "New preparations per add-on",
-            "Songs one add-on may be asked to prepare at the same time, for downloads and"
-            " playlists, when it hasn't confirmed their audio is ready. Each counts until the"
-            " add-on starts sending audio; for an add-on without a cache check, every song"
-            " does. Add-ons that share an account or worker share this limit. 0: no limit.",
-            "bulk_more",
-            unit="songs",
-        ),
         "budget_seconds": Meta(
             "Default step and download time",
             "A new step's time in the plan: how long its add-ons try before the next step's"
@@ -235,7 +267,8 @@ META: dict[str, dict[str, Meta]] = {
         ),
         "dash": Meta(
             "Play DASH links",
-            "Off: an add-on's DASH link is not played, and the next add-on is asked.",
+            "Off: an add-on's DASH link is not played, and the next add-on is asked. HLS links"
+            " still play.",
             "dash",
         ),
         "quality_default": Meta(
@@ -257,7 +290,7 @@ META: dict[str, dict[str, Meta]] = {
             },
         ),
         "dash_quality_from": Meta(
-            "DASH quality: from",
+            "DASH and HLS quality: from",
             "The highest quality a stream offers within this range is played. A stream with"
             " none in the range is not played, and the next add-on is asked.",
             "dash",
@@ -267,16 +300,16 @@ META: dict[str, dict[str, Meta]] = {
             cross="Must be at most the other end ({dash_quality_to}).",
             cross_notice="is above the other end of the range.",
         ),
-        "dash_quality_to": Meta("DASH quality: to", "", "dash", options=_QUALITIES),
+        "dash_quality_to": Meta("DASH and HLS quality: to", "", "dash", options=_QUALITIES),
         "ready_checks": Meta(
             "Ask which add-ons have the song ready",
             "Set on the Add-ons page.",
-            "timing",
+            "ready",
         ),
         "ready_handover_seconds": Meta(
             "Ready add-on takes over after",
             "Set on the Add-ons page.",
-            "timing",
+            "ready",
         ),
         "max_wait_seconds": Meta(
             "Longest wait",
@@ -290,7 +323,7 @@ META: dict[str, dict[str, Meta]] = {
         "availability_timeout_seconds": Meta(
             "Ready check timeout",
             "How long add-ons have to answer whether they have a song ready.",
-            "timing",
+            "ready",
         ),
         "seek_timeout_seconds": Meta(
             "Seek timeout", "How long a jump within a playing song may take.", "timing"
@@ -301,20 +334,22 @@ META: dict[str, dict[str, Meta]] = {
             " after another on the same app, and not reported as playing, counts as fetched"
             " ahead: such songs go to the plan's first add-on, one at a time, after the song"
             " being played has started. 0: off.",
-            "timing",
+            "ahead",
         ),
         "prepare_when_not_ready": Meta(
             "Prepare for next time",
             "When add-ons are asked whether they have a song ready (on the Add-ons page) and"
             " none has, one of them is asked to prepare it for the next play.",
-            "timing",
+            "ready",
         ),
         "length_tolerance_seconds": Meta(
             "Length difference allowed",
-            "Audio whose length differs from the catalog's by more than this (or by the share"
-            " below, if that is larger) is taken as another recording, and the next add-on is"
-            " asked. Both 0: no check.",
+            "Audio whose length differs from the catalog's by more than these seconds, or by"
+            " this share of the song's length if that is larger, is taken as another"
+            " recording, and the next add-on is asked. Both 0: no check.",
             "fallbacks",
+            pair="length_tolerance_percent",
+            joiner="or",
         ),
         "length_tolerance_percent": Meta(
             "Length difference as a share",
@@ -329,12 +364,16 @@ META: dict[str, dict[str, Meta]] = {
             "cooldown",
         ),
         "cooldown_errors": Meta(
-            "Errors before cooldown",
-            "An add-on that fails this many times in a row (server errors, no connection,"
-            " broken answers) cools down, and again after each further error until it"
-            " delivers audio. A missing song or a slow answer is not an error. 0: off.",
+            "Failures before cooldown",
+            "An add-on cools down after this many errors in a row (server errors, no"
+            " connection, broken answers; a missing song or a slow answer is not an error),"
+            " or after this many timeouts with no audio delivered in between. It cools down"
+            " again after each further one until it delivers audio. 0 errors: errors never"
+            " cool it down.",
             "cooldown",
             unit="errors",
+            pair="cooldown_timeouts",
+            joiner="or",
         ),
         "cooldown_timeouts": Meta(
             "Timeouts before cooldown",
@@ -351,7 +390,7 @@ META: dict[str, dict[str, Meta]] = {
             " step's time. The last step, which has no time of its own, counts the default"
             " step and download time as its time."
             " Each add-on can have its own value in its settings.",
-            "cooldown",
+            "slow",
             unit="times usual",
             spoken="times its usual time",
         ),
@@ -376,22 +415,22 @@ META: dict[str, dict[str, Meta]] = {
             "Plays at once",
             "How many playing songs have their next songs opened at the same time, for all"
             " listeners together. More wait their turn; songs being played always go first.",
-            "warm",
+            "warm_more",
             unit="plays",
         ),
         "warm_ahead_delay_seconds": Meta(
             "Wait before opening",
             "How long after a song's first audio the next ones are opened.",
-            "warm",
+            "warm_more",
         ),
         "warm_ahead_budget_seconds": Meta(
-            "Time to open one", "How long opening one of the next songs may take.", "warm"
+            "Time to open one", "How long opening one of the next songs may take.", "warm_more"
         ),
         "prefetch_memory_seconds": Meta(
-            "Apps that fetch ahead",
+            "Remembered for",
             "An app that fetches the next songs itself gets none opened for it, for this long"
             " after it last did.",
-            "warm",
+            "ahead",
         ),
         "download_timeout_seconds": Meta(
             "Download timeout", "How long fetching one whole song may take.", "timing"
@@ -403,6 +442,15 @@ META: dict[str, dict[str, Meta]] = {
             " the app stays connected, also one the app only loaded ahead; a song the app"
             " left before then isn't kept. The limits below apply to it too.",
             "downloads",
+        ),
+        "stream_conversions": Meta(
+            "Conversions while streaming",
+            "When an app asks for MP3, Opus or AAC (or a lower bitrate) that Navidrome would"
+            " convert, Shijhon converts the song as it arrives, so it starts at once. This"
+            " many at most run at the same time; past them, the song is downloaded first and"
+            " Navidrome converts it. 0: always download first.",
+            "sources",
+            unit="songs",
         ),
         "delivered_days": Meta(
             "Kept unused for",
@@ -469,32 +517,41 @@ META: dict[str, dict[str, Meta]] = {
             "addons",
             unit="songs",
         ),
+        "addon_preparations": Meta(
+            "New preparations per add-on",
+            "Songs one add-on may be asked to prepare at the same time, for downloads and"
+            " playlists, when it hasn't confirmed their audio is ready. Each counts until the"
+            " add-on starts sending audio; for an add-on without a cache check, every song"
+            " does. Add-ons that share an account or worker share this limit. 0: no limit.",
+            "addons",
+            unit="songs",
+        ),
         "dash_start": Meta(
             "DASH songs start",
             "At once: a song plays from its first segments. When joined: it plays once all its"
-            " segments are joined into one file. Songs saved to the library are joined files"
-            " either way.",
+            " segments are joined into one file. Either way the app is sent the FLAC, MP3 or"
+            " M4A file that goes into the library.",
             "joining",
             options={"at_once": "At once", "complete": "When joined"},
         ),
         "dash_segments_at_once": Meta(
             "Segments at once",
             "How many of a song's segments are fetched at the same time.",
-            "joining",
+            "joining_more",
             unit="segments",
         ),
         "dash_joins_at_once": Meta(
             "Songs joined at once",
             "DASH songs fetched and joined at the same time, for all listeners together. More"
             " wait their turn; the songs being played never wait.",
-            "joining",
+            "joining_more",
             unit="songs",
         ),
         "dash_cache_mb": Meta(
             "Joined files kept",
             "Space for joined files, kept for later plays and seeks. Past this size, the least"
             " recently used go first. 0: only the newest is kept.",
-            "joining",
+            "joining_more",
         ),
         "request_timeout_seconds": Meta(
             "Add-on request timeout",
@@ -510,46 +567,25 @@ META: dict[str, dict[str, Meta]] = {
         ),
     },
     "fill": {
-        "auto_min_songs": Meta(
-            "At least this many songs",
-            "A partly owned album is filled automatically when you own at least this many of"
-            " its songs.",
-            "policy",
-            unit="songs",
-        ),
-        "auto_min_share": Meta(
-            "At least this share of the album",
-            "Or when you own at least this share of its songs.",
-            "policy",
-            unit="%",
-            spoken="percent",
-            percent=True,
-        ),
-        "library_pass": Meta(
-            "Library pass",
-            "Checks every album against the catalog in the background. Dry run fills nothing"
-            " automatically and lists what it would fill. On fills the albums that meet the"
-            " fill policy. Off: albums are matched when an app views them.",
-            "pass",
-            options={"off": "Off", "dry_run": "Dry run", "on": "On"},
-        ),
         "enabled": Meta(
-            "Fill partly owned albums",
-            "Off: partly owned albums are not matched with the catalog, shown complete or"
-            " filled, and the Library page lists nothing.",
-            "albums",
+            "Complete partly owned albums",
+            "Off: albums you own part of show only your songs, and nothing is added to"
+            " complete them. Songs added already stay.",
+            "main",
         ),
         "complete_lists": Meta(
             "Complete albums in lists",
-            "Album lists and searches also show a partly owned album's complete song count"
-            " and length. Off: they show the songs you own until the album is filled.",
+            "Album lists and searches also show a completed album's full song count and"
+            " length. Off: they show the songs in your library until the missing ones are"
+            " added.",
             "albums",
         ),
-        "auto_pick": Meta(
-            "Pick a release when several fit",
-            "When several catalog releases fit an album equally well, or the one that fits"
-            " numbers its tracks differently, the most likely is used and listed under Picked"
-            " automatically. Off: such albums wait in the review list.",
+        "refresh_track_lists": Meta(
+            "Read track lists again",
+            "The background check reads the track lists of releases in your library again,"
+            " each about once a month and once a week while it is new. It adds tracks the"
+            " catalog has added since and corrects the lengths of songs that have no audio"
+            " yet.",
             "albums",
         ),
         "open_budget_seconds": Meta(
@@ -560,46 +596,42 @@ META: dict[str, dict[str, Meta]] = {
         ),
         "sync_albums": Meta(
             "Albums before background matching",
-            "An app that opens this many unmatched albums within the time below is syncing:"
-            " those albums show your songs at once and are matched in the background.",
-            "matching",
+            "An app that opens this many unmatched albums within this time is syncing: those"
+            " albums show your songs at once and are matched in the background.",
+            "background",
             unit="albums",
+            pair="sync_seconds",
+            joiner="within",
         ),
-        "sync_seconds": Meta("Counted within", "The time window for the count above.", "matching"),
+        "sync_seconds": Meta(
+            "Counted within", "The time window for the count above.", "background"
+        ),
         "retry_hours": Meta(
             "Retry after a failure",
             "A match that failed is tried again after this long, then after twice as long"
             " each time.",
-            "matching",
+            "background",
         ),
         "background_pause_seconds": Meta(
             "Pause between background matches",
-            "The pause between albums matched in the background, and after each fill or"
-            " track list change the library pass writes.",
-            "matching",
-        ),
-        "refresh_track_lists": Meta(
-            "Read track lists again",
-            "After its albums, the library pass reads the track lists of releases already in"
-            " your library again, each about once a month and once a week while it is new. It"
-            " adds tracks the catalog has added since and corrects the lengths of songs that"
-            " have no audio yet. A dry run only counts what it would change.",
-            "advanced",
+            "The pause between albums matched in the background, and after each track list"
+            " change the background check writes.",
+            "background",
         ),
         "pass_start_seconds": Meta(
-            "First pass after",
-            "How long after Shijhon starts the library pass first runs.",
-            "advanced",
+            "First check after",
+            "How long after Shijhon starts the background check first runs.",
+            "pace",
         ),
         "pass_interval_hours": Meta(
-            "Pass repeats every",
-            "How often the library pass looks again for new albums and failed matches.",
-            "advanced",
+            "Check repeats every",
+            "How often the background check looks again for new albums and failed matches.",
+            "pace",
         ),
         "pass_requests_per_second": Meta(
             "Catalog requests per second",
-            "The most requests the library pass sends the catalog each second.",
-            "advanced",
+            "The most requests the background check sends the catalog each second.",
+            "pace",
             unit="per s",
             spoken="requests per second",
         ),
@@ -610,6 +642,21 @@ META: dict[str, dict[str, Meta]] = {
             "How long a search or an artist page waits for the catalog. The answer goes out"
             " as soon as the catalog replies; after this time, your library's results are"
             " shown alone. The lookup goes on, so the same search asked again has them.",
+            "settings",
+        ),
+        "radio_max_age_days": Meta(
+            "Refresh radios after",
+            "A radio and an artist's similar artists are saved, so they answer at once the"
+            " next time. A saved one older than this is still shown, and made again in the"
+            " background with what is similar now.",
+            "settings",
+        ),
+        "radio_varied_picks": Meta(
+            "Vary the songs of a radio",
+            "When an app asks a radio for fewer songs than it has, they are picked at random"
+            " from its most similar songs, so an app asking for a few at a time does not get"
+            " the same ones each time. An app asking for all of them gets the same songs, in"
+            " an order that may change. Off: always the radio's first songs, in order.",
             "settings",
         ),
     },
@@ -635,8 +682,7 @@ META: dict[str, dict[str, Meta]] = {
         "fills": Meta(
             "Take out songs added to your albums",
             "The songs added to complete a partly owned album. Once they are taken out, the"
-            " album is still shown complete, and is filled again on its next use, not"
-            " automatically.",
+            " album is still shown complete, and they are added again when one is used.",
             "cleanup",
         ),
     },
@@ -650,7 +696,8 @@ META: dict[str, dict[str, Meta]] = {
         "public_url": Meta(
             "Agent address",
             "The address agents reach this Shijhon at, without a path, such as"
-            " https://music.example.com. Agents connect to it with /shijhon/mcp added. Empty:"
+            " https://music.example.com. Agents connect to it with /shijhon/mcp added, after"
+            " Shijhon's path prefix if it has one. Empty:"
             " agent access is off. Changing it signs connected agents out: they connect again"
             " at the new address.",
             "address",
@@ -750,7 +797,7 @@ META: dict[str, dict[str, Meta]] = {
     "listenbrainz": {
         "enabled": Meta(
             "Ask ListenBrainz",
-            "Radio from catalog songs, albums and artists, discovery mixes and agents also use"
+            "Radio and similar artists, discovery mixes and agents also use"
             " the songs and artists ListenBrainz's listeners play together, for everyone and"
             " without a Last.fm key. Only artist and song names and the MusicBrainz IDs"
             " ListenBrainz gives for them are sent. Off: Last.fm alone, for those who"
@@ -778,9 +825,9 @@ META: dict[str, dict[str, Meta]] = {
         # it, with the words the adapter declares (``sections.fields_of``).
         "kind": Meta(
             "Catalog",
-            "Where searches, artist pages and album track lists get the music beyond your"
-            ' own: an installed catalog adapter, or "An add-on\'s catalog" to use one of'
-            " your add-ons.",
+            "Where apps' searches, artist pages and album track lists get the music beyond"
+            " your library: one of your add-ons that supplies a catalog, or an installed"
+            " catalog adapter, the legacy way.",
             "connection",
         ),
         "twins": Meta(
@@ -793,7 +840,8 @@ META: dict[str, dict[str, Meta]] = {
             "Releases a user may add each day",
             "How many catalog releases one account may add to the library within 24 hours,"
             " in any way: from an app, a playlist, an import or an agent. Navidrome"
-            " administrators, and albums Shijhon fills by the fill policy, are not counted."
+            " administrators are not counted, and neither are songs added to complete an album"
+            " someone owns part of."
             " At the limit, catalog results are still shown and music in the library plays"
             " as usual. 0: no limit.",
             "albums",
@@ -809,7 +857,7 @@ META: dict[str, dict[str, Meta]] = {
             "Cover sizes for apps",
             "A cover an app asks for is fetched at the next of these sizes up: image servers"
             " tend to answer common sizes faster. Empty: the exact size asked for.",
-            "covers",
+            "cover_cache",
             unit="px",
         ),
         "artist_pictures": Meta(
@@ -819,7 +867,7 @@ META: dict[str, dict[str, Meta]] = {
             " picture you replace or remove in Navidrome stays your choice, and Shijhon's"
             " goes when Navidrome's external services find one. Off: the pictures Shijhon"
             " set are removed.",
-            "covers",
+            "artists",
         ),
         "artist_lists": Meta(
             "Each artist of a joined credit",
@@ -828,7 +876,7 @@ META: dict[str, dict[str, Meta]] = {
             " exactly that text, Shijhon adds the list to the file, so each artist gets a"
             " page and a picture; the text the file shows stays as it is. Off: the files"
             " Shijhon changed, those still as it left them, are given back as they were.",
-            "covers",
+            "artists",
         ),
         "artist_lists_library": Meta(
             "Also fix files in your music folder",
@@ -838,45 +886,48 @@ META: dict[str, dict[str, Meta]] = {
             " Only the lists of artists are added, every change is recorded and can be"
             " undone: off, the files Shijhon changed, those still as it left them, are"
             " given back as they were.",
-            "covers",
+            "artists",
         ),
         "artist_lists_catalogs": Meta(
             "More catalogs for artist lists",
             "Other catalogs also asked for the lists of artists above, after the catalog in"
             " use: the names of installed catalog adapters, separated by commas, such as"
             " musicbrainz. Each is used with its adapter's default settings and asked at the"
-            " library pass's pace. One that is not installed or cannot be used is noted in"
+            " background check's pace. One that is not installed or cannot be used is noted in"
             " the log and passed over. Empty: none.",
-            "covers",
+            "artists",
         ),
         "artwork_cache_mb": Meta(
             "Cover cache",
             "Disk space for resized covers. Past this size, the oldest go first. 0: none kept"
             " on disk.",
-            "covers",
+            "cover_cache",
         ),
         "artwork_cache_days": Meta(
-            "Covers kept for", "How long a resized cover is kept on disk.", "covers"
+            "Covers kept for", "How long a resized cover is kept on disk.", "cover_cache"
         ),
         "prefetch_covers": Meta(
             "Covers fetched ahead",
             "How many covers of the first catalog items on an artist page or in search results"
             " are fetched in the background, before the app asks for them. 0: none.",
-            "covers",
+            "cover_cache",
         ),
         "prefetch_parallel": Meta(
             "Covers fetched at once",
             "How many of those covers are fetched at the same time.",
-            "covers",
+            "cover_cache",
         ),
         "prefetch_burst_pages": Meta(
             "Pages before the pause",
-            "An app shown this many pages with catalog items within the time below is paging"
+            "An app shown this many pages with catalog items within this time is paging"
             " through them: no covers are fetched ahead for it meanwhile.",
-            "covers",
+            "cover_cache",
+            unit="pages",
+            pair="prefetch_burst_seconds",
+            joiner="within",
         ),
         "prefetch_burst_seconds": Meta(
-            "Pages counted within", "The time window for the count above.", "covers"
+            "Pages counted within", "The time window for the count above.", "cover_cache"
         ),
         "new_releases_days": Meta(
             "A release is new for",

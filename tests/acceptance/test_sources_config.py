@@ -26,13 +26,13 @@ def test_update_order_and_enablement(world: DeliveryWorld) -> None:
     song, _, audio = world.placeholder_track("cfg-1", [first, second])
     sources = world.services.sources
 
-    assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+    assert world.client().request("stream", {"id": song}).content == world.final_form(song, audio)
     assert not first.requests() and second.requests("audio")
 
     world.server.call(lambda: sources.update(a, reach=Reach.LOOPBACK, budget_seconds=5))
     world.services.deliverer.forget(song)
     second.clear()
-    assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+    assert world.client().request("stream", {"id": song}).content == world.final_form(song, audio)
     assert first.requests("audio") and not second.requests()
 
     world.server.call(lambda: sources.reorder([b, a]))

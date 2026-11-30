@@ -100,14 +100,18 @@ class Curator:
         self.settings = settings
         self.authorize = authorize
 
-    def require_connection(self, connection: Connection) -> None:
-        if connection.backend == "api" and connection.endpoint and connection.model:
-            return
-        if (
-            connection.backend in ("codex", "claude")
+    def usable(self, backend: str, endpoint: str, model: str) -> bool:
+        """Whether these saved settings could reach a model (nothing is asked)."""
+        if backend == "api":
+            return bool(endpoint and model)
+        return bool(
+            backend in ("codex", "claude")
             and self.settings.allow_cli
-            and getattr(self.settings, f"{connection.backend}_command")
-        ):
+            and getattr(self.settings, f"{backend}_command")
+        )
+
+    def require_connection(self, connection: Connection) -> None:
+        if self.usable(connection.backend, connection.endpoint, connection.model):
             return
         raise PlaylistError(
             "Save a usable AI connection before describing or refreshing a playlist."

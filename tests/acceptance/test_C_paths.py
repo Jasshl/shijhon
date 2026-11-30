@@ -31,7 +31,8 @@ def world(
         owned = nd.client().ok("search3", {"query": "Path Record"})["searchResult3"]["song"][0][
             "id"
         ]
-        yield w, song, audio.read_bytes(), owned
+        # (What a play of it is sent: the song's final form, its tags written in.)
+        yield w, song, w.final_form(song, audio), owned
 
 
 def raw_request(

@@ -45,7 +45,7 @@ async function removals() {
     state.import_state = import_state; el('next').listeners.click(); await flush();
     assert.equal(panel.hidden,true);
   }
-  for (const import_state of ['approved','publishing','done','cancelled']) {
+  for (const import_state of ['approved','publishing','done','canceled']) {
     state.import_state = import_state; el('prev').listeners.click(); await flush();
     assert.equal(panel.hidden,false);
   }

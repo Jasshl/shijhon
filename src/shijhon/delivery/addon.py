@@ -346,6 +346,13 @@ class Manifest:
         on the dashboard."""
         return "stream" in self.resources
 
+    @property
+    def catalog(self) -> bool:
+        """Whether the add-on can be the catalog: it declares a search, albums and artists
+        (``search`` and ``catalog``) and names its ID, which keeps its items apart from
+        another service's (``catalog.addon`` refuses one without)."""
+        return bool(self.id) and all(resource in self.resources for resource in CATALOG)
+
     @classmethod
     def parse(cls, data: Mapping[str, Any]) -> Manifest:
         resources: set[str] = set()
@@ -410,6 +417,12 @@ class StreamInfo:
     quality: str | None = None
     expires_at: float | None = None
     headers: dict[str, str] = field(default_factory=dict, repr=False)
+
+    @property
+    def joined(self) -> bool:
+        """A DASH manifest or an HLS playlist: its segments are joined into one file
+        (``delivery/dash.py``), not one file asked for by range."""
+        return self.transport in ("dash", "hls")
 
     @classmethod
     def parse(cls, data: Mapping[str, Any]) -> StreamInfo:
@@ -639,6 +652,8 @@ class _Reading:
     done: anyio.Event = field(default_factory=anyio.Event)
     error: AddonError | None = None
     waits: pacing.Waits | None = None  # what its request waits at the add-on's limits
+    # Its urgency: that of the most urgent request waiting for it (``pacing.Joint``).
+    urgency: pacing.Joint = field(default_factory=pacing.Joint)
 
 
 class Addon:
@@ -796,9 +811,15 @@ class Addon:
                 await self._read_by(reading)
                 continue
             reading = self._reading = _Reading()
+            mine = pacing.current() or pacing.Urgency()
             try:
                 # (Its own request: not one for a song, whose time a play may lengthen.)
-                with pacing.watched() as reading.waits, pacing.lasting(None):
+                with (
+                    pacing.watched() as reading.waits,
+                    pacing.lasting(None),
+                    reading.urgency.wanted(mine),
+                    pacing.urgent(reading.urgency),
+                ):
                     self._manifest = await self._read_manifest()
             except AddonError as exc:
                 reading.error = exc
@@ -819,7 +840,10 @@ class Addon:
         mine = pacing.watching()
         joined = reading.waits.joined() if reading.waits is not None else None
         try:
-            await reading.done.wait()
+            # (The read is as urgent as this request meanwhile: a play waiting for a read a
+            # radio began has it read as a play's.)
+            with reading.urgency.wanted(pacing.current() or pacing.Urgency()):
+                await reading.done.wait()
         finally:
             if mine is not None and reading.waits is not None and joined is not None:
                 mine.shared(reading.waits, joined)

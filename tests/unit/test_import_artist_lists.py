@@ -363,7 +363,7 @@ async def test_a_publication_asks_failing_catalogs_a_few_times_only(harness):
 
 
 async def test_a_listed_original_goes_with_a_copy_that_was_never_published(harness, tmp_path):
-    """(``_discard_listed``, as the cleanup of a cancelled import calls it.)"""
+    """(``_discard_listed``, as the cleanup of a canceled import calls it.)"""
     h = harness
     lists = listing(h)
 
@@ -544,7 +544,7 @@ async def listed_before_placing(h: Any, tmp_path: Path) -> tuple[dict[str, Any],
     return job, incoming(h, row["staging_after"]), incoming(h, row["staging_before"])
 
 
-async def test_a_cancelled_imports_listed_original_stays_counted_until_deleted(
+async def test_a_canceled_imports_listed_original_stays_counted_until_deleted(
     harness, tmp_path, monkeypatch
 ):
     import errno
@@ -568,8 +568,8 @@ async def test_a_cancelled_imports_listed_original_stays_counted_until_deleted(
     assert await h.store.fetchone("SELECT * FROM artist_lists") is not None
 
 
-async def test_a_cancelled_import_keeps_both_listed_files_counted(harness, tmp_path, monkeypatch):
-    """(Cancelling releases an unplaced file's reservation down to its received bytes;
+async def test_a_canceled_import_keeps_both_listed_files_counted(harness, tmp_path, monkeypatch):
+    """(Canceling releases an unplaced file's reservation down to its received bytes;
     a file given its list keeps two files, counted until the cleanup deletes them - also
     when the cleanup is refused, which it records and does not retry.)"""
     import errno
@@ -629,10 +629,10 @@ async def test_a_copy_taken_back_stays_recorded_and_counted_until_deleted(
 
 
 @pytest.mark.parametrize("refused_again", [False, True])
-async def test_a_cancelled_imports_cleanup_deletes_a_pending_taken_back_copy_first(
+async def test_a_canceled_imports_cleanup_deletes_a_pending_taken_back_copy_first(
     harness, tmp_path, monkeypatch, refused_again
 ):
-    """(A take-back whose copy's deletion was refused, then the import cancelled: its
+    """(A take-back whose copy's deletion was refused, then the import canceled: its
     cleanup deletes that copy before the reservation goes - or, refused again, keeps it.)"""
     import errno
 

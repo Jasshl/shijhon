@@ -1,23 +1,22 @@
-"""Suite I (continued) - automatic picks, against a real Navidrome with the demo catalog's
-records replayed (copies of its releases under other IDs make several plausible editions).
+"""Suite I (continued) - automatic picks and an administrator's choices, against a real
+Navidrome with the demo catalog's records replayed (copies of its releases under other IDs
+make several plausible editions).
 
-An album the matcher would send to review for several plausible editions, or for a release
-numbered differently from the owned files, is matched with the most likely release
-instead: shown complete at once, filled on first use (the policy here fills nothing
-automatically), the release's numbering kept. With the setting off it goes to review as
-before; a review row for those reasons is matched again by a view or by the library pass
-once the setting is on, and its album's name and counts are written as for a new match. An
-album no release completes (here: its songs only on a release with another title) keeps
-its owned songs only, and search results and artist pages show the catalog's editions of
-it beside it; matched albums hide theirs as before. The Library page lists the picks, with
-the review list's actions while they are not filled. A part of another owned album follows
-the album its release is picked for.
+An album with several plausible editions, or a release numbered differently from the owned
+files, is always matched with the most likely release (there is no setting): shown complete
+at once, filled on first use, the release's numbering kept - by a view and by the
+background check alike. An album no release completes (here: its songs only on a release
+with another title) is not completed: it keeps its owned songs only, and search results and
+artist pages show the catalog's editions of it beside it; completed albums hide theirs. An
+administrator can change a pick's edition while nothing is added, or leave the album with
+its own songs (Don't complete): then the catalog's album of its name is hidden too, a use of
+that album's songs is refused, and Complete again matches it again. A part of another owned
+album follows the album its release is picked for.
 """
 
 from __future__ import annotations
 
 import copy
-import re
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,15 +25,13 @@ from typing import Any
 
 import pytest
 
-from shijhon.fill.fills import ChoiceRefused
+from shijhon.fill.fills import CHANGED, NOT_COMPLETED, ChoiceRefused
 from shijhon.matching.matcher import NUMBERED_DIFFERENTLY, OTHER_TITLES, SEVERAL
 from tests.conftest import NavidromeFactory
 from tests.harness.collection import prepare_collection
-from tests.harness.dashboard import Browser
 from tests.harness.delivery import DeliveryWorld, delivery_world
 from tests.harness.library import Album, Track, write_album
 from tests.harness.logs import collected
-from tests.harness.navidrome import ADMIN_PASSWORD, ADMIN_USER
 from tests.harness.replay import Replay
 
 ESME = "Esme Ashdown"
@@ -96,7 +93,6 @@ WHOLE = Album(
 COPIES = {"900000117": "900009117", "900000203": "900009203", "900000133": "900009133",
           "900000182": "900009182", "900000296": "900009296", "900000021": "900009021"}  # fmt: skip
 GOLDEN_ID = "900009300"
-NEVER = {"auto_min_songs": 100, "auto_min_share": 1.0}  # nothing is filled automatically
 
 
 def _copy(replay: Replay, source: str, ident: str) -> dict[str, Any]:
@@ -167,15 +163,22 @@ def replay() -> Replay:
 
 @contextmanager
 def world_with(
-    factory: NavidromeFactory, tmp: Path, albums: list[Album], replay: Replay
+    factory: NavidromeFactory,
+    tmp: Path,
+    albums: list[Album],
+    replay: Replay,
+    catalog_settings: dict[str, Any] | None = None,
 ) -> Iterator[DeliveryWorld]:
     nd = factory()
     for album in albums:
         write_album(nd.music, album)
     nd.scan(full=True)
     fill = {"enabled": True, "open_budget_seconds": 15, "background_pause_seconds": 0,
-            "library_pass": "off", "pass_requests_per_second": 50, **NEVER}  # fmt: skip
-    with delivery_world(nd, tmp, catalog=replay.catalog(), fill=fill) as world:
+            "pass_start_seconds": 3600,  # (the background check is run by hand)
+            "pass_requests_per_second": 50}  # fmt: skip
+    with delivery_world(
+        nd, tmp, catalog=replay.catalog(), fill=fill, catalog_settings=catalog_settings
+    ) as world:
         world.app.dashboard.attempts.limit = 10_000
         prepare_collection(nd, world.server)
         yield world
@@ -201,7 +204,7 @@ def album_id(world: DeliveryWorld, title: str) -> str:
 def row(world: DeliveryWorld, ident: str) -> dict[str, Any] | None:
     async def read() -> dict[str, Any] | None:
         found = await world.services.store.fetchone(
-            "SELECT outcome, release_ref, reason, candidates, planned, picked, title, artist,"
+            "SELECT outcome, release_ref, reason, candidates, plan, picked, title, artist,"
             " owned_songs, release_tracks FROM album_matches WHERE album_id = ?",
             [ident],
         )
@@ -229,20 +232,22 @@ def view(world: DeliveryWorld, ident: str, client: str = "viewer") -> dict[str, 
     return dict(viewer.ok("getAlbum", {"id": ident})["album"])
 
 
-def review_row(world: DeliveryWorld, album: Album, reason: str) -> str:
-    """A review row as any earlier match may have left it - without the album's name and
-    counts, as some rows have them."""
-    ident = album_id(world, album.title)
+def run_check(world: DeliveryWorld) -> None:
+    """One run of the background check."""
+    library_pass = world.services.library_pass
+    assert library_pass is not None
 
-    async def write() -> None:
-        await world.services.store.execute(
-            "INSERT INTO album_matches (album_id, scope, outcome, reason, candidates,"
-            " checked_at) VALUES (?, 'demo.xx', 'review', ?, '', ?)",
-            [ident, reason, time.time()],
-        )
+    async def run() -> None:
+        assert library_pass is not None
+        assert await library_pass.run_once() is not None
 
-    world.server.call(write)
-    return ident
+    world.server.call(run)
+
+
+def fills_of(world: DeliveryWorld) -> Any:
+    fills = world.services.fills
+    assert fills is not None
+    return fills
 
 
 def test_several_editions_are_settled_by_a_pick(world: DeliveryWorld, replay: Replay) -> None:
@@ -289,57 +294,72 @@ def test_a_release_numbered_differently_is_picked_and_keeps_its_numbers(
     assert added[:2] == [(1, "COPPER."), (2, "PAPER.")] and len(added) == 12
 
 
-@pytest.mark.parametrize(
-    ("auto_pick", "duplicate_additions", "refusal"),
-    [
-        (True, False, None),
-        (False, False, "owned track's position"),
-        (True, True, "two tracks to add"),
-    ],
-)
-def test_manual_numbering_follows_the_pick_setting_and_keeps_added_positions_unique(
-    navidrome_factory: NavidromeFactory,
-    tmp_path: Path,
-    auto_pick: bool,
-    duplicate_additions: bool,
-    refusal: str | None,
+@pytest.mark.parametrize("duplicate_additions", [False, True])
+def test_a_chosen_edition_keeps_its_numbering_and_added_positions_unique(
+    navidrome_factory: NavidromeFactory, tmp_path: Path, duplicate_additions: bool
 ) -> None:
+    """Change edition before any use: the chosen release may put a song where an owned one
+    is (it keeps its numbering, as a pick does), never two songs to add at one place; only
+    the album's match changes, and its first use fills it from the chosen release."""
     replay = replay_for_picks()
+    other = _copy(replay, "900000101", "900009101")["body"]
     if duplicate_additions:
-        replay.by_path["albums/900000101"]["body"]["tracks"][1]["number"] = 1
+        other["tracks"][1]["number"] = 1
     with world_with(navidrome_factory, tmp_path, [RENUMBERED], replay) as world:
-        fills = world.services.fills
-        assert fills is not None
-        fills.auto_pick = auto_pick
+        fills = fills_of(world)
         ident = album_id(world, RENUMBERED.title)
         owned = {s["id"]: s["track"] for s in songs(world, ident)}
-        if refusal is not None:
-            with pytest.raises(ChoiceRefused, match=refusal):
-                world.server.call(lambda: fills.choose(ident, "demo:900000101"))
+        assert view(world, ident)["songCount"] == 14
+        before = wait_for(world, ident, "deferred")
+        assert before["release_ref"] == "demo:900000101"
+        files = world.placeholder_files()
+
+        async def change() -> Any:
+            return await fills.change_edition(ident, "demo:900009101", None)
+
+        if duplicate_additions:
+            with pytest.raises(ChoiceRefused, match="two tracks to add"):
+                world.server.call(change)
+            assert row(world, ident) == before
             assert {s["id"]: s["track"] for s in songs(world, ident)} == owned
-            assert row(world, ident) is None
             return
-        chosen = world.server.call(lambda: fills.choose(ident, "demo:900000101"))
-        assert chosen.outcome == "filled" and chosen.shares and not chosen.picked
+        decision = world.server.call(change)
+        assert (decision.outcome, decision.removed, decision.shares) == ("deferred", 0, True)
+        changed = row(world, ident) or {}
+        assert (changed["release_ref"], changed["picked"]) == ("demo:900009101", "")
+        assert changed["reason"].endswith(CHANGED) and changed["plan"]
+        assert world.placeholder_files() == files and len(songs(world, ident)) == 2
+        shown = view(world, ident)["song"]
+        assert len(shown) == 14
+        assert any(s["id"].startswith("sh.tr.demo.900009101") for s in shown)
+        world.client(client="viewer").ok("star", {"albumId": "sh.al.demo.900009101"})
         filled = songs(world, ident)
-        assert len(filled) == 14
+        assert len(filled) == 14 and (row(world, ident) or {}).get("outcome") == "filled"
         assert {s["id"]: s["track"] for s in filled if s["id"] in owned} == owned
         added = [(s.get("discNumber", 1), s["track"]) for s in filled if s["id"] not in owned]
         assert len(added) == len(set(added)) == 12
 
 
-def test_keeping_a_pick_shows_catalog_editions_and_a_manual_fill_hides_them_again(
+def test_dont_complete_hides_the_catalog_album_of_its_name_and_complete_again_undoes_it(
     navidrome_factory: NavidromeFactory, tmp_path: Path
 ) -> None:
+    """Apps never show two albums of one name (owner's decision 2026-11-26): an album an
+    administrator chose not to complete shows its own songs, the catalog's album of its name
+    is not shown beside it in searches or on the artist page, and a use of that album's
+    songs is refused. Complete again matches the album again."""
     replay = replay_for_picks()
     with world_with(navidrome_factory, tmp_path, [RENUMBERED], replay) as world:
-        fills = world.services.fills
-        assert fills is not None
+        fills = fills_of(world)
         ident = album_id(world, RENUMBERED.title)
         assert view(world, ident)["songCount"] == 14
-        assert len(songs(world, ident)) == 2
-        world.server.call(lambda: fills.keep(ident))
-        assert view(world, ident)["songCount"] == 2
+        files = world.placeholder_files()
+        decision = world.server.call(lambda: fills.dont_complete(ident, None))
+        assert (decision.outcome, decision.removed) == ("kept", 0)
+        found = row(world, ident) or {}
+        assert (found["outcome"], found["reason"], found["plan"]) == ("kept", NOT_COMPLETED, None)
+        before = replay.api_requests
+        assert view(world, ident)["songCount"] == 2  # its own songs, and nothing asked
+        assert replay.api_requests == before
         artists = world.nd.client().ok("search3", {"query": ESME})["searchResult3"]["artist"]
         [artist] = [a["id"] for a in artists if a["name"] == ESME]
         client = world.client(client="manual-choice")
@@ -349,14 +369,110 @@ def test_keeping_a_pick_shows_catalog_editions_and_a_manual_fill_hides_them_agai
             ("getArtist", {"id": artist}, "artist"),
         ):
             ids = [a["id"] for a in client.ok(method, params)[result]["album"]]
-            assert ident in ids and catalog_id in ids
-        world.server.call(lambda: fills.choose(ident, "demo:900000101"))
+            assert ident in ids and catalog_id not in ids, method
+        # A use of one of that album's songs (an app may hold its ID) is refused.
+        track = replay.by_path["albums/900000101"]["body"]["tracks"][0]["ref"]["id"]
+        refused = client.request("star", {"id": f"sh.tr.demo.{track}"}).json()
+        assert refused["subsonic-response"]["status"] == "failed"
+        assert world.placeholder_files() == files and len(songs(world, ident)) == 2
+        assert (row(world, ident) or {}).get("outcome") == "kept"
+        with pytest.raises(ChoiceRefused, match="its own songs already"):
+            world.server.call(lambda: fills.dont_complete(ident, None))
+        # Complete again: matched again, shown complete; nothing added.
+        again = world.server.call(lambda: fills.complete_again(ident))
+        assert again is not None and again.outcome == "deferred"
+        assert view(world, ident)["songCount"] == 14 and len(songs(world, ident)) == 2
         for method, params, result in (
             ("search3", {"query": ESME}, "searchResult3"),
             ("getArtist", {"id": artist}, "artist"),
         ):
             ids = [a["id"] for a in client.ok(method, params)[result]["album"]]
-            assert ident in ids and catalog_id not in ids
+            assert ident in ids and catalog_id not in ids, method
+
+
+@pytest.mark.parametrize("twins", ["explicit", "both"])
+def test_dont_complete_hides_every_catalog_edition_of_its_name(
+    navidrome_factory: NavidromeFactory, tmp_path: Path, twins: str
+) -> None:
+    """The catalog has several editions of the album's very name and year: the clean one,
+    an explicit one, and a shorter clean one (5 tracks, not 14). With Don't complete none
+    of them is shown beside the album - neither the editions the edition rules would keep
+    on a card of their own by size, nor, with clean and explicit editions both shown
+    (``twins`` "both"), the clean ones - while another album of the artist still is."""
+    replay = replay_for_picks()
+    explicit = _copy(replay, "900000101", "900009104")["body"]
+    explicit.update(explicit=True, clean=False)
+    for track in explicit["tracks"]:
+        track.update(explicit=True, clean=False)
+    shorter = _copy(replay, "900000101", "900009105")["body"]
+    shorter.update(tracks=shorter["tracks"][:5], track_count=5)
+    esme = {"ref": {"catalog": "demo", "id": "900000086"}, "name": ESME}
+    listed = ("900000117", "900000101", "900009104", "900009105", GOLDEN_ID)
+    _search(replay, "esme ashdown", *listed, artists=(esme,))
+    path = "artists/900000086/releases"
+    replay.by_path[path]["body"] = [
+        {k: v for k, v in replay.by_path[f"albums/{i}"]["body"].items() if k != "tracks"}
+        for i in listed
+    ]
+    with world_with(navidrome_factory, tmp_path, [RENUMBERED], replay, {"twins": twins}) as world:
+        fills = fills_of(world)
+        ident = album_id(world, RENUMBERED.title)
+        assert view(world, ident)["songCount"] == 14
+        decision = world.server.call(lambda: fills.dont_complete(ident, None))
+        assert decision.outcome == "kept"
+        artists = world.nd.client().ok("search3", {"query": ESME})["searchResult3"]["artist"]
+        [artist] = [a["id"] for a in artists if a["name"] == ESME]
+        client = world.client(client="every-edition")
+        same_name = {f"sh.al.demo.{i}" for i in ("900000101", "900009104", "900009105")}
+        for method, params, result in (
+            ("search3", {"query": ESME}, "searchResult3"),
+            ("getArtist", {"id": artist}, "artist"),
+        ):
+            ids = [a["id"] for a in client.ok(method, params)[result]["album"]]
+            assert ident in ids and not same_name & set(ids), (method, ids)
+            assert "sh.al.demo.900000117" in ids, method  # another album: shown
+
+
+def test_dont_complete_hides_the_songs_of_the_catalog_albums_it_hides(
+    navidrome_factory: NavidromeFactory, tmp_path: Path
+) -> None:
+    """With Don't complete the catalog's album of the name is hidden, and so are its songs
+    the owned album does not have - in a search's songs and in the artist's top songs - while
+    the owned album's songs and other albums' songs stay. Shown complete before, the album's
+    missing songs were its own and showed."""
+    replay = replay_for_picks()
+    pale = replay.by_path["albums/900000101"]["body"]["tracks"]
+    other = replay.by_path["albums/900000203"]["body"]["tracks"][1]  # another album's song
+    _search(replay, "pale rivers.", "900000101")
+    replay.searches["pale rivers."]["body"]["songs"] = [*pale[:3], other]
+    path = "artists/900000086/top-songs"
+    replay.by_path[path] = {"name": "top-esme", "path": path, "status": 200,
+                            "body": [*pale[:2], other]}  # fmt: skip
+    catalog_only = {f"sh.tr.demo.{t['ref']['id']}" for t in pale[:3]}
+    elsewhere = f"sh.tr.demo.{other['ref']['id']}"
+    with world_with(navidrome_factory, tmp_path, [RENUMBERED], replay) as world:
+        fills = fills_of(world)
+        ident = album_id(world, RENUMBERED.title)
+        assert view(world, ident)["songCount"] == 14
+        wait_for(world, ident, "deferred")
+        client = world.client(client="not-completed")
+
+        def top() -> set[str]:
+            found = client.ok("getTopSongs", {"artist": ESME})["topSongs"].get("song", [])
+            return {s["id"] for s in found if s["id"].startswith("sh.")}
+
+        albums, tracks = catalog_found(client, "pale rivers.")
+        assert albums == set() and tracks == catalog_only | {elsewhere}, (albums, tracks)
+        assert top() == {f"sh.tr.demo.{t['ref']['id']}" for t in pale[:2]} | {elsewhere}
+        decision = world.server.call(lambda: fills.dont_complete(ident, None))
+        assert decision.outcome == "kept"
+        found = client.ok("search3", {"query": "pale rivers."})["searchResult3"]
+        assert ident in {a["id"] for a in found["album"]}
+        owned = {s["id"] for s in songs(world, ident)}
+        assert owned <= {s["id"] for s in found["song"]}  # its own songs stay
+        albums, tracks = catalog_found(client, "pale rivers.")
+        assert albums == set() and tracks == {elsewhere}, (albums, tracks)
+        assert top() == {elsewhere}
 
 
 def test_an_album_no_release_completes_shows_the_catalog_s_editions_beside_it(
@@ -367,7 +483,7 @@ def test_an_album_no_release_completes_shows_the_catalog_s_editions_beside_it(
     )
     album = view(world, golden)
     assert album["songCount"] == 1  # the owned song only
-    found = wait_for(world, golden, "review")
+    found = wait_for(world, golden, "none")  # not completed
     assert found["reason"] == OTHER_TITLES and not found["picked"]
     for ident in (editions, renumbered):  # matched (picked): their editions stay hidden
         view(world, ident, "settler")
@@ -388,161 +504,145 @@ def test_an_album_no_release_completes_shows_the_catalog_s_editions_beside_it(
     assert catalog_album["songCount"] == 14 and len(songs(world, golden)) == 1
 
 
-def test_with_the_setting_off_such_an_album_goes_to_review_and_a_view_settles_it_later(
-    world: DeliveryWorld,
-) -> None:
-    fills = world.services.fills
-    assert fills is not None
-    ident = album_id(world, SALT.title)
-    client = world.client(client="salt")
-    fills.auto_pick = False
-    try:
-        assert view(world, ident)["songCount"] == 1  # Navidrome's answer
-        found = wait_for(world, ident, "review")
-        assert (found["reason"], found["picked"]) == (SEVERAL, "")
-        assert view(world, ident)["songCount"] == 1  # not matched again
-        # Not matched: the catalog's edition shows beside it.
-        listed = client.ok("search3", {"query": "salt 2"})["searchResult3"]["album"]
-        assert [a["name"] for a in listed].count("Salt 2") == 2
-    finally:
-        fills.auto_pick = True
-    album = view(world, ident)  # the review is settled now, at once
-    assert album["songCount"] == 13
-    found = wait_for(world, ident, "deferred")
-    assert found["picked"] == SEVERAL
-    listed = client.ok("search3", {"query": "salt 2"})["searchResult3"]["album"]
-    assert [a["id"] for a in listed if a["name"] == "Salt 2"] == [ident]
-
-
-def test_an_earlier_review_row_is_settled_when_the_album_is_viewed(world: DeliveryWorld) -> None:
-    ident = review_row(world, STONES, SEVERAL)
-    album = view(world, ident)
-    assert album["songCount"] == 9
-    found = wait_for(world, ident, "deferred")
-    assert found["picked"] == SEVERAL
-    # Written as for a new match.
-    assert (found["title"], found["artist"]) == (STONES.title, STONES.artist)
-    assert (found["owned_songs"], found["release_tracks"]) == (1, 9)
-
-
-@pytest.fixture
-def admin(world: DeliveryWorld) -> Iterator[Browser]:
-    browser = Browser(world.server.base_url)
-    assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
-    yield browser
-    browser.close()
-
-
-def picks_row(page: str, title: str) -> str:
-    section = page.split('id="picked"', 1)[1]
-    found = [r for r in section.split("<tr>") if f'<span class="cell-title">{title}</span>' in r]
-    assert found, title
-    return found[0]
-
-
-def act(admin: Browser, ident: str, **fields: str) -> None:
-    sent = {"csrf": admin.csrf(), "page": "1", "list": "picked", **fields}
-    answer = admin.post(f"library/review/{ident}", sent)
-    assert answer.status_code == 303 and answer.headers["location"].endswith("#picked")
-
-
-def settle(world: DeliveryWorld, ident: str) -> None:
-    deadline = time.monotonic() + 90
-    while world.app.dashboard.jobs.running(ident) is not None:
-        assert time.monotonic() < deadline, "the background action did not finish"
-        time.sleep(0.2)
-
-
-def test_the_library_page_lists_the_picks_with_the_review_actions(
-    world: DeliveryWorld, admin: Browser
-) -> None:
-    wolves, iron = album_id(world, WOLVES.title), album_id(world, IRON.title)
-    for ident in (wolves, iron):
-        view(world, ident, "lister")
-        wait_for(world, ident, "deferred")
-    page = admin.get("library").text
-    assert '<h2 id="picked-title">Picked automatically</h2>' in page
-    listed = picks_row(page, WOLVES.title)
-    assert "Several releases fit the owned songs; this is the most likely." in listed
-    assert "Shown complete; filled when used." in listed
-    options = re.findall(r'<option value="(demo:\d+)">', listed)
-    assert options == ["demo:900000182", "demo:900009182"]
-    for action in ("fill", "keep", "rematch"):
-        assert f'name="action" value="{action}"' in listed
-    # Match again: picked again.
-    act(admin, wolves, action="rematch")
-    settle(world, wolves)
-    assert (row(world, wolves) or {}).get("picked") == SEVERAL
-    # Fill from the other edition: filled from it, no longer a pick.
-    act(admin, wolves, action="fill", release="demo:900009182")
-    settle(world, wolves)
-    found = row(world, wolves) or {}
-    assert (found["outcome"], found["release_ref"], found["picked"]) == (
-        "filled", "demo:900009182", "")  # fmt: skip
+def test_a_pick_s_edition_can_change_until_its_songs_are_added(world: DeliveryWorld) -> None:
+    """While nothing is added, Change edition only changes the album's match: it is shown
+    complete with the chosen release at once, no longer as a pick, nothing written; a
+    release that cannot complete it is refused."""
+    fills = fills_of(world)
+    wolves = album_id(world, WOLVES.title)
+    view(world, wolves, "lister")
+    found = wait_for(world, wolves, "deferred")
+    assert (found["picked"], found["release_ref"]) == (SEVERAL, "demo:900000182")
+    files = world.placeholder_files()
+    for release, why in (
+        ("demo:900000182", "the album is completed from this release"),
+        ("demo:900000101", "an owned track is not on this release"),
+        ("other:900000182", "a release of another catalog"),
+        ("demo:999999999", "the catalog has no such release"),
+    ):
+        with pytest.raises(ChoiceRefused, match=why):
+            world.server.call(lambda r=release: fills.change_edition(wolves, r, None))
+    assert row(world, wolves) == found
+    decision = world.server.call(lambda: fills.change_edition(wolves, "demo:900009182", None))
+    assert (decision.outcome, decision.removed) == ("deferred", 0)
+    changed = row(world, wolves) or {}
+    assert (changed["outcome"], changed["release_ref"], changed["picked"]) == (
+        "deferred", "demo:900009182", "")  # fmt: skip
+    assert sorted(changed["candidates"].split(",")) == ["demo:900000182", "demo:900009182"]
+    assert world.placeholder_files() == files and len(songs(world, wolves)) == 1
+    shown = view(world, wolves, "after-change")["song"]
+    assert len(shown) == 19 and any(s["id"].startswith("sh.tr.demo.900009182") for s in shown)
+    # Its first use fills it from the chosen release.
+    world.client(client="lister").ok("star", {"albumId": wolves})
+    filled = row(world, wolves) or {}
+    assert (filled["outcome"], filled["release_ref"]) == ("filled", "demo:900009182")
     assert len(songs(world, wolves)) == 19
-    # Keep as it is: kept, no longer a pick.
-    act(admin, iron, action="keep")
-    found = row(world, iron) or {}
-    assert (found["outcome"], found["picked"]) == ("kept", "")
-    page = admin.get("library").text
-    assert f">{WOLVES.title}<" not in page.split('id="picked"', 1)[-1]
-    assert f">{IRON.title}<" not in page.split('id="picked"', 1)[-1]
 
 
-def run_pass(world: DeliveryWorld) -> None:
-    """One run of the library pass as a dry run."""
-    library_pass = world.services.library_pass
-    assert library_pass is not None
-    library_pass.mode = "dry_run"
-
-    async def run() -> None:
-        assert library_pass is not None
-        assert await library_pass.run_once() is not None
-
-    try:
-        world.server.call(run)
-    finally:
-        library_pass.mode = "off"
+OTHER_YEAR = "900009417"  # "CRIMSON." again, of 2024 and with other songs after the 2nd
 
 
-def test_the_library_pass_settles_an_earlier_review_row(
+def replay_with_another_year() -> Replay:
+    """The demo records, with "CRIMSON." also as an edition of another year whose songs
+    after the owned two are others (other titles and recordings), as the NaviBeat check of
+    2026-11-26 had it. A search for "crimson." finds both editions and three songs of each
+    that the owned album lacks; the artist's releases list both."""
+    replay = replay_for_picks()
+    other = _copy(replay, "900000117", OTHER_YEAR)["body"]
+    other["release_date"] = "2024-03-10"
+    for n, track in enumerate(other["tracks"], 1):
+        track["release_date"] = "2024-03-10"
+        if n > 2:
+            track.update(title=f"{track['title']} (2024)", isrc=f"ZZSHJ94{n:05d}")
+    original = replay.by_path["albums/900000117"]["body"]["tracks"]
+    for term in ("crimson.", "esme ashdown crimson."):
+        _search(replay, term, "900000117", OTHER_YEAR)
+    replay.searches["crimson."]["body"]["songs"] = [*original[2:5], *other["tracks"][2:5]]
+    body = {k: v for k, v in other.items() if k != "tracks"}
+    replay.by_path["artists/900000086/releases"]["body"].append(body)
+    return replay
+
+
+def catalog_found(client: Any, term: str) -> tuple[set[str], set[str]]:
+    """The catalog albums and songs a search adds."""
+    found = client.ok("search3", {"query": term})["searchResult3"]
+    albums = {a["id"] for a in found.get("album", []) if a["id"].startswith("sh.")}
+    tracks = {s["id"] for s in found.get("song", []) if s["id"].startswith("sh.")}
+    return albums, tracks
+
+
+@pytest.mark.parametrize("cache", ["fresh", "warm"])
+def test_after_change_edition_the_chosen_edition_is_hidden_and_the_old_one_s_songs_too(
+    navidrome_factory: NavidromeFactory, tmp_path: Path, cache: str
+) -> None:
+    """Apps never show two albums of one name: an owned album shown complete hides the
+    catalog's card of the release it is completed from - the one chosen by Change edition
+    from the change on, in a search the catalog's cache answers (``warm``: searched before
+    the change) as in a new one, and on the artist page. The songs of the edition it no
+    longer is completed from go with that edition's card; the chosen edition's songs it
+    lacks are its own and stay. Before the change the other year's edition is an album of
+    its own: its card and songs show."""
+    replay = replay_with_another_year()
+    with world_with(navidrome_factory, tmp_path, [EDITIONS], replay) as world:
+        fills = fills_of(world)
+        ident = album_id(world, EDITIONS.title)
+        assert view(world, ident)["songCount"] == 14
+        assert wait_for(world, ident, "deferred")["release_ref"] == "demo:900000117"
+        client = world.client(client=f"after-change-{cache}")
+        first = {f"sh.tr.demo.9000001{n}" for n in (21, 22, 23)}  # songs 3 to 5 of each
+        chosen = {f"sh.tr.demo.{OTHER_YEAR}{n:02d}" for n in (3, 4, 5)}
+        artists = world.nd.client().ok("search3", {"query": ESME})["searchResult3"]["artist"]
+        [artist] = [a["id"] for a in artists if a["name"] == ESME]
+        if cache == "warm":
+            albums, tracks = catalog_found(client, "crimson.")
+            assert albums == {f"sh.al.demo.{OTHER_YEAR}"}, albums
+            assert tracks == first | chosen, tracks
+            page = client.ok("getArtist", {"id": artist})["artist"]["album"]
+            assert f"sh.al.demo.{OTHER_YEAR}" in {a["id"] for a in page}
+        decision = world.server.call(
+            lambda: fills.change_edition(ident, f"demo:{OTHER_YEAR}", None)
+        )
+        assert decision.outcome == "deferred"
+        before = replay.api_requests
+        albums, tracks = catalog_found(client, "crimson.")
+        assert albums == set(), albums
+        assert tracks == chosen, tracks
+        page = client.ok("getArtist", {"id": artist})["artist"]["album"]
+        ids = [a["id"] for a in page]
+        assert ident in ids and not {"sh.al.demo.900000117", f"sh.al.demo.{OTHER_YEAR}"} & set(ids)
+        if cache == "warm":  # the catalog's search and discography answered from the caches
+            asked = replay.log[before:]
+            assert not [e for e in asked if e.startswith(("search", "artists/"))], asked
+        assert view(world, ident)["songCount"] == 14
+
+
+def test_the_background_check_picks_as_a_view_does_and_writes_nothing(
     navidrome_factory: NavidromeFactory, tmp_path: Path, replay: Replay
 ) -> None:
     with world_with(navidrome_factory, tmp_path, [IRON, GOLDEN, STONES], replay) as world:
-        fills = world.services.fills
-        assert fills is not None
-        ident = review_row(world, IRON, SEVERAL)
-        other = review_row(world, GOLDEN, OTHER_TITLES)  # nothing a pick settles
-        stones = album_id(world, STONES.title)
-        fills.auto_pick = False  # a dry run with picks off: its plan is a review
-        try:
-            run_pass(world)
-        finally:
-            fills.auto_pick = True
-        planned = row(world, stones) or {}
-        assert (planned["outcome"], planned["planned"], planned["reason"]) == (
-            "review", 1, SEVERAL)  # fmt: skip
-        assert (row(world, ident) or {}).get("planned") == 0  # not looked at
-        # Picks on: that plan is not followed - the first view picks.
-        assert view(world, stones)["songCount"] == 9
-        assert (row(world, stones) or {}).get("picked") == SEVERAL
-        run_pass(world)
-        found = row(world, ident) or {}
-        # The dry run's plan (below the policy: to fill on first use).
-        assert (found["outcome"], found["planned"], found["picked"]) == ("deferred", 1, SEVERAL)
-        assert (found["title"], found["artist"]) == (IRON.title, IRON.artist)
-        assert (found["owned_songs"], found["release_tracks"]) == (1, 13)
-        assert (row(world, other) or {}).get("reason") == OTHER_TITLES  # left as it was
-        album = view(world, ident)  # the dry run's plan: shown complete
-        assert album["songCount"] == 13 and len(songs(world, ident)) == 1
+        iron, golden, stones = (album_id(world, a.title) for a in (IRON, GOLDEN, STONES))
+        files = world.placeholder_files()
+        run_check(world)
+        for ident, album, tracks in ((iron, IRON, 13), (stones, STONES, 9)):
+            found = row(world, ident) or {}
+            assert (found["outcome"], found["picked"]) == ("deferred", SEVERAL), album.title
+            assert (found["title"], found["artist"]) == (album.title, album.artist)
+            assert (found["owned_songs"], found["release_tracks"]) == (1, tracks)
+        assert (row(world, golden) or {}).get("reason") == OTHER_TITLES
+        assert world.placeholder_files() == files
+        before = replay.api_requests
+        run_check(world)  # matched once: nothing asked again
+        assert replay.api_requests == before
+        album = view(world, iron)  # shown complete at once, from its plan
+        assert album["songCount"] == 13 and len(songs(world, iron)) == 1
+        assert replay.api_requests == before
 
 
 def test_a_part_follows_the_album_its_release_is_picked_for(
     navidrome_factory: NavidromeFactory, tmp_path: Path, replay: Replay
 ) -> None:
     with world_with(navidrome_factory, tmp_path, [PART, WHOLE], replay) as world:
-        fills = world.services.fills
-        assert fills is not None
+        fills = fills_of(world)
         part, whole = album_id(world, PART.title), album_id(world, WHOLE.title)
         album = view(world, whole)
         assert album["songCount"] == 17
@@ -551,52 +651,49 @@ def test_a_part_follows_the_album_its_release_is_picked_for(
         reviewed = wait_for(world, part, "review")
         assert reviewed["reason"] == (
             f"part of Neve Ashdown - Northern Letters (Remastered) (album {whole}):"
-            " filled with it on first use"
+            " shown complete there"
         )
         world.client(client="viewer").ok("star", {"albumId": "sh.al.demo.900000021"})
         assert len(songs(world, whole)) == 17 and len(songs(world, part)) == 1
         assert (row(world, whole) or {}).get("outcome") == "filled"
 
-        async def match_again() -> set[str]:  # the review list's action, on the part
-            assert fills is not None
-            await fills.rematch(part)
-            await fills.fill(part, hold=True)
-            return await fills.unsettled([part, whole])
+        async def check_again() -> set[str]:  # Check again, on the part
+            await fills.check_again(part)
+            return set(await fills.unsettled([part, whole]))
 
         # Still its part, with its album's release: it hides the catalog's editions.
-        assert world.server.call(match_again) == set()
+        assert world.server.call(check_again) == set()
         again = row(world, part) or {}
         assert again["reason"].startswith("part of ") and again["release_ref"] == ("demo:900000021")
 
 
-def test_a_dry_run_settles_earlier_reviews_of_one_release_once(
+def test_the_background_check_matches_one_release_s_albums_once(
     navidrome_factory: NavidromeFactory, tmp_path: Path, replay: Replay
 ) -> None:
-    """Both albums of one release in review for several editions: one run makes the pick
-    the album's plan and the other its part; the next run has nothing to do."""
+    """Both albums of one release: one run makes the pick the album's plan and the other
+    its part; the next run has nothing to do. Left with its own songs by an administrator,
+    the album and its part still hide the catalog's editions (never two albums of one
+    name)."""
     with world_with(navidrome_factory, tmp_path, [PART, WHOLE], replay) as world:
-        whole, part = review_row(world, WHOLE, SEVERAL), review_row(world, PART, SEVERAL)
-        run_pass(world)
+        whole, part = album_id(world, WHOLE.title), album_id(world, PART.title)
+        run_check(world)
         found = row(world, whole) or {}
-        assert (found["outcome"], found["planned"], found["picked"]) == ("deferred", 1, SEVERAL)
+        assert (found["outcome"], found["picked"]) == ("deferred", SEVERAL)
         found = row(world, part) or {}
-        assert (found["outcome"], found["planned"]) == ("review", 1)
+        assert found["outcome"] == "review"
         assert found["reason"].startswith("part of Neve Ashdown - Northern Letters (Remastered)")
         before = replay.api_requests
-        run_pass(world)
+        run_check(world)
         assert replay.api_requests == before
-        fills = world.services.fills
-        assert fills is not None
+        fills = fills_of(world)
 
-        async def kept() -> tuple[set[str], set[str]]:
-            assert fills is not None
-            settled = await fills.unsettled([whole, part])
-            await fills.keep(whole)  # the owner keeps the album as it is
-            return settled, await fills.unsettled([whole, part])
+        async def not_completed() -> tuple[set[str], set[str]]:
+            settled = set(await fills.unsettled([whole, part]))
+            await fills.dont_complete(whole, None)
+            return settled, set(await fills.unsettled([whole, part]))
 
-        # Matched, the album and its part hide the catalog's editions; kept as it is, the
-        # release completes neither, and both show them.
-        assert world.server.call(kept) == (set(), {whole, part})
+        assert world.server.call(not_completed) == (set(), set())
+        assert (row(world, part) or {}).get("outcome") == "review"  # still its part
 
 
 def test_a_pick_fills_the_album_whose_new_tracks_keep_their_own_places(

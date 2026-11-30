@@ -120,7 +120,7 @@ async def _settle(w: ImportWorld, owner: str, job_id: str, state: str) -> dict[s
         status = await w.imports.status(owner, job_id, limit=500)
         if status["state"] == state:
             return status
-        if status["state"] in ("paused", "cancelled"):
+        if status["state"] in ("paused", "canceled"):
             raise AssertionError(status)
         assert await w.imports.tick(), status
     raise AssertionError(f"the import did not reach {state}")

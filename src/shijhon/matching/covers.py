@@ -2,8 +2,8 @@
 only for same-named albums that share no song).
 
 A cover's fingerprint is the difference hash of its picture: ffmpeg - already on the
-package's path for imports and add-on audio - scales it to 9x8 grey pixels, and each bit
-says whether a pixel is brighter than its right neighbour. A smaller, recompressed or
+package's path for imports and add-on audio - scales it to 9x8 gray pixels, and each bit
+says whether a pixel is brighter than its right neighbor. A smaller, recompressed or
 slightly cropped copy of the same cover keeps nearly every bit; another picture changes
 about half of them. Input reaches ffmpeg on stdin only (the pipe protocol, at most 16 MiB),
 under a wall deadline.

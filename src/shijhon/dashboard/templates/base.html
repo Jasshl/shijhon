@@ -11,7 +11,9 @@
 <a class="skip-link" href="#main">Skip to content</a>
 {% from "_macros.html" import legal, icon %}
 {# The navigation, the account, Appearance and Audio quality: in the sidebar on wide screens, behind
-   "Menu" on narrow ones. The two copies are never shown together (display: none). A page with
+   "Menu" on narrow ones. The two copies are never shown together (display: none). Under
+   "Server", administrators find a setting by its words (settings_find.js, on the Server
+   pages; without it, the field's form opens a page of results). A page with
    something waiting for an administrator (``attention``: albums to review, add-ons to sign in
    to) carries its count; "Menu" a dot while it is closed. #}
 {% macro navigation(where) %}
@@ -19,6 +21,12 @@
 <nav class="sections" aria-label="Sections">
 {% for heading, items in nav %}
   <p class="sections-heading" id="{{ where }}-{{ heading|lower }}">{{ heading }}</p>
+{% if heading == "Server" %}
+  <form class="find" method="get" action="{{ prefix }}/settings/find" role="search" aria-label="Settings" data-index="{{ prefix }}/settings/find.json">
+    <label class="visually-hidden" for="{{ where }}-find">Find a setting</label>
+    <input class="find-field" id="{{ where }}-find" name="q" type="search" placeholder="Find a setting" autocomplete="off" spellcheck="false" maxlength="200">
+  </form>
+{% endif %}
   <ul aria-labelledby="{{ where }}-{{ heading|lower }}">
 {% for key, label in items %}
     <li><a href="{{ prefix }}/{{ key }}"{% if key == current %} aria-current="page"{% endif %}>{{ icon(key) }}<span>{{ label }}</span>{% if key in counts %}<span class="nav-count" aria-hidden="true">{{ counts[key][0]|count }}</span><span class="visually-hidden">, {{ counts[key][1] }}</span>{% endif %}</a></li>
@@ -82,5 +90,8 @@
 </footer>
 </div>
 </div>
+{% if find_script|default(false) %}
+<script src="{{ prefix }}/static/settings_find.js" defer></script>
+{% endif %}
 </body>
 </html>

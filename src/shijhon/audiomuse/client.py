@@ -75,7 +75,7 @@ class Concepts:
 
 
 class NotFound(Exception):
-    """AudioMuse-AI has no such song (or no path, no neighbours)."""
+    """AudioMuse-AI has no such song (or no path, no neighbors)."""
 
 
 class Refused(SoundUnavailable):

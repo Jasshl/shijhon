@@ -2,8 +2,9 @@
 (() => {
   "use strict";
   const original = window.fetch.bind(window);
-  const nativeReads = /^\/api\/(song|album|artist|genre|tag)(\/[^/]+)?\/?$/;
-  const restReads = /^\/rest\/(getAlbumList2?|getAlbum|getArtist|getArtists|getIndexes|getGenres|getMusicDirectory|getRandomSongs|getSongsByGenre|search2|search3|getScanStatus)(\.view)?$/;
+  // (Not anchored at the start: under a path prefix these paths come after it.)
+  const nativeReads = /\/api\/(song|album|artist|genre|tag)(\/[^/]+)?\/?$/;
+  const restReads = /\/rest\/(getAlbumList2?|getAlbum|getArtist|getArtists|getIndexes|getGenres|getMusicDirectory|getRandomSongs|getSongsByGenre|search2|search3|getScanStatus)(\.view)?$/;
   const wait = (milliseconds, signal) => new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason || new DOMException("Aborted", "AbortError"));

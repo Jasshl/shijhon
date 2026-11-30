@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import html
 import json
 import re
 import shutil
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 from aiolimiter import AsyncLimiter
@@ -20,11 +23,25 @@ from pydantic import SecretStr
 from shijhon.catalog.base import SearchResults
 from shijhon.catalog.cache import CachedCatalog
 from shijhon.catalog.model import CatalogRef, CatalogRelease, release_from_data
+from shijhon.dashboard import app as dashboard_app
+from shijhon.dashboard import auth as dashboard_auth
+from shijhon.dashboard import signin_pages
+from shijhon.dashboard.auth import SUPERSEDED, navidrome_login, recorded_epoch
+from shijhon.dashboard.core import SESSION_COOKIE
 from shijhon.dashboard.playlists import definition
-from shijhon.playlists.model import Connection, Definition, PlaylistError, Track, fingerprint
+from shijhon.playlists.model import (
+    NO_SAVED_SIGN_IN,
+    REFUSED_FOR_NOW,
+    Connection,
+    Definition,
+    PlaylistError,
+    Track,
+    fingerprint,
+)
 from shijhon.playlists.service import Playlists, release_fingerprint
 from tests.conftest import NavidromeFactory
-from tests.harness.dashboard import Browser, forms
+from tests.harness.agents import consent_page
+from tests.harness.dashboard import PATH, Browser, forms
 from tests.harness.delivery import DeliveryWorld, delivery_world
 from tests.harness.library import Album, write_album
 from tests.harness.library import Track as OwnedTrack
@@ -57,7 +74,7 @@ def world(
         return SearchResults(songs=tuple(s for s in SONGS if s.title in term))
 
     catalog.search = search  # type: ignore[method-assign]
-    with delivery_world(nd, tmp_path_factory.mktemp("playlist"), catalog=catalog) as w:
+    with delivery_world(nd, tmp_path_factory.mktemp("playlist"), catalog=catalog, agents=True) as w:
         w.app.dashboard.attempts.limit = 10000
         service = w.services.playlists
         assert service
@@ -120,7 +137,6 @@ def admin(world: DeliveryWorld) -> Iterator[Browser]:
         response = browser.submit(
             "playlists",
             {
-                "password": ADMIN_PASSWORD,
                 "history_user": "invented-history",
                 "history_key": HISTORY_KEY,
                 "history_source": "manual",
@@ -663,10 +679,12 @@ def test_recreated_username_cannot_read_previous_owner_history(
         assert "Private old mix" not in browser.get(f"playlists/{mix}").text
         assert browser.post("playlists/forget", {"csrf": browser.csrf()}).status_code == 303
         assert world.server.call(lambda: service.repo.connection("old-helper-id")) is not None
+        # Forgetting the settings forgets the saved sign-in: a new sign-in saves one.
+        assert "Sign in again to make playlists here" in browser.get("playlists").text
+        assert browser.sign_in("helper", "invented-helper-password", again=True).status_code == 303
         connected = browser.submit(
             "playlists",
             {
-                "password": "invented-helper-password",
                 "history_user": "new-helper-history",
                 "history_key": HISTORY_KEY,
                 "history_source": "manual",
@@ -812,23 +830,33 @@ def test_native_history_key_connection(navidrome_factory: NavidromeFactory, tmp_
             "ND_LISTENBRAINZ_ENABLED": "false",
         }
     )
+    # A person who is no administrator: Navidrome's key is read for them with Shijhon's
+    # service account, since it is the installation's.
+    nd.create_user("listener", "invented-listener-password")
     with delivery_world(nd, tmp_path, catalog=Replay().catalog()) as w:
         service = w.services.playlists
         assert service
         browser = Browser(w.server.base_url)
+
+        async def listener() -> Connection:
+            native = await service.client.login("listener", "invented-listener-password", "::1")
+            found = await service.repo.connection(native["id"])
+            assert found
+            return found
+
         try:
-            assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
-            assert 'value="navidrome" selected' in browser.get("playlists").text
+            assert browser.sign_in("listener", "invented-listener-password").status_code == 303
+            page = browser.get("playlists")
+            assert 'value="navidrome" selected' in page.text
+            assert 'name="password"' not in page.text
             response = browser.submit(
-                "playlists",
-                {"password": ADMIN_PASSWORD, "history_user": "invented-history"},
-                "playlists/connection",
+                "playlists", {"history_user": "invented-history"}, "playlists/connection"
             )
             assert response.status_code == 303, response.text
-            owner = w.server.call(lambda: connected_admin(service))
+            owner = w.server.call(listener)
             assert owner.history_key.get_secret_value() == HISTORY_KEY
             assert owner.history_source == "navidrome"
-            assert nd.login()["token"] not in owner.stored()
+            assert nd.login("listener", "invented-listener-password")["token"] not in owner.stored()
             assert "linkToken" not in owner.stored()
             assert (
                 browser.submit(
@@ -836,7 +864,7 @@ def test_native_history_key_connection(navidrome_factory: NavidromeFactory, tmp_
                 ).status_code
                 == 303
             )
-            assert w.server.call(lambda: connected_admin(service)).history_key == owner.history_key
+            assert w.server.call(listener).history_key == owner.history_key
             refused = browser.submit(
                 "playlists", {"history_source": "manual"}, "playlists/connection"
             )
@@ -850,22 +878,516 @@ def test_native_history_key_connection(navidrome_factory: NavidromeFactory, tmp_
                 ).status_code
                 == 303
             )
-            refused = browser.submit(
-                "playlists", {"history_source": "navidrome"}, "playlists/connection"
+            assert w.server.call(listener).history_source == "manual"
+            # Back to Navidrome's key, without a password.
+            assert (
+                browser.submit(
+                    "playlists", {"history_source": "navidrome"}, "playlists/connection"
+                ).status_code
+                == 303
             )
-            assert "Enter your Navidrome password to read" in refused.text
-            assert w.server.call(lambda: connected_admin(service)).history_source == "manual"
+            back = w.server.call(listener)
+            assert back.history_source == "navidrome"
+            assert back.history_key.get_secret_value() == HISTORY_KEY
+
+            def history() -> tuple[str, str, str]:
+                saved = w.server.call(listener)
+                return (
+                    saved.history_source,
+                    saved.history_user,
+                    saved.history_key.get_secret_value(),
+                )
+
+            def save(changes: dict[str, str]) -> None:
+                answer = browser.submit("playlists", changes, "playlists/connection")
+                assert answer.status_code == 303, answer.text
+
+            # A blank username turns history off; Navidrome's key stays, for radio.
+            save({"history_user": ""})
+            assert history() == ("navidrome", "", HISTORY_KEY)
+            # A switch to an API key, with the username blank and no key entered, carries
+            # Navidrome's key over to neither source: no key is kept.
+            save({"history_source": "manual"})
+            assert history() == ("manual", "", "")
+            save({"history_source": "navidrome", "history_user": "invented-history"})
+            assert history() == ("navidrome", "invented-history", HISTORY_KEY)
+            save({"history_source": "manual", "history_user": "", "history_key": ""})
+            assert history() == ("manual", "", "")
+            save({"history_source": "navidrome", "history_user": "invented-history"})
             assert all(
-                HISTORY_KEY not in r.text and "invented-manual-key" not in r.text
+                HISTORY_KEY not in r.text
+                and "invented-manual-key" not in r.text
+                and "invented-listener-password" not in r.text
                 for r in browser.seen
             )
-            # Reading the application key has not linked a personal account.
+            # Reading the application key has linked no account.
             assert nd.native("GET", "lastfm/link").json()["status"] is False
+            jwt = nd.login("listener", "invented-listener-password")["token"]
+            linked = httpx.get(
+                f"{nd.base_url}/api/lastfm/link",
+                headers={"x-nd-authorization": f"Bearer {jwt}"},
+                timeout=10,
+            ).json()
+            assert linked["status"] is False
             page = browser.get("playlists")
             assert "; script-src 'self'" in page.headers["content-security-policy"]
-            assert "connect-src" not in page.headers["content-security-policy"]
+            assert "; connect-src 'self'" in page.headers["content-security-policy"]
+
+            # Navidrome turns Last.fm off. A changed username needs the key read now, so it
+            # is not saved; saving unchanged settings keeps the key they have.
+            nd.restart({"ND_LASTFM_ENABLED": "false"})
+            refused = browser.submit(
+                "playlists", {"history_user": "another-history"}, "playlists/connection"
+            )
+            assert "key is unavailable" in refused.text
+            kept = w.server.call(listener)
+            assert kept.history_user == "invented-history"
+            assert kept.history_key.get_secret_value() == HISTORY_KEY
+            assert browser.submit("playlists", {}, "playlists/connection").status_code == 303
+            kept = w.server.call(listener)
+            assert kept.history_user == "invented-history"
+            assert kept.history_key.get_secret_value() == HISTORY_KEY
+            # Turning history off keeps the key saved from Navidrome; a switch to an API key
+            # with none entered keeps none, also while Navidrome can't give its key.
+            save({"history_user": ""})
+            assert history() == ("navidrome", "", HISTORY_KEY)
+            save({"history_source": "manual"})
+            assert history() == ("manual", "", "")
+            assert all(HISTORY_KEY not in r.text for r in browser.seen)
         finally:
             browser.close()
+
+
+def test_one_sign_in_serves_playlists_and_downloads_across_a_password_change(
+    world: DeliveryWorld,
+) -> None:
+    """After the dashboard sign-in no page asks for the Navidrome password: Playlists and
+    Downloads use the saved sign-in. A password changed in Navidrome stops it, and one new
+    sign-in renews both (Downloads at its next Prepare: a page load saves nothing). A
+    disconnect of downloads stays until **Connect downloads**, and works on a copy Navidrome
+    refuses; forgetting the playlist settings forgets the saved sign-in until the next
+    sign-in."""
+    nd = world.nd
+    first_password, second_password = "invented-first-password", "invented-second-password"
+    user_id = nd.create_user("changer", first_password)
+    service, downloads = world.services.playlists, world.services.downloads
+    assert service and downloads
+    browser = Browser(world.server.base_url)
+
+    def saved() -> tuple[str, str]:
+        """The salted tokens saved for Playlists and for Downloads ("" for none)."""
+
+        async def read() -> tuple[str, str]:
+            assert service and downloads
+            connection = await service.repo.connection(user_id)
+            row = await downloads.repo.owner(user_id)
+            stored = (
+                json.loads(row["authorization"])["token"] if row and row["authorization"] else ""
+            )
+            return (connection.token.get_secret_value() if connection else "", stored)
+
+        return world.server.call(read)
+
+    def page(path: str) -> str:
+        response = browser.get(path)
+        assert response.status_code == 200, response.text
+        assert 'name="password"' not in response.text
+        return response.text
+
+    def sign_in_link(target: str) -> str:
+        return f'href="{PATH}/sign-in?reauth=1&amp;next={PATH}/{target}"'
+
+    def prepare() -> httpx.Response:
+        return browser.post("downloads/prepare", {"csrf": browser.csrf(), "playlist": playlist})
+
+    try:
+        assert browser.sign_in("changer", first_password).status_code == 303
+        assert "Connected as changer with your sign-in." in page("playlists")
+        connection = browser.submit("playlists", {"history_user": ""}, "playlists/connection")
+        assert connection.status_code == 303, connection.text
+        own = nd.client("changer", first_password)
+        try:
+            playlist = own.request("createPlaylist", {"name": "Changer's own"}).json()[
+                "subsonic-response"
+            ]["playlist"]["id"]
+        finally:
+            own.close()
+        shown = page("downloads")
+        assert "Connected as changer" in shown and "Prepare a playlist" in shown
+        assert "Disconnect downloads" not in shown  # (nothing saved yet)
+        first, prepared = saved()
+        assert first and prepared == ""  # a page load saves nothing
+        assert prepare().status_code == 303
+        assert saved() == (first, first)
+
+        # The password changes in Navidrome: the saved sign-in no longer works.
+        account = nd.native("GET", f"user/{user_id}").json()
+        nd.native("PUT", f"user/{user_id}", json={**account, "password": second_password})
+        assert nd.login("changer", second_password)["id"] == user_id
+        shown = page("downloads")
+        # Refused once, which Navidrome's login limit would also do: "try again shortly,
+        # or sign in again after a password change", with the link.
+        assert REFUSED_FOR_NOW in shown and sign_in_link("downloads") in shown
+        assert "Connect downloads</button>" not in shown
+        assert "Disconnect downloads" in shown  # (a refused copy can be deleted)
+        refused = browser.submit("playlists", {"history_user": ""}, "playlists/connection")
+        assert REFUSED_FOR_NOW in refused.text and sign_in_link("playlists") in refused.text
+        assert saved() == (first, first)
+
+        # One new sign-in renews both, and nothing else asks for the password.
+        assert (
+            "Sign in again to continue."
+            in browser.get(f"sign-in?reauth=1&next={PATH}/downloads").text
+        )
+        signed_in = browser.sign_in(
+            "changer", second_password, next=f"{PATH}/downloads", again=True
+        )
+        assert signed_in.headers["location"] == f"{PATH}/downloads"
+        shown = page("downloads")
+        assert "Connected as changer" in shown and REFUSED_FOR_NOW not in shown
+        renewed, prepared = saved()
+        assert renewed != first and prepared == first  # (a page load saves nothing)
+        assert prepare().status_code == 303
+        assert saved() == (renewed, renewed)
+        connection = browser.submit("playlists", {"history_user": ""}, "playlists/connection")
+        assert connection.status_code == 303, connection.text
+
+        # A disconnect outlasts a sign-in; Connect downloads ends it without a password.
+        settle(world, user_id)
+        assert browser.post("downloads/disconnect", {"csrf": browser.csrf()}).status_code == 303
+        assert browser.sign_in("changer", second_password, again=True).status_code == 303
+        shown = page("downloads")
+        assert "Not connected" in shown and "Connect downloads</button>" in shown
+        assert saved()[1] == ""
+        assert browser.post("downloads/connection", {"csrf": browser.csrf()}).status_code == 303
+        assert "Connected as changer" in page("downloads")
+        assert saved()[1] == saved()[0]
+
+        # Forgetting the playlist settings forgets the saved sign-in, for both pages.
+        assert browser.post("playlists/forget", {"csrf": browser.csrf()}).status_code == 303
+        assert saved() == ("", "")
+        shown = page("playlists")
+        assert "Sign in again to make playlists here" in shown
+        assert sign_in_link("playlists") in shown
+        assert "Connect downloads</button>" in page("downloads")
+        missing = browser.post("downloads/connection", {"csrf": browser.csrf()})
+        assert NO_SAVED_SIGN_IN in missing.text and sign_in_link("downloads") in missing.text
+        assert browser.sign_in("changer", second_password, again=True).status_code == 303
+        assert "Connected as changer with your sign-in." in page("playlists")
+        assert "Connect downloads</button>" in page("downloads")  # the disconnect stays
+        assert browser.post("downloads/connection", {"csrf": browser.csrf()}).status_code == 303
+        assert "Connected as changer" in page("downloads")
+
+        # Neither password is shown or stored; only salted tokens are kept.
+        assert all(
+            first_password not in r.text and second_password not in r.text for r in browser.seen
+        )
+        rows = world.server.call(
+            lambda: service.repo.store.fetchall(
+                "SELECT o.connection, a.authorization FROM playlist_owners o"
+                " JOIN audio_owners a ON a.id = o.id WHERE o.id = ?",
+                [user_id],
+            )
+        )
+        assert len(rows) == 1
+        assert all(
+            password not in str(value)
+            for value in tuple(rows[0])
+            for password in (first_password, second_password)
+        )
+    finally:
+        browser.close()
+
+
+def settle(world: DeliveryWorld, owner: str) -> None:
+    """Wait until no preparation of ``owner`` is queued, running or canceling."""
+    downloads = world.services.downloads
+    assert downloads
+
+    async def wait() -> None:
+        assert downloads
+        with anyio.fail_after(30):
+            while await downloads.repo.store.fetchone(
+                "SELECT 1 FROM audio_batches WHERE owner=?"
+                " AND state IN ('queued','running','canceling')",
+                [owner],
+            ):
+                wake = downloads.wake
+                with anyio.move_on_after(0.05):
+                    await wake.wait()
+
+    world.server.call(wait)
+
+
+def test_a_password_change_ends_older_dashboard_sessions_at_the_next_sign_in(
+    world: DeliveryWorld,
+) -> None:
+    """A person changes the Navidrome password because they no longer trust a browser that
+    is still signed in here. A sign-in with the same password elsewhere leaves that browser
+    signed in. The first sign-in with the new password, in another browser, shows
+    Navidrome's higher token epoch and ends the older browser's session with the saved
+    sign-in's renewal: before and after the other browser renews Downloads, the older one
+    can't show or prepare Downloads or change its playlist settings, and has to sign in
+    again with the new password. Sessions signed in with that password stay."""
+    nd = world.nd
+    old_password, new_password = "invented-trusted-once", "invented-trusted-now"
+    user_id = nd.create_user("two-browsers", old_password)
+    downloads, playlists = world.services.downloads, world.services.playlists
+    assert downloads and playlists
+    older, newer = Browser(world.server.base_url), Browser(world.server.base_url)
+
+    def copy() -> str:
+        async def read() -> str:
+            assert downloads
+            row = await downloads.repo.owner(user_id)
+            return json.loads(row["authorization"])["token"] if row and row["authorization"] else ""
+
+        return world.server.call(read)
+
+    def signed_out(response: httpx.Response) -> bool:
+        return response.status_code == 303 and "/sign-in" in response.headers["location"]
+
+    try:
+        assert older.sign_in("two-browsers", old_password).status_code == 303
+        own = nd.client("two-browsers", old_password)
+        try:
+            playlist = own.request("createPlaylist", {"name": "Two browsers"}).json()[
+                "subsonic-response"
+            ]["playlist"]["id"]
+        finally:
+            own.close()
+
+        def prepare(browser: Browser, csrf: str = "") -> httpx.Response:
+            return browser.post(
+                "downloads/prepare", {"csrf": csrf or browser.csrf(), "playlist": playlist}
+            )
+
+        assert prepare(older).status_code == 303
+        stale = copy()
+        assert stale
+        settle(world, user_id)
+        # The same password in another browser: both stay signed in.
+        assert newer.sign_in("two-browsers", old_password).status_code == 303
+        assert older.get("downloads").status_code == 200
+        form = older.csrf()
+
+        account = nd.native("GET", f"user/{user_id}").json()
+        nd.native("PUT", f"user/{user_id}", json={**account, "password": new_password})
+        # Until a sign-in shows the change, the older browser stays signed in, with a copy
+        # Navidrome refuses.
+        assert REFUSED_FOR_NOW in older.get("downloads").text
+        assert newer.sign_in("two-browsers", new_password, again=True).status_code == 303
+        saved = world.server.call(lambda: playlists.repo.connection(user_id))
+        assert saved is not None and saved.epoch == 1
+
+        def refused_everything() -> None:
+            assert signed_out(older.get("downloads"))
+            assert signed_out(older.get("playlists"))
+            assert signed_out(prepare(older, form))
+            changed = older.post(
+                "playlists/connection",
+                {
+                    "csrf": form,
+                    "history_user": "invented-older-history",
+                    "history_source": "navidrome",
+                },
+            )
+            assert signed_out(changed)
+            kept = world.server.call(lambda: playlists.repo.connection(user_id))
+            assert kept is not None and not kept.history_user
+
+        refused_everything()
+        assert copy() == stale
+        # The browser that signed in with the new password renews Downloads; the older
+        # one still gets nothing of it.
+        assert "Connected as two-browsers" in newer.get("downloads").text
+        assert prepare(newer).status_code == 303
+        assert copy() == saved.token.get_secret_value() != stale
+        refused_everything()
+        # The older browser signs in again with the new password; the newer stays.
+        assert older.sign_in("two-browsers", new_password).status_code == 303
+        assert "Connected as two-browsers" in older.get("downloads").text
+        assert "Connected as two-browsers" in newer.get("downloads").text
+    finally:
+        older.close()
+        newer.close()
+
+
+class Gate:
+    """Holds the first call of a wrapped coroutine function that ``when`` picks, on the
+    served app's own loop, once that call has returned, while the test does something else;
+    then lets it go on (``release``)."""
+
+    def __init__(self, world: DeliveryWorld, when: Callable[..., bool]) -> None:
+        self.world, self.when, self.armed = world, when, True
+
+        async def events() -> tuple[anyio.Event, anyio.Event]:
+            return anyio.Event(), anyio.Event()
+
+        self.reached, self.released = world.server.call(events)
+
+    def wrap(self, original: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        async def gated(*args: Any, **kwargs: Any) -> Any:
+            value = await original(*args, **kwargs)
+            if self.armed and self.when(*args, **kwargs):
+                self.armed = False
+                self.reached.set()
+                await self.released.wait()
+            return value
+
+        return gated
+
+    def wait(self) -> None:
+        async def wait() -> None:
+            with anyio.fail_after(30):
+                await self.reached.wait()
+
+        self.world.server.call(wait)
+
+    def release(self) -> None:
+        async def release() -> None:
+            self.released.set()
+
+        self.world.server.call(release)
+
+
+def change_password(nd: Any, user_id: str, password: str) -> None:
+    """An administrator's reset in Navidrome (it raises the account's token epoch)."""
+    account = nd.native("GET", f"user/{user_id}").json()
+    nd.native("PUT", f"user/{user_id}", json={**account, "password": password})
+
+
+def signed_out(response: httpx.Response) -> bool:
+    return response.status_code == 303 and "/sign-in" in response.headers["location"]
+
+
+@pytest.mark.parametrize("winner", ["dashboard", "agent"])
+@pytest.mark.parametrize("stall", ["answered", "epoch read"])
+def test_a_sign_in_overtaken_by_a_password_change_saves_nothing_and_makes_no_session(
+    world: DeliveryWorld, monkeypatch: pytest.MonkeyPatch, winner: str, stall: str
+) -> None:
+    """A sign-in with the old password stalls after Navidrome accepted it (``answered``),
+    or also after it read the account's recorded token epoch (``epoch read``). The password
+    is reset in Navidrome, and a sign-in with the new password on the dashboard, or while
+    connecting an agent, saves the higher epoch and ends the account's dashboard sessions.
+    The stalled sign-in then saves nothing and makes no session: Navidrome refuses the
+    session token it gave (its epoch is no longer the account's), or the recorded epoch is
+    higher than its own. The newer saved sign-in and epoch stay, so a later sign-in with the
+    new password ends no session of the new password."""
+    nd, playlists = world.nd, world.services.playlists
+    assert playlists
+    name = f"overtaken-{winner}-{stall.replace(' ', '-')}"
+    old_password, new_password = "invented-overtaken-old", "invented-overtaken-new"
+    user_id = nd.create_user(name, old_password)
+    older, stalled, newer, later = (Browser(world.server.base_url) for _ in range(4))
+    try:
+        assert older.sign_in(name, old_password).status_code == 303
+        first = world.server.call(lambda: playlists.repo.connection(user_id))
+        assert first is not None and first.epoch == 0
+        if stall == "answered":
+            gate = Gate(world, lambda http, url, user, password, *a, **k: password == old_password)
+            monkeypatch.setattr(signin_pages, "navidrome_login", gate.wrap(navidrome_login))
+        else:
+            gate = Gate(world, lambda store, user: user == user_id)
+            monkeypatch.setattr(dashboard_auth, "recorded_epoch", gate.wrap(recorded_epoch))
+        with ThreadPoolExecutor(1) as pool:
+            overtaken = pool.submit(stalled.sign_in, name, old_password)
+            gate.wait()
+            change_password(nd, user_id, new_password)
+            if winner == "dashboard":
+                assert newer.sign_in(name, new_password).status_code == 303
+            else:
+                with httpx.Client(timeout=60) as http:
+                    consent_page(
+                        http, world.server.base_url, name, new_password, "status", "Winner"
+                    )
+            gate.release()
+            response = overtaken.result(timeout=60)
+        assert response.status_code == 409 and SUPERSEDED in html.unescape(response.text)
+        assert SESSION_COOKIE not in stalled.http.cookies
+        saved = world.server.call(lambda: playlists.repo.connection(user_id))
+        assert saved is not None and saved.epoch == 1
+        assert saved.token.get_secret_value() != first.token.get_secret_value()
+        kept = world.server.call(lambda: recorded_epoch(playlists.repo.store, user_id))
+        assert kept == 1
+        assert signed_out(older.get("downloads")) and signed_out(stalled.get("downloads"))
+        if winner == "dashboard":
+            assert later.sign_in(name, new_password).status_code == 303
+            assert newer.get("downloads").status_code == 200
+    finally:
+        for browser in (older, stalled, newer, later):
+            browser.close()
+
+
+@pytest.mark.parametrize("form", ["playlists", "downloads"])
+def test_a_request_admitted_before_a_password_change_takes_up_nothing_of_the_newer_sign_in(
+    world: DeliveryWorld, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    """The browser signed in with the old password sends a form, which is admitted (its
+    session and form token check out) and then waits. Meanwhile the password is reset and
+    another browser signs in with the new one, which ends the older browser's session and
+    saves the newer sign-in. The admitted request then reads that newer sign-in, finds its
+    session ended, and is sent to sign in: it saves no Last.fm settings with it, and
+    Downloads don't take it up."""
+    nd = world.nd
+    downloads, playlists = world.services.downloads, world.services.playlists
+    assert downloads and playlists
+    name = f"admitted-{form}"
+    old_password, new_password = "invented-admitted-old", "invented-admitted-new"
+    user_id = nd.create_user(name, old_password)
+    older, newer = Browser(world.server.base_url), Browser(world.server.base_url)
+
+    def copy() -> str:
+        async def read() -> str:
+            assert downloads
+            row = await downloads.repo.owner(user_id)
+            return json.loads(row["authorization"])["token"] if row and row["authorization"] else ""
+
+        return world.server.call(read)
+
+    try:
+        assert older.sign_in(name, old_password).status_code == 303
+        own = nd.client(name, old_password)
+        try:
+            playlist = own.request("createPlaylist", {"name": "Admitted"}).json()[
+                "subsonic-response"
+            ]["playlist"]["id"]
+        finally:
+            own.close()
+        token = older.csrf()
+        if form == "downloads":
+            assert older.post("downloads/prepare", {"csrf": token, "playlist": playlist})
+            settle(world, user_id)
+        stale = copy()
+        gate = Gate(world, lambda dashboard, request, *a, **k: f"/{form}/" in request.url.path)
+        original = dashboard_app.Dashboard._checked_form
+        monkeypatch.setattr(dashboard_app.Dashboard, "_checked_form", gate.wrap(original))
+        with ThreadPoolExecutor(1) as pool:
+            if form == "playlists":
+                fields = {
+                    "csrf": token,
+                    "history_source": "manual",
+                    "history_user": "invented-admitted-history",
+                    "history_key": "invented-admitted-key",
+                }
+                admitted = pool.submit(older.post, "playlists/connection", fields)
+            else:
+                fields = {"csrf": token, "playlist": playlist}
+                admitted = pool.submit(older.post, "downloads/prepare", fields)
+            gate.wait()
+            change_password(nd, user_id, new_password)
+            assert newer.sign_in(name, new_password).status_code == 303
+            gate.release()
+            response = admitted.result(timeout=60)
+        assert signed_out(response)
+        saved = world.server.call(lambda: playlists.repo.connection(user_id))
+        assert saved is not None and saved.epoch == 1 and not saved.history_user
+        assert copy() == stale
+        batches = world.server.call(lambda: downloads.repo.batches(user_id))
+        assert len(batches) == (1 if form == "downloads" else 0)
+    finally:
+        older.close()
+        newer.close()
 
 
 def test_disabled_native_history_key_keeps_existing_connection(
@@ -874,11 +1396,7 @@ def test_disabled_native_history_key_keeps_existing_connection(
     service = world.services.playlists
     assert service
     before = world.server.call(lambda: connected_admin(service)).stored()
-    response = admin.submit(
-        "playlists",
-        {"password": ADMIN_PASSWORD, "history_source": "navidrome"},
-        "playlists/connection",
-    )
+    response = admin.submit("playlists", {"history_source": "navidrome"}, "playlists/connection")
     assert "key is unavailable" in response.text
     assert 'value="navidrome" selected' in response.text
     assert world.server.call(lambda: connected_admin(service)).stored() == before
@@ -1082,11 +1600,11 @@ def test_publication_uses_existing_plan_or_falls_back_after_owned_files_vanish(
         nd,
         tmp_path,
         catalog=catalog,
-        fill={"library_pass": "dry_run", "auto_min_songs": 999999, "auto_min_share": 1.0},
+        fill={"enabled": True},  # (albums are completed only when used)
     ) as w:
         service, fills = w.services.playlists, w.services.fills
         assert service and fills
-        decision = w.server.call(lambda: fills.fill(album_id, hold=True))
+        decision = w.server.call(lambda: fills.fill(album_id))
         assert decision and decision.release and decision.outcome == "deferred"
         browser = Browser(w.server.base_url)
         try:
@@ -1095,7 +1613,6 @@ def test_publication_uses_existing_plan_or_falls_back_after_owned_files_vanish(
                 browser.submit(
                     "playlists",
                     {
-                        "password": ADMIN_PASSWORD,
                         "history_user": "invented-history",
                         "history_source": "manual",
                         "history_key": HISTORY_KEY,

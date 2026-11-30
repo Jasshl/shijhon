@@ -1,9 +1,9 @@
 "use strict";
 
 // The Library page works without scripting: the search is a form, the lists are paged
-// with links, and an action for several albums shows how far it is at each reload. This
-// adds a search that narrows the lists while it is typed, progress that updates itself,
-// and a count of the albums selected.
+// with links, and an action shows how far it is at each reload. This adds a search that
+// narrows the lists while it is typed, actions' progress and results that update
+// themselves, and a count of the albums selected.
 
 const search = document.getElementById("library-search");
 const POLL_MS = 2000;
@@ -101,10 +101,11 @@ if (search) {
   const show = async () => {
     const url = new URL(location.href);
     const words = search.value.trim();
-    const filled = url.searchParams.has("filled"); // the filled albums stay shown
+    // The filter of the completed albums stays as it is.
+    const changeable = url.searchParams.get("changeable") === "1";
     url.search = "";
     if (words) url.searchParams.set("q", words);
-    if (filled) url.searchParams.set("filled", "1");
+    if (changeable) url.searchParams.set("changeable", "1");
     url.hash = "";
     history.replaceState(null, "", url);
     for (const reset of form.querySelectorAll("[data-search-reset]")) reset.hidden = !words;

@@ -17,7 +17,7 @@
     <div class="group-head">
       <h2 id="minimum-title">Lowest quality</h2>
       <p class="group-help">A bitrate is for compressed audio (MP3, AAC, Opus…); lossless audio (FLAC, ALAC…) is accepted at any bitrate. Lossless accepts only lossless audio. Every choice but Any also needs 44.1 kHz. When the add-ons don't have a song, or only in a lower quality, its file plays.</p>
-      <p class="group-meta">{% if own %}Your choice: {{ words[chosen] }}{% else %}You use the server's default: {{ default_words }}{% endif %}</p>
+      <p class="group-help">{% if own %}Your choice: {{ words[chosen] }}{% else %}You use the server's default: {{ default_words }}{% endif %}</p>
     </div>
     <div class="rows music-card">
       <div class="row">

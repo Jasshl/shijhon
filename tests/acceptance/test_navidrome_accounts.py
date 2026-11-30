@@ -22,10 +22,11 @@ OWN = "alex"
 OWN_PASSWORD = "an invented password "  # (its trailing space is part of it)
 
 
-@pytest.fixture
-def fresh(tmp_path: Path) -> Iterator[NavidromeInstance]:
-    """A Navidrome without any account."""
-    instance = NavidromeInstance(tmp_path / "navidrome")
+@pytest.fixture(params=["", "/music"], ids=["at the root", "under a BaseURL"])
+def fresh(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[NavidromeInstance]:
+    """A Navidrome without any account: at the root of its address, and under a BaseURL
+    (its address then carries that path, and only its heartbeat stays at the root)."""
+    instance = NavidromeInstance(tmp_path / "navidrome", env={"ND_BASEURL": request.param or None})
     try:
         instance.start()
         yield instance
@@ -250,3 +251,35 @@ def test_a_service_account_that_is_no_admin_stops_the_command(
         accounts.ensure(fresh.base_url, "shijhon", password_file, account=ADMIN_USER, wait=10)
     assert not isinstance(stopped.value, accounts.Unsettled)
     assert password_file.read_text() == "the service password\n"
+
+
+def test_a_navidrome_reached_only_under_its_path_gets_its_accounts(tmp_path: Path) -> None:
+    """A Navidrome under a BaseURL behind a proxy that publishes only that path (its root
+    heartbeat is the proxy's "not found"): its Subsonic ping there says it is up, and the
+    accounts are made through the path."""
+    from tests.harness.reverse_proxy import ReverseProxy
+    from tests.harness.running import RunningServer
+
+    nd = NavidromeInstance(tmp_path / "navidrome", env={"ND_BASEURL": "/music"})
+    proxy = ReverseProxy({"/music": nd.origin}, proto="http")
+    front = RunningServer(proxy)
+    try:
+        nd.start()
+        front.start()
+        assert httpx.get(f"{front.base_url}/ping").status_code == 404
+        password_file = tmp_path / "state" / "navidrome-password"
+        own_file = tmp_path / "own-password"
+        own_file.write_text(OWN_PASSWORD + "\n")
+        accounts.ensure(
+            front.base_url + "/music",
+            "shijhon",
+            password_file,
+            account=OWN,
+            account_password_file=own_file,
+            wait=15,
+        )
+        assert signs_in(nd, "shijhon", password_file.read_text().strip())
+        assert signs_in(nd, OWN, OWN_PASSWORD)
+    finally:
+        front.stop()
+        nd.stop()

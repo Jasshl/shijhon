@@ -6,7 +6,10 @@ Layouts: ``timeline`` (SegmentTemplate and SegmentTimeline), ``duration`` (Segme
 with @duration), ``list`` (SegmentList of files), ``ranges`` (SegmentList of byte ranges
 of one file per representation, under a BaseURL), ``base`` (SegmentBase: one file each,
 edited from ``ranges``). ``sets``: 2 puts the FLAC representation into an AdaptationSet of
-its own. ``mix="mp3"``: MP3 in MP4 at 192 kbit/s and AAC at 128 kbit/s instead.
+its own. ``mix="mp3"``: MP3 in MP4 at 192 kbit/s and AAC at 128 kbit/s instead;
+``mix="alac"``: ALAC alone (ffmpeg's dash muxer names no codec for it: the manifest is given
+"alac", as a packager's says); ``mix="frag"``: the three representations with several movie
+fragments in each segment.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ LAYOUTS = {
 # The representations' IDs in the manifests (and in the segments' names).
 AAC_96, AAC_320, FLAC = "0", "1", "2"
 MP3_192, AAC_128 = "0", "1"  # (mix="mp3")
+ALAC = "0"  # (mix="alac")
 _MIXES = {
     "flac": [
         "-map", "0:a", "-map", "0:a", "-map", "0:a",
@@ -42,7 +46,11 @@ _MIXES = {
         "-c:a:0", "libmp3lame", "-b:a:0", "192k",
         "-c:a:1", "aac", "-b:a:1", "128k",
     ],
+    "alac": ["-map", "0:a", "-c:a", "alac"],
 }  # fmt: skip
+_MIXES["frag"] = _MIXES["flac"]
+# Muxer options of a mix beyond the layout's.
+_MUXING = {"frag": ["-frag_type", "duration", "-frag_duration", "0.5"]}
 
 
 def dash_audio(
@@ -65,14 +73,16 @@ def dash_audio(
         subprocess.run(
             [
                 "ffmpeg", "-nostdin", "-v", "error", "-i", str(source), *_MIXES[mix],
-                "-f", "dash", "-seg_duration", "2", *LAYOUTS[layout],
+                "-f", "dash", "-seg_duration", "2", *LAYOUTS[layout], *_MUXING.get(mix, []),
                 "-adaptation_sets", sets_arg, str(partial / "out.mpd"),
             ],
             check=True,
         )  # fmt: skip
+        manifest = partial / "out.mpd"
         if layout == "base":
-            manifest = partial / "out.mpd"
             manifest.write_text(_segment_base(manifest.read_text()))
+        if mix == "alac":
+            manifest.write_text(manifest.read_text().replace('codecs=""', 'codecs="alac"'))
         if folder.exists():
             shutil.rmtree(folder)
         partial.rename(folder)

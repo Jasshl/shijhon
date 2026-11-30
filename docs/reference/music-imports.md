@@ -34,7 +34,7 @@ An active upload keeps its admitted reservation through Stop until its private
 unfinished attempt is unlinked and that deletion is fsynced. Restart durably
 discards every interrupted unfinished attempt before marking it retryable, so a
 later Stop cannot release capacity while leaving its partial bytes. Restart also
-completes interrupted cleanup of already cancelled attempts. A file's
+completes interrupted cleanup of already canceled attempts. A file's
 received-byte/digest commit checks the live uploading job, item and admitted
 attempt in the same transaction. If receipt wins, Stop retains the full received
 reservation; if Stop wins, completion refuses and discards only that unfinished

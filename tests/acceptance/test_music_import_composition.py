@@ -22,7 +22,7 @@ def test_upload_routes_publish_only_reviewed_own_originals_and_keep_active_custo
 ):
     nd = navidrome_factory()
     owner = nd.create_user("importer", "invented-import-password")
-    other = nd.create_user("neighbour", "invented-neighbour-password")
+    other = nd.create_user("neighbor", "invented-neighbor-password")
     (nd.music / "_imports").mkdir()
     state = tmp_path.resolve() / "state"
     settings = load_settings(
@@ -52,10 +52,10 @@ def test_upload_routes_publish_only_reviewed_own_originals_and_keep_active_custo
     data = source.read_bytes()
     app = create_app(settings)
     with running(app) as server:
-        browser, neighbour = Browser(server.base_url), Browser(server.base_url)
+        browser, neighbor = Browser(server.base_url), Browser(server.base_url)
         try:
             assert browser.sign_in("importer", "invented-import-password").status_code == 303
-            assert neighbour.sign_in("neighbour", "invented-neighbour-password").status_code == 303
+            assert neighbor.sign_in("neighbor", "invented-neighbor-password").status_code == 303
             headers = {"X-CSRF-Token": browser.csrf(), "Origin": server.base_url}
             page = browser.get("collection/import")
             assert page.status_code == 200 and "Choose your music" in page.text
@@ -86,7 +86,7 @@ def test_upload_routes_publish_only_reviewed_own_originals_and_keep_active_custo
 
             job = post(base, {"request_key": "one-import"})
             path = base + "/" + job["id"]
-            assert neighbour.get("collection/import/manage").status_code == 403
+            assert neighbor.get("collection/import/manage").status_code == 403
             administrator = Browser(server.base_url)
             try:
                 assert administrator.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
@@ -116,7 +116,7 @@ def test_upload_routes_publish_only_reviewed_own_originals_and_keep_active_custo
                 headers={**headers, "Content-Type": "application/octet-stream"},
             )
             assert response.status_code == 200, response.text
-            assert neighbour.http.get(path).status_code == 404
+            assert neighbor.http.get(path).status_code == 404
             assert list((nd.music / "_imports").rglob("*.flac")) == []
             assert post(path + "/review", {})["state"] == "checking"
 
@@ -157,4 +157,4 @@ def test_upload_routes_publish_only_reviewed_own_originals_and_keep_active_custo
             server.call(selections)
         finally:
             browser.close()
-            neighbour.close()
+            neighbor.close()

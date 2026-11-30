@@ -18,7 +18,8 @@ import pytest
 from shijhon.delivery.addon import StreamInfo
 from shijhon.delivery.bulk import _Choice
 from shijhon.delivery.dash import Dash, Joined, Link
-from shijhon.delivery.playback import _BULK_LEASE, _BULK_REUSE, NoSource, Pin
+from shijhon.delivery.plays import _BULK_LEASE, _BULK_REUSE, Pin
+from shijhon.delivery.signals import NoSource
 from tests.harness.dash_fixtures import dash_audio
 from tests.unit.test_bulk import track, world
 from tests.unit.test_dash import MANIFEST, Server
@@ -188,13 +189,21 @@ async def test_complete_dash_eof_frees_all_joiners_before_local_remux_finishes(
         bulk.deliverer.settings.dash_start = "complete"
         dash = Dash(tmp_path / "dash", shutil.which("ffmpeg") or "ffmpeg")
         bulk.deliverer.dash = dash
-        remux = dash._remux
+        # (The local work after the segments came: the native file written of them, a
+        # remux where it cannot be.)
+        native_join, remux = dash._native_join, dash._remux
+
+        async def slow_native(*args: Any) -> Any:
+            remuxing.set()
+            await local_done.wait()
+            return await native_join(*args)
 
         async def slow_remux(*args: Any) -> float:
             remuxing.set()
             await local_done.wait()
             return await remux(*args)
 
+        monkeypatch.setattr(dash, "_native_join", slow_native)
         monkeypatch.setattr(dash, "_remux", slow_remux)
         pin = Pin("1", source, "demo", StreamInfo(MANIFEST, "dash"), time.monotonic())
         pin.seconds = 6
@@ -496,13 +505,21 @@ async def test_local_remux_releases_upstream_capacity_before_it_finishes(
         dash = Dash(tmp_path / "dash", shutil.which("ffmpeg") or "ffmpeg")
         bulk.deliverer.dash = dash
         remuxing, finish = anyio.Event(), anyio.Event()
-        remux = dash._remux
+        # (The local work after the segments came: the native file written of them, a
+        # remux where it cannot be.)
+        native_join, remux = dash._native_join, dash._remux
+
+        async def slow_native(*args: Any) -> Any:
+            remuxing.set()
+            await finish.wait()
+            return await native_join(*args)
 
         async def slow_remux(*args: Any) -> float:
             remuxing.set()
             await finish.wait()
             return await remux(*args)
 
+        monkeypatch.setattr(dash, "_native_join", slow_native)
         monkeypatch.setattr(dash, "_remux", slow_remux)
         answers = []
 

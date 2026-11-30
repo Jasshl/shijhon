@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -312,3 +313,48 @@ async def test_a_value_finds_its_catalog_songs_by_an_index(
     lookup = next(s for s in statements if "JOIN track_links" in s)
     plan = await recorder.store.fetchall("EXPLAIN QUERY PLAN " + lookup)
     assert not [row["detail"] for row in plan if row["detail"].startswith("SCAN")]
+
+
+def unrecordable() -> CatalogTrack:
+    """A recording whose saved catalog item ID is of another form than catalogs give now
+    (a hyphen: an early development catalog's), which ``History.record_catalog`` refuses."""
+    return replace(track(), ref=CatalogRef("dev", "1-5"), album=CatalogRef("dev", "1"))
+
+
+@pytest.mark.parametrize("favorite", [False, True])
+async def test_an_unrecordable_recording_is_passed_over_without_a_warning(
+    recorder: CollectionRequests, favorite: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A play report, scrobble or star of a song whose recording cannot be recorded records
+    the others at once, as an action kept to record later does - never a failure that is
+    logged and queued for every report (the real-app check of 2026-11-27)."""
+    recorder._tracks = AsyncMock(return_value=[track(), unrecordable()])
+    song = {"id": "native-song", "title": "Song 1", "artist": "Glass Orchard", "duration": 180,
+            "track": 1, "album": "Cloud House"}  # fmt: skip
+    recorder.upstream.send.return_value = httpx.Response(
+        200, json={"subsonic-response": {"status": "ok", "song": song}}
+    )
+    if favorite:
+        recorder.reasons = SimpleNamespace(favorited=AsyncMock())
+    recorder._answer = AsyncMock(
+        return_value=LibraryAnswer(
+            200,
+            [(b"content-type", b"application/json")],
+            b'{"subsonic-response":{"status":"ok"}}',
+        )
+    )
+    with caplog.at_level("INFO", logger="shijhon.views.collection_requests"):
+        await recorder(call("star" if favorite else "scrobble"), context(), None)
+        recorder._tracks = AsyncMock(return_value=[unrecordable()])
+        report = RestCall.build(
+            "reportPlayback", "GET", b"/rest/reportPlayback",
+            b"mediaId=native-song&mediaType=song&state=starting", [], None,
+        )  # fmt: skip
+        await recorder(report, context(), None)
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+    assert not await recorder.store.fetchone("SELECT 1 FROM collection_pending")
+    # (Verified: the recordable one only, which Navidrome's song matches as it would the
+    # other - the dev instance's songs were verified, then refused by the history.)
+    assert recorder.upstream.send.await_count == 1
+    rows = await recorder.store.fetchall("SELECT track_key FROM collection_history")
+    assert len(rows) == 1

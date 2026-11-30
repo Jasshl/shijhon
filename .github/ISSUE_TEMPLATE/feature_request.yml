@@ -1,0 +1,26 @@
+name: Feature request
+description: Something Shijhon could do, or do better.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you want to do
+      description: What you are trying to do, and what keeps you from doing it now.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How it could work
+      description: How you imagine it, in apps, on the dashboard or in the configuration.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried instead
+      description: Workarounds or other ways you considered.
+  - type: input
+    id: setup
+    attributes:
+      label: Your setup
+      description: The Shijhon version, how it is installed and the app you use, if it matters here.

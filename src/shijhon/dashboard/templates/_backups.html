@@ -1,0 +1,26 @@
+{# Diagnostics' Backups section: what the backup job last reported. #}
+<section class="group" aria-labelledby="backups-title">
+  <div class="group-head">
+    <h2 id="backups-title">Backups</h2>
+    <p class="group-help">The backup job makes backup sets of Shijhon's database, Navidrome's database and the placeholder folder as of one moment, beside Shijhon; Shijhon pauses its library writes for that moment and shows the job's last result here.</p>
+  </div>
+  <div class="rows">
+    <dl class="readout">
+{% set last = backups.last %}
+{% if not last %}
+      <div><dt>Last backup</dt><dd class="muted">None reported yet. Automatic backups are off until you turn them on (the deployment guide, “Backups”, says how).</dd></div>
+{% elif last.ok %}
+      <div><dt>Last backup</dt><dd>{{ last.at|day }}, {{ last.at|hm }} · {{ last.size|size }}{% if last.trigger == "schedule" %} · automatic{% endif %} · library writes paused {{ "%.2f"|format(last.paused_seconds) }} s</dd></div>
+      <div><dt>Set</dt><dd><code>{{ last.name }}</code>{% if last.differences %} · {{ last.differences }} kind{{ "s" if last.differences != 1 }} of difference recorded in its manifest{% endif %}</dd></div>
+{% else %}
+      <div><dt>Last backup</dt><dd><span class="status status-error"><span class="led led-error" aria-hidden="true"></span><span>Failed {{ last.at|day }}, {{ last.at|hm }}</span></span> <span class="muted">{{ last.message }}</span></dd></div>
+{% if last.last_ok_at %}
+      <div><dt>Last that worked</dt><dd>{{ last.last_ok_at|day }}, {{ last.last_ok_at|hm }}</dd></div>
+{% endif %}
+{% endif %}
+{% if last and last.trigger != "schedule" %}
+      <div><dt>Automatic</dt><dd class="muted">Not reported: turn on the backup job's schedule to have one made regularly.</dd></div>
+{% endif %}
+    </dl>
+  </div>
+</section>

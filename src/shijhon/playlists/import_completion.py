@@ -114,7 +114,7 @@ def align(previous: list[str], rows: list[int | None], current: list[str]) -> li
 def merge(
     snapshot: list[dict[str, Any]], rows: list[dict[str, Any]], missing: list[int]
 ) -> list[dict[str, Any]]:
-    """Place each newly matched entry next to its original neighbours.
+    """Place each newly matched entry next to its original neighbors.
 
     Each new entry goes right after the nearest earlier import entry still in the
     playlist (including entries placed earlier in this merge); without one, before

@@ -144,7 +144,7 @@ class Tools:
         self.preparation = preparation
         self.releases = releases  # new releases of the artists accounts follow
         self.adding = LibraryTools(self, adder)  # catalog releases added to the library
-        self.admin = AdminTools(self, host)  # the review list and the server's status
+        self.admin = AdminTools(self, host)  # the Library page's albums, the server's status
         self.setup_url = oauth.base + "/shijhon/playlists"
         self.sound_url = oauth.base + "/shijhon/sound"
         self.releases_url = oauth.base + "/shijhon/new-releases"
@@ -329,7 +329,11 @@ class Tools:
                     **administration,
                     # (Not asked, and so not said, for a connection without the permission.)
                     **({"administrator": administrator} if "admin" in token.scopes else {}),
-                    "tools": ["get_review_list", "settle_review_album", "get_server_status"],
+                    "tools": [
+                        "get_album_completion",
+                        "change_album_completion",
+                        "get_server_status",
+                    ],
                 },
                 "native_playlists": feature(("library",), []),
                 "song_facts": {
@@ -484,8 +488,8 @@ class Tools:
                 "add_to_library adds whole catalog albums to the user's library, only on "
                 "their request and with the add permission; an artist is bounded "
                 "(limits.library_addition_artist_releases unless the call says otherwise).",
-                "The review list and the server's status are for Navidrome administrators "
-                "with the admin permission, checked at every call.",
+                "The Library page's albums and the server's status are for Navidrome "
+                "administrators with the admin permission, checked at every call.",
                 "Configured AI has not been tested by a model call. Failures report an error.",
                 "OAuth authorizes music access, without delegating the agent's AI subscription.",
             ],
@@ -1447,7 +1451,7 @@ def register_tools(
         Names only: the songs may or may not be in the library or the catalog - find them
         with search_library or search_catalog, or submit them as exact artist/title tracks
         to create_playlist. Only names are sent to the sources, never the user's account or
-        history. Suggestions are hints for your own judgement.
+        history. Suggestions are hints for your own judgment.
         """
         return await tools.guarded(
             lambda: tools.listened_together(seed_song_ids or [], seed_tracks or [], count)

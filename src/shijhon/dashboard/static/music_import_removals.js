@@ -28,7 +28,7 @@
     state = value;
     if (includeUsed === null) includeUsed = !!value.include_used;
     if (el('used')) el('used').checked = includeUsed;
-    panel.hidden = value.state === 'none' && !['approved','publishing','done','cancelled'].includes(value.import_state);
+    panel.hidden = value.state === 'none' && !['approved','publishing','done','canceled'].includes(value.import_state);
     const kept = Number(value.total || 0) - Number(value.remove_files || 0);
     el('summary').textContent = `${labels[value.state] || value.state} ${value.total ? `${n(value.remove_files)} ${Number(value.remove_files) === 1 ? 'file' : 'files'} to remove; ${n(kept)} files kept available; ${n(value.removed_files)} currently removed.` : ''}`;
     if (value.newly_indexed_files) el('summary').textContent += ` ${n(value.newly_indexed_files)} files indexed after review. Review removal again to check their current identities and use.`;
@@ -36,7 +36,7 @@
     // back to) the importer's own imports; nobody else's music changes.
     if (value.linked_songs) el('summary').textContent += ` ${n(value.linked_songs)} ${Number(value.linked_songs) === 1 ? 'song was' : 'songs were'} already in the library: ${value.state === 'removed' ? 'they are out of' : 'removal takes them out of'} the importer's own imports only, and Restore brings them back.`;
     error(requestError || value.error || '');
-    el('stop').hidden = ['done','cancelled'].includes(value.import_state);
+    el('stop').hidden = ['done','canceled'].includes(value.import_state);
     if (value.state === 'removed' && value.audio_withdrawing) el('summary').textContent += ` ${n(value.audio_withdrawing)} catalog ${Number(value.audio_withdrawing) === 1 ? 'song still plays' : 'songs still play'} this import's audio: ${Number(value.audio_withdrawing) === 1 ? 'it goes' : 'they go'} back to the add-ons shortly.`;
     el('approve').hidden = reviewChanged || includeUsed !== !!value.include_used || value.state !== 'review' || !(value.remove_files || value.linked_active);
     el('approve').disabled = pending;

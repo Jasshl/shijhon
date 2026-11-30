@@ -92,7 +92,7 @@ class Importer:
             status = self.status(job)
             if status["state"] == state and status["revision"] > revision:
                 return status
-            assert status["state"] not in ("paused", "cancelled"), status
+            assert status["state"] not in ("paused", "canceled"), status
             time.sleep(0.1)
         pytest.fail(f"the import did not reach {state}: {status}")
 

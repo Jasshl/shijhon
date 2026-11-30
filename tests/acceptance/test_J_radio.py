@@ -1,25 +1,28 @@
-"""Suite J (continued) - radio from catalog items: similar songs and similar artists.
+"""Suite J (continued) - radio: similar songs and similar artists.
 
-getSimilarSongs and getSimilarSongs2 of a catalog song, album or artist that is not in
-the library, and the similarArtist list of a catalog artist's getArtistInfo(2), in JSON
-and XML. Last.fm (a stand-in here) says what is similar, asked with the Last.fm key the
-caller connected for discovery mixes: an artist and a title, no account. A song the
-library has is the library's own entry, the others are catalog songs like search results;
-none twice, up to the count. It is a view: lists are saved like discographies (an old one
-answers at once and is refreshed in the background), a radio's wait is bounded (the other
-views' budget) and ends with what is known so far, an artist's info does not wait for its
-similar artists at all, nothing is asked while a client walks pages, and whenever nothing
-can be shown - no key, the setting off, Last.fm or the catalog failing - the answer is
-the one from before: Navidrome's own empty answer. What Navidrome answers about items it
-has stays as it is.
+getSimilarSongs and getSimilarSongs2 of a song, album or artist - of the catalog's or of
+the library's, by its own ID or by the catalog ID of an item in the library -, and the
+similarArtist list of an artist's getArtistInfo(2), in JSON and XML. Last.fm (a stand-in
+here) says what is similar, asked with the Last.fm key the caller connected for discovery
+mixes: an artist and a title, no account. A song the library has is the library's own
+entry, the others are catalog songs like search results; none twice, up to the count. For
+a library item, Navidrome's own answer fills up a short radio after those songs, and the
+rest of a library artist's info stays Navidrome's. It is a view: lists are saved like
+discographies (an old one answers at once and is refreshed in the background), a radio's
+wait is bounded (the other views' budget) and ends with what is known so far, an artist's
+info does not wait for its similar artists at all, nothing is asked while a client walks
+pages, and whenever nothing can be shown - no key, the setting off, Last.fm or the catalog
+failing - the answer is the one from before: Navidrome's own answer.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
@@ -29,10 +32,12 @@ from pydantic import SecretStr
 from shijhon.catalog.model import release_from_data
 from shijhon.config import ListenBrainzSettings
 from shijhon.delivery import pacing
+from shijhon.matching.normalize import fold
 from shijhon.playlists.model import Connection
+from shijhon.views import additions as additions_module
 from shijhon.views import radio as radio_module
 from shijhon.views.bursts import Bursts
-from shijhon.views.radio import CatalogRadio
+from shijhon.views.radio import Radio
 from tests.acceptance.test_J_contract import check
 from tests.conftest import NavidromeFactory
 from tests.harness import xsd
@@ -87,6 +92,38 @@ OWNED_SONG = FAIRBANKS["Golden Rivers"]
 OWNED = Album(
     "Jonah Fairbanks", "Own Rivers", (Track("Golden Rivers", 1, isrc=OWNED_SONG["isrc"]),)
 )
+# Another recording of a catalog song, under its artist and title (a live take: other
+# length and ISRC): never the catalog's song in a radio.
+OTHER_TAKE = Album(
+    "Silas Prescott", "Live Rooms", (Track("Glass Stones", 1, seconds=4.0, isrc="ZZOTHER00001"),)
+)
+# An artist the library has whose song the catalog does not have, and a compilation.
+KESSEL = "Mira Kessel"
+ONLY_OURS = Album(KESSEL, "Attic Hours", (Track("Low Ceiling", 1),))
+COMPILATION = Album(
+    "Various Artists",
+    "Summer Mix",
+    (
+        Track("Night Bus", 1, artists=(OKAFOR,)),
+        Track("Paper Kites", 2, artists=(KESSEL,)),
+        Track("Harbor Lamps", 3, artists=("Silas Prescott",)),
+        Track("Night Bus (Reprise)", 4, artists=(OKAFOR,)),
+    ),
+    compilation=True,
+)
+# Compilations credited to a curator: of two performers, and of one.
+CURATED = Album(
+    "DJ Marlow",
+    "Marlow Selects",
+    (Track("Late Train", 1, artists=(OKAFOR,)), Track("Rooftops", 2, artists=(KESSEL,))),
+    compilation=True,
+)
+ONE_PERFORMER = Album(
+    "DJ Marlow",
+    "Marlow After Hours",
+    (Track("Owl Hour", 1, artists=(OKAFOR,)), Track("Owl Hour II", 2, artists=(OKAFOR,))),
+    compilation=True,
+)
 # A song's radio starts here: a duo's song whose title names a featured artist.
 SEED = fixture("song-duo-feat")["body"]
 SEED_ID = f"sh.tr.demo.{SEED['ref']['id']}"
@@ -125,6 +162,31 @@ THIN = fixture("song-feat-album-version")["body"]
 THIN_ID = f"sh.tr.demo.{THIN['ref']['id']}"
 VERSIONS = "Open Lanterns (Faded 3)"  # three recordings of it, each with its own ISRC
 OKAFOR_TOP = list(OKAFOR_SONGS.values())[:7]
+# What Last.fm lists as similar to library songs: the owned one (its own recording at the
+# catalog listed second) and the placeholder (none of its artist's songs).
+OWN_SIMILAR = [
+    (BAND, "Burning Engines"),
+    ("Jonah Fairbanks", "Golden Rivers"),  # the song itself, as the catalog has it
+    (OKAFOR, A_PLACED["title"]),  # a placeholder in the library
+    ("Silas Prescott", "Glass Stones"),
+    *((BAND, title) for title in BAND_TITLES),
+]
+OWN_EXPECTED = [
+    sid(BAND_SONGS["Burning Engines"]),
+    "placed",
+    sid(PRESCOTT["Glass Stones"]),
+    *(sid(BAND_SONGS[title]) for title in BAND_TITLES),
+]
+PLACED_SIMILAR = [
+    (BAND, "Burning Engines"),
+    ("Silas Prescott", "Glass Stones"),
+    *((BAND, title) for title in BAND_TITLES),
+]
+PLACED_EXPECTED = [
+    sid(BAND_SONGS["Burning Engines"]),
+    sid(PRESCOTT["Glass Stones"]),
+    *(sid(BAND_SONGS[title]) for title in BAND_TITLES),
+]
 
 
 @pytest.fixture(scope="module")
@@ -163,6 +225,13 @@ def lastfm() -> FakeLastFm:
     lastfm.artists[BAND] = [OKAFOR, "Nobody Known", BAND, "Various Artists"]
     lastfm.artists[FIRST] = [OKAFOR, FIRST, BAND, "Nobody Known", "Various Artists"]
     lastfm.artists["Oren Garrow"] = [BAND]
+    # Library items: the owned song (the catalog's recording of it listed too), the
+    # placeholder, and the placeholder's artist.
+    lastfm.tracks[("Jonah Fairbanks", "Golden Rivers")] = OWN_SIMILAR
+    lastfm.tracks[(OKAFOR, A_PLACED["title"])] = PLACED_SIMILAR
+    lastfm.artists[OKAFOR] = [BAND, "Nobody Known", "Jonah Fairbanks"]
+    # A catalog song whose most similar song only the library has.
+    lastfm.tracks[(BAND, "Distant")] = [(KESSEL, "Low Ceiling"), (BAND, "Burning Engines")]
     return lastfm
 
 
@@ -174,7 +243,8 @@ def world(
     lastfm: FakeLastFm,
 ) -> Iterator[DeliveryWorld]:
     nd = navidrome_factory()
-    write_album(nd.music, OWNED)
+    for album in (OWNED, ONLY_OURS, COMPILATION, CURATED, ONE_PERFORMER, OTHER_TAKE):
+        write_album(nd.music, album)
     nd.scan(full=True)
     nd.create_user("listener", "invented-listener-password")  # connects no Last.fm key
     with delivery_world(nd, tmp_path_factory.mktemp("radio"), catalog=replay.catalog()) as w:
@@ -204,11 +274,14 @@ def world(
         listening = w.services.listenbrainz
         assert listening is not None
         listening.settings = ListenBrainzSettings(enabled=False)
+        # The tests read a radio's order; varied picks (on by default) are tested apart.
+        assert w.services.radio is not None
+        w.services.radio.varied = False
         yield w
 
 
 @pytest.fixture
-def listenbrainz(world: DeliveryWorld, radio: CatalogRadio) -> Iterator[FakeListenBrainz]:
+def listenbrainz(world: DeliveryWorld, radio: Radio) -> Iterator[FakeListenBrainz]:
     """ListenBrainz on, as a test says, for the test (it knows nothing otherwise)."""
     listening = world.services.listenbrainz
     assert listening is not None
@@ -244,7 +317,7 @@ def client(world: DeliveryWorld) -> Iterator[SubsonicClient]:
 
 
 @pytest.fixture
-def radio(world: DeliveryWorld) -> CatalogRadio:
+def radio(world: DeliveryWorld) -> Radio:
     radio = world.services.radio
     assert radio is not None
     radio.resting_until = radio.listening_resting_until = 0.0
@@ -325,7 +398,7 @@ def forget(world: DeliveryWorld, *keys: str) -> None:
 def clear_cache(world: DeliveryWorld) -> None:
     cache = world.services.catalog
     assert cache is not None
-    for lookup in (cache.top_songs, cache.search):  # type: ignore[attr-defined]
+    for lookup in (cache.top_songs, cache.search, cache._song):  # type: ignore[attr-defined]
         lookup.cache_clear()
 
 
@@ -448,7 +521,7 @@ def test_a_list_is_saved_and_answers_without_lastfm_or_the_catalog(
 
 @pytest.mark.parametrize("fmt", ["json", "xml"])
 def test_without_a_key_or_with_the_setting_off_the_answer_is_navidrome_s_empty_one(
-    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio: CatalogRadio, fmt: str
+    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio: Radio, fmt: str
 ) -> None:
     sent = len(lastfm.requests)
     listener = SubsonicClient(
@@ -479,7 +552,7 @@ def test_without_a_lastfm_key_the_radio_is_listenbrainz_s_saved_apart(
     client: SubsonicClient,
     lastfm: FakeLastFm,
     listenbrainz: FakeListenBrainz,
-    radio: CatalogRadio,
+    radio: Radio,
 ) -> None:
     listenbrainz.song(FIRST, "Amber 2", SIMILAR)  # by the song's first artist, like Last.fm
     forget(world, LISTENING_KEY)
@@ -530,7 +603,7 @@ def test_listenbrainz_failing_without_a_key_never_holds_lastfm_s_radio(
     world: DeliveryWorld,
     client: SubsonicClient,
     listenbrainz: FakeListenBrainz,
-    radio: CatalogRadio,
+    radio: Radio,
 ) -> None:
     listenbrainz.status = 503
     forget(world, LISTENING_KEY, SONG_KEY)
@@ -575,7 +648,7 @@ def test_with_a_key_listenbrainz_is_not_waited_for_and_joins_the_radio_next_time
     replay: Replay,
     lastfm: FakeLastFm,
     listenbrainz: FakeListenBrainz,
-    radio: CatalogRadio,
+    radio: Radio,
 ) -> None:
     replay.aliases[f"{OKAFOR} {EXTRA}".lower()] = TERMS["search-soundtrack"]
     listenbrainz.song(FIRST, "Amber 2", [(OKAFOR, EXTRA)])
@@ -611,7 +684,7 @@ def test_a_radio_saved_without_listenbrainz_gets_its_part_in_the_background(
     replay: Replay,
     lastfm: FakeLastFm,
     listenbrainz: FakeListenBrainz,
-    radio: CatalogRadio,
+    radio: Radio,
 ) -> None:
     replay.aliases[f"{OKAFOR} {EXTRA}".lower()] = TERMS["search-soundtrack"]
     listenbrainz.song(FIRST, "Amber 2", [(OKAFOR, EXTRA)])
@@ -635,7 +708,7 @@ def test_a_failing_listenbrainz_leaves_lastfm_s_radio_and_is_asked_again_later(
     client: SubsonicClient,
     replay: Replay,
     listenbrainz: FakeListenBrainz,
-    radio: CatalogRadio,
+    radio: Radio,
 ) -> None:
     replay.aliases[f"{OKAFOR} {EXTRA}".lower()] = TERMS["search-soundtrack"]
     listenbrainz.song(FIRST, "Amber 2", [(OKAFOR, EXTRA)])
@@ -678,7 +751,7 @@ def test_listenbrainz_s_part_waits_while_the_radio_is_held(
     client: SubsonicClient,
     replay: Replay,
     listenbrainz: FakeListenBrainz,
-    radio: CatalogRadio,
+    radio: Radio,
     state: str,
 ) -> None:
     replay.aliases[f"{OKAFOR} {EXTRA}".lower()] = TERMS["search-soundtrack"]
@@ -709,7 +782,7 @@ def test_listenbrainz_s_part_asks_the_catalog_as_background_work_and_not_in_a_sy
     client: SubsonicClient,
     replay: Replay,
     listenbrainz: FakeListenBrainz,
-    radio: CatalogRadio,
+    radio: Radio,
 ) -> None:
     replay.aliases[f"{OKAFOR} {EXTRA}".lower()] = TERMS["search-soundtrack"]
     listenbrainz.song(FIRST, "Amber 2", [(OKAFOR, EXTRA)])
@@ -756,7 +829,7 @@ def test_a_corrected_token_brings_listenbrainz_s_part_to_a_saved_radio(
     client: SubsonicClient,
     replay: Replay,
     listenbrainz: FakeListenBrainz,
-    radio: CatalogRadio,
+    radio: Radio,
 ) -> None:
     replay.aliases[f"{OKAFOR} {EXTRA}".lower()] = TERMS["search-soundtrack"]
     # Only ListenBrainz's metadata lookup finds the song: it needs a valid token.
@@ -781,7 +854,7 @@ def test_another_token_forgets_the_radios_made_with_listenbrainz(
     client: SubsonicClient,
     replay: Replay,
     listenbrainz: FakeListenBrainz,
-    radio: CatalogRadio,
+    radio: Radio,
 ) -> None:
     replay.aliases[f"{OKAFOR} {EXTRA}".lower()] = TERMS["search-soundtrack"]
     listenbrainz.song(SEED_CREDIT, SEED["title"], [(OKAFOR, EXTRA)], loose=True)
@@ -803,7 +876,7 @@ def test_a_radio_made_again_with_last_fm_alone_forgets_the_one_made_with_both(
     client: SubsonicClient,
     replay: Replay,
     listenbrainz: FakeListenBrainz,
-    radio: CatalogRadio,
+    radio: Radio,
 ) -> None:
     replay.aliases[f"{OKAFOR} {EXTRA}".lower()] = TERMS["search-soundtrack"]
     listenbrainz.song(FIRST, "Amber 2", [(OKAFOR, EXTRA)])
@@ -832,7 +905,7 @@ def test_similar_artists_get_listenbrainz_s_in_the_background(
     client: SubsonicClient,
     lastfm: FakeLastFm,
     listenbrainz: FakeListenBrainz,
-    radio: CatalogRadio,
+    radio: Radio,
 ) -> None:
     titles = [row["title"] for row in fixture("top-songs-band")["body"]]
     listenbrainz.artist(BAND, titles, [FIRST, "Nobody Known"])
@@ -848,7 +921,7 @@ def test_similar_artists_get_listenbrainz_s_in_the_background(
 
 
 def test_a_failing_lastfm_leaves_navidrome_s_empty_answer_and_is_left_alone_for_a_while(
-    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio: CatalogRadio
+    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio: Radio
 ) -> None:
     forget(world, SONG_KEY)
     lastfm.status = 503
@@ -868,7 +941,7 @@ def test_a_failing_lastfm_leaves_navidrome_s_empty_answer_and_is_left_alone_for_
 
 
 def test_a_slow_lastfm_is_waited_for_no_longer_than_the_budget(
-    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio: CatalogRadio
+    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio: Radio
 ) -> None:
     forget(world, SONG_KEY)
     additions = world.services.additions
@@ -893,7 +966,7 @@ def test_a_slow_catalog_gives_what_is_known_so_far_and_the_rest_later(
     client: SubsonicClient,
     replay: Replay,
     lastfm: FakeLastFm,
-    radio: CatalogRadio,
+    radio: Radio,
 ) -> None:
     forget(world, SONG_KEY)
     additions = world.services.additions
@@ -919,8 +992,8 @@ def test_a_slow_catalog_gives_what_is_known_so_far_and_the_rest_later(
     assert [s["id"] for s in first] == [s["id"] for s in whole][: len(first)]
 
 
-def test_a_failing_catalog_leaves_navidrome_s_empty_answer(
-    world: DeliveryWorld, client: SubsonicClient, replay: Replay, radio: CatalogRadio
+def test_a_failing_catalog_leaves_the_library_s_songs_or_navidrome_s_empty_answer(
+    world: DeliveryWorld, client: SubsonicClient, replay: Replay, radio: Radio
 ) -> None:
     forget(world, SONG_KEY)
     replay.failing["search"] = 503
@@ -928,7 +1001,12 @@ def test_a_failing_catalog_leaves_navidrome_s_empty_answer(
         ours = client.request("getSimilarSongs2", {"id": SEED_ID})
     finally:
         replay.failing.clear()
-    assert ours.content == empty(world, "getSimilarSongs2")
+    # The library's songs are looked up first, without the catalog: those found before the
+    # failure are shown, else Navidrome's empty answer is.
+    songs = ours.json()["subsonic-response"]["similarSongs2"].get("song", [])
+    assert {s["id"] for s in songs} <= {native_song(world), placed_song(world)}
+    if not songs:
+        assert ours.content == empty(world, "getSimilarSongs2")
     assert saved_at(world, SONG_KEY) is None
     additions = world.services.additions
     assert additions is not None and additions.resting_until == 0.0  # searches go on
@@ -1066,7 +1144,7 @@ def test_an_artist_s_info_never_waits_for_similar_artists_and_has_them_next_time
     world: DeliveryWorld,
     client: SubsonicClient,
     lastfm: FakeLastFm,
-    radio: CatalogRadio,
+    radio: Radio,
     radio_log: list[str],
 ) -> None:
     key = FIRST_SIMILAR_KEY
@@ -1104,7 +1182,7 @@ def test_an_artist_s_info_never_waits_for_similar_artists_and_has_them_next_time
 
 
 def test_nothing_is_asked_while_a_client_asks_for_many_lists_or_walks_pages(
-    world: DeliveryWorld, lastfm: FakeLastFm, replay: Replay, radio: CatalogRadio
+    world: DeliveryWorld, lastfm: FakeLastFm, replay: Replay, radio: Radio
 ) -> None:
     forget(world, SONG_KEY, BAND_KEY, BAND_SIMILAR_KEY)
     additions = world.services.additions
@@ -1137,7 +1215,7 @@ def test_nothing_is_asked_while_a_client_asks_for_many_lists_or_walks_pages(
 
 
 def test_radios_and_similar_artists_are_made_a_few_at_a_time_each_kind_apart(
-    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio: CatalogRadio
+    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio: Radio
 ) -> None:
     forget(world, SONG_KEY)
     sent = len(lastfm.requests)
@@ -1154,9 +1232,9 @@ def test_radios_and_similar_artists_are_made_a_few_at_a_time_each_kind_apart(
 
 
 def test_the_playlists_page_says_what_the_key_is_also_used_for(
-    world: DeliveryWorld, radio: CatalogRadio
+    world: DeliveryWorld, radio: Radio
 ) -> None:
-    note = "similar songs and similar artists for music that is only in the catalog"
+    note = "radio and similar artists from Last.fm, for music in your library and in the catalog"
     browser = Browser(world.server.base_url)
     try:
         assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
@@ -1170,42 +1248,1075 @@ def test_the_playlists_page_says_what_the_key_is_also_used_for(
         browser.close()
 
 
-def test_what_navidrome_has_stays_navidrome_s(
-    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm
-) -> None:
-    """An owned song, a placeholder, their albums and artists - by their own IDs and by
-    the catalog IDs of items in the library - are answered by Navidrome, and Last.fm is
-    asked nothing."""
-    sent = len(lastfm.requests)
+# --- library items ---------------------------------------------------------------------
+
+OWN_KEY = "demo.xx:radio:named:jonahfairbanks:goldenrivers"
+PLACED_KEY = f"demo.xx:radio:song:demo:{A_PLACED['ref']['id']}"
+OKAFOR_KEY = "demo.xx:radio:artist:umaokafor"
+OKAFOR_SIMILAR_KEY = "demo.xx:radio:similar:umaokafor"
+
+
+def linked_song(world: DeliveryWorld, ref: str) -> str | None:
+    """The library song Shijhon links to a catalog song, if any."""
+
+    async def read() -> str | None:
+        row = await world.services.store.fetchone(
+            "SELECT song_id FROM track_links WHERE track_ref = ?", [f"demo:{ref}"]
+        )
+        return str(row["song_id"]) if row is not None else None
+
+    return world.server.call(read)
+
+
+def library_ids(world: DeliveryWorld) -> dict[str, str]:
+    """IDs of the library's items: the owned song, the placeholder, and their albums and
+    artists."""
     direct = world.nd.client(headers=HOST, client="Radio")
     owned = direct.ok("getSong", {"id": native_song(world)})["song"]
     placed = direct.ok("getSong", {"id": placed_song(world)})["song"]
+    return {
+        "owned": owned["id"],
+        "placed": placed["id"],
+        "placed album": placed["albumId"],
+        "placed artist": placed["artistId"],
+        "owned artist": owned["artistId"],
+    }
+
+
+def navidrome_s(world: DeliveryWorld, ident: str, method: str = "getSimilarSongs2") -> set[str]:
+    """Navidrome's own radio of a library item: its artist's songs in the library."""
+    direct = world.nd.client(headers=HOST, client="Radio")
+    return {s["id"] for s in similar(direct, method, id=ident)}
+
+
+def test_a_library_song_s_radio_is_what_lastfm_lists_by_its_own_id(
+    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio_log: list[str]
+) -> None:
+    forget(world, OWN_KEY)
+    ids = library_ids(world)
+    assert linked_song(world, OWNED_SONG["ref"]["id"]) is None  # owned, linked to nothing
+    expected = [{"placed": ids["placed"]}.get(e, e) for e in OWN_EXPECTED]
+    asked = len(lastfm.asked("track.getSimilar"))
     for method, _ in METHODS:
-        # Its artist's only song: Navidrome has no similar songs for it.
-        for fmt in ("json", "xml"):
-            ours = client.request(method, {"id": owned["id"]}, fmt=fmt)  # type: ignore[arg-type]
-            assert ours.content == empty(world, method, fmt), (method, fmt)
-        # Navidrome's own radio is the artist's songs in the library, shuffled: a
-        # placeholder's too.
-        idents = (owned["albumId"], owned["artistId"], placed["id"], placed["albumId"],
-                  placed["artistId"])  # fmt: skip
-        for ident in idents:
-            mine = {s["id"] for s in similar(client, method, id=ident)}
-            assert mine and mine == {s["id"] for s in similar(direct, method, id=ident)}
-    for ident in (owned["artistId"], placed["artistId"]):
-        for method in ("getArtistInfo", "getArtistInfo2"):
-            ours = client.request(method, {"id": ident})
-            assert ours.content == direct.request(method, {"id": ident}).content
-    # The catalog's IDs of the placeholder's song, album and artist: the library's items.
-    catalog_ids = (
-        (f"sh.tr.demo.{A_PLACED['ref']['id']}", placed["id"]),
-        (f"sh.al.demo.{item('album-soundtrack-expanded')}", placed["albumId"]),
-        (f"sh.ar.demo.{OKAFOR_ID}", placed["artistId"]),
-    )
-    for catalog, native in catalog_ids:
-        mine = {s["id"] for s in similar(client, id=catalog)}
-        assert mine == {s["id"] for s in similar(direct, id=native)}
-        assert not any(i.startswith("sh.") for i in mine)
+        songs = similar(client, method, id=ids["owned"])
+        # Last.fm's order, the library's songs as the library's own entries; the song
+        # itself (the catalog's recording of it) left out. Navidrome has nothing to add:
+        # it is its artist's only song.
+        assert [s["id"] for s in songs] == expected
+        own = client.ok("getSong", {"id": ids["placed"]})["song"]
+        assert next(s for s in songs if s["id"] == ids["placed"]) == own
+        assert check("song", songs) == (1, len(expected) - 1)
+    # Asked once, by the song's names in the library; saved under them for next time.
+    names = [(r["artist"], r["track"]) for r in lastfm.asked("track.getSimilar")[asked:]]
+    assert names == [("Jonah Fairbanks", "Golden Rivers")]
+    assert saved_at(world, OWN_KEY) is not None
+    assert [s["id"] for s in similar(client, id=ids["owned"], count=3)] == expected[:3]
+    params = {"id": ids["owned"], "count": 4}
+    as_json = client.request("getSimilarSongs2", params, fmt="json").json()["subsonic-response"]
+    as_xml = client.request("getSimilarSongs2", params, fmt="xml")
+    assert as_xml.headers["content-type"] == "application/xml" and xsd.valid(as_xml.content)
+    assert same_data(as_json, ET.fromstring(as_xml.content)) == []  # noqa: S314 - test data
+    lines = [line for line in radio_log if line.startswith("getSimilarSongs2 ")]
+    assert lines and "a library song;" in lines[0]
+    logged = " ".join(radio_log).lower()
+    assert not any(name.lower() in logged for name in ("golden", "fairbanks", BAND))
+
+
+def test_navidrome_s_own_radio_fills_up_a_short_one_and_a_linked_song_shares_the_catalog_s(
+    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio_log: list[str]
+) -> None:
+    forget(world, PLACED_KEY)
+    ids = library_ids(world)
+    theirs = navidrome_s(world, ids["placed"])
+    assert theirs and ids["placed"] not in theirs  # the artist's other songs
+    asked = len(lastfm.asked("track.getSimilar"))
+    songs = [s["id"] for s in similar(client, id=ids["placed"])]
+    # The radio's songs first, in Last.fm's order; Navidrome's own after them, none twice
+    # and never the song itself.
+    assert songs[: len(PLACED_EXPECTED)] == PLACED_EXPECTED
+    assert set(songs[len(PLACED_EXPECTED) :]) == theirs
+    assert len(set(songs)) == len(songs) and ids["placed"] not in songs
+    assert any(re.search(r", [1-9][0-9]* of Navidrome.s own", line) for line in radio_log)
+    # A placeholder is its catalog song: the catalog item's radio, saved once for both.
+    assert saved_at(world, PLACED_KEY) is not None
+    assert any("a library song of the catalog's;" in line for line in radio_log)
+    by_catalog = [s["id"] for s in similar(client, id=f"sh.tr.demo.{A_PLACED['ref']['id']}")]
+    assert by_catalog[: len(PLACED_EXPECTED)] == PLACED_EXPECTED
+    assert set(by_catalog[len(PLACED_EXPECTED) :]) == theirs
+    assert len(lastfm.asked("track.getSimilar")) == asked + 1
+    # Up to the count: Navidrome's songs only where the radio's do not reach it.
+    few = [s["id"] for s in similar(client, id=ids["placed"], count=len(PLACED_EXPECTED) + 2)]
+    assert few[: len(PLACED_EXPECTED)] == PLACED_EXPECTED and set(few[-2:]) <= theirs
+    assert [s["id"] for s in similar(client, id=ids["placed"], count=4)] == PLACED_EXPECTED[:4]
+    # Navidrome's answer with the radio's songs in it, in XML too.
+    xml = client.request("getSimilarSongs", {"id": ids["placed"]}, fmt="xml")
+    assert xml.headers["content-type"] == "application/xml" and xsd.valid(xml.content)
+    shown = [e.get("id") for e in ET.fromstring(xml.content).iter() if e.tag.endswith("song")]  # noqa: S314
+    assert shown[: len(PLACED_EXPECTED)] == PLACED_EXPECTED
+    assert set(shown[len(PLACED_EXPECTED) :]) == theirs
+
+
+def test_a_library_album_s_and_artist_s_radio(
+    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, replay: Replay
+) -> None:
+    forget(world, OKAFOR_KEY, OKAFOR_SIMILAR_KEY)
+    ids = library_ids(world)
+    band = [f"sh.tr.demo.{row['ref']['id']}" for row in fixture("top-songs-band")["body"]]
+    own = [linked_song(world, s["ref"]["id"]) or sid(s) for s in OKAFOR_TOP]
+    # The artist's top songs (its placeholders as the library's), and the similar
+    # artist's, in turn; the similar artist the catalog does not have, and the one the
+    # library has without catalog songs, add none.
+    expected = [
+        i for pair in zip(own, band[: radio_module.THEIR_SONGS], strict=False) for i in pair
+    ]
+    expected += own[radio_module.THEIR_SONGS :]
+    asked = len(lastfm.asked("artist.getSimilar"))
+    songs = [s["id"] for s in similar(client, id=ids["placed artist"])]
+    assert songs[: len(expected)] == expected
+    assert set(songs[len(expected) :]) == navidrome_s(world, ids["placed artist"]) - set(expected)
+    assert [r["artist"] for r in lastfm.asked("artist.getSimilar")[asked:]] == [OKAFOR]
+    assert saved_at(world, OKAFOR_KEY) is not None
+    # The album's radio is its artist's, and so is the catalog artist's (in the library):
+    # the saved list, Last.fm asked nothing more.
+    sent = len(lastfm.requests)
+    for ident in (ids["placed album"], f"sh.ar.demo.{OKAFOR_ID}"):
+        found = [s["id"] for s in similar(client, "getSimilarSongs", id=ident)]
+        assert found[: len(expected)] == expected, ident
+        assert not any(i.startswith("sh.") for i in found[len(expected) :])
     assert len(lastfm.requests) == sent
-    # No release was added, no placeholder written by any of the radios above.
+
+
+def test_navidrome_s_own_radio_stands_in_when_nothing_is_known(
+    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio: Radio
+) -> None:
+    forget(world, PLACED_KEY, OKAFOR_KEY, OKAFOR_SIMILAR_KEY, OWN_KEY)
+    ids = library_ids(world)
+    # The owned song by itself: Last.fm lists nothing similar, its artist neither, and
+    # Navidrome has nothing.
+    del lastfm.tracks[("Jonah Fairbanks", "Golden Rivers")]
+    try:
+        for fmt in ("json", "xml"):
+            ours = client.request("getSimilarSongs2", {"id": ids["owned"]}, fmt=fmt)  # type: ignore[arg-type]
+            assert ours.content == empty(world, "getSimilarSongs2", fmt)
+    finally:
+        lastfm.tracks[("Jonah Fairbanks", "Golden Rivers")] = OWN_SIMILAR
+        forget(world, OWN_KEY)
+    # Last.fm failing: Navidrome's own radio, as before.
+    lastfm.status = 503
+    try:
+        for ident in (ids["placed"], ids["placed album"], ids["placed artist"]):
+            mine = {s["id"] for s in similar(client, id=ident)}
+            assert mine and mine == navidrome_s(world, ident), ident
+            radio.resting_until = 0.0
+    finally:
+        lastfm.status = 200
+    assert saved_at(world, PLACED_KEY) is None
+
+
+def test_library_items_get_navidrome_s_answer_when_no_radio_can_be_made(
+    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio: Radio
+) -> None:
+    ids = library_ids(world)
+    similar(client, id=ids["placed"])  # (a list saved: it is still not shown below)
+    assert saved_at(world, PLACED_KEY) is not None
+    theirs = navidrome_s(world, ids["placed"])
+    sent = len(lastfm.requests)
+    listener = SubsonicClient(
+        world.server.base_url, "listener", "invented-listener-password", headers=HOST,
+        client="Radio",
+    )  # fmt: skip
+    try:  # no Last.fm key, ListenBrainz off
+        assert {s["id"] for s in similar(listener, id=ids["placed"])} == theirs
+    finally:
+        listener.close()
+    radio.enabled = False
+    try:
+        assert {s["id"] for s in similar(client, id=ids["placed"])} == theirs
+    finally:
+        radio.enabled = True
+    direct = world.nd.client(headers=HOST, client="Radio")
+    zero = {"id": ids["placed"], "count": 0}
+    assert client.request("getSimilarSongs2", zero).content == (
+        direct.request("getSimilarSongs2", zero).content
+    )
+    params = {"id": ids["owned"], "f": "jsonp", "callback": "cb"}
+    own = direct.request("getSimilarSongs2", params, fmt="xml")
+    ours = client.request("getSimilarSongs2", params, fmt="xml")
+    assert ours.content == own.content and ours.content.startswith(b"cb(")
+    head = client.request("getSimilarSongs2", {"id": ids["placed"]}, http_method="HEAD")
+    assert head.status_code == 200 and head.content == b""
+    assert len(lastfm.requests) == sent
+    # A client walking artist pages: nothing asked for a list not saved.
+    forget(world, PLACED_KEY)
+    additions = world.services.additions
+    assert additions is not None
+    pages = Bursts(2, 30.0)
+    for page in ("a", "b"):
+        pages.note((ADMIN_USER, "pager"), page)
+    previous, additions.artist_sync = additions.artist_sync, pages
+    pager = world.client(headers=HOST, client="pager")
+    try:
+        assert {s["id"] for s in similar(pager, id=ids["placed"])} == theirs
+    finally:
+        additions.artist_sync = previous
+        pager.close()
+    assert len(lastfm.requests) == sent
+    # No release was added, no placeholder written by any of the radios.
     assert world.placeholder_rows() == len(SOUNDTRACK["tracks"])
+
+
+def test_a_library_song_s_first_radio_waits_within_the_budget_then_answers_what_is_known(
+    world: DeliveryWorld, client: SubsonicClient, replay: Replay, radio: Radio
+) -> None:
+    forget(world, PLACED_KEY)
+    ids = library_ids(world)
+    theirs = navidrome_s(world, ids["placed"])
+    additions = world.services.additions
+    assert additions is not None
+    budget, additions.budget = additions.budget, 2.0
+    # Two at a time: a few of the ten songs within the 1.5 s the list is waited for.
+    replay.slow["search"] = 0.6
+    try:
+        started = time.monotonic()
+        first = [s["id"] for s in similar(client, id=ids["placed"])]
+        took = time.monotonic() - started
+    finally:
+        additions.budget = budget
+    try:
+        known = [i for i in first if i.startswith("sh.")]
+        assert took < 3.0 and 0 < len(known) < len(PLACED_EXPECTED)
+        # What is known, filled up with Navidrome's own.
+        assert first[: len(known)] == PLACED_EXPECTED[: len(known)]
+        assert set(first[len(known) :]) == theirs
+        assert saved_at(world, PLACED_KEY) is None  # still being made
+        assert until(lambda: saved_at(world, PLACED_KEY) is not None, 20)
+    finally:
+        replay.slow.clear()
+    started = time.monotonic()
+    whole = [s["id"] for s in similar(client, id=ids["placed"])]
+    assert time.monotonic() - started < 1.0  # the saved list at once
+    assert whole[: len(PLACED_EXPECTED)] == PLACED_EXPECTED
+
+
+# --- a library artist's similar artists ------------------------------------------------------
+
+
+def test_a_library_artist_s_similar_artists_join_navidrome_s_info(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    lastfm: FakeLastFm,
+    radio: Radio,
+    radio_log: list[str],
+) -> None:
+    forget(world, OKAFOR_SIMILAR_KEY)
+    ids = library_ids(world)
+    artist = ids["placed artist"]
+    direct = world.nd.client(headers=HOST, client="Radio")
+    lastfm.delay = 3.0
+    try:  # The first view: Navidrome's info as it is, not waited for; made in the background.
+        for method in ("getArtistInfo2", "getArtistInfo"):
+            started = time.monotonic()
+            ours = client.request(method, {"id": artist})
+            took = time.monotonic() - started
+            assert ours.content == direct.request(method, {"id": artist}).content
+            assert took < 1.5
+        assert any("list made in the background" in line for line in radio_log)
+        assert until(lambda: saved_at(world, OKAFOR_SIMILAR_KEY) is not None, 15)
+    finally:
+        lastfm.delay = 0.0
+    found = info(client, "getArtistInfo2", id=artist)
+    theirs = info(direct, "getArtistInfo2", id=artist)
+    # The catalog's artist as a search shows it, the library's as the library has it, in
+    # Last.fm's order; the name the catalog does not have left out.
+    assert [a["id"] for a in found["similarArtist"]] == [
+        f"sh.ar.demo.{BAND_ID}",
+        ids["owned artist"],
+    ]
+    assert [a["name"] for a in found["similarArtist"]] == [BAND, "Jonah Fairbanks"]
+    assert check("artist", found["similarArtist"]) == (1, 1)
+    # The rest of the info is Navidrome's.
+    rest = {k: v for k, v in found.items() if k != "similarArtist"}
+    assert rest == {k: v for k, v in theirs.items() if k != "similarArtist"}
+    plain = info(client, "getArtistInfo", id=artist)["similarArtist"]
+    assert [a["id"] for a in plain] == [a["id"] for a in found["similarArtist"]]
+    assert all(set(a) <= {"id", "name", "coverArt", "artistImageUrl"} for a in plain)
+    assert len(info(client, "getArtistInfo2", id=artist, count=1)["similarArtist"]) == 1
+    zero = {"id": artist, "count": 0}
+    assert client.request("getArtistInfo2", zero).content == (
+        direct.request("getArtistInfo2", zero).content
+    )
+    for method in ("getArtistInfo", "getArtistInfo2"):
+        as_json = client.request(method, {"id": artist}, fmt="json").json()["subsonic-response"]
+        as_xml = client.request(method, {"id": artist}, fmt="xml")
+        assert xsd.valid(as_xml.content)
+        assert same_data(as_json, ET.fromstring(as_xml.content)) == []  # noqa: S314 - test data
+        assert as_xml.content.count(b"<similarArtist ") == 2
+    # As before: an account without a Last.fm key, the setting off.
+    listener = SubsonicClient(
+        world.server.base_url, "listener", "invented-listener-password", headers=HOST,
+        client="Radio",
+    )  # fmt: skip
+    try:
+        assert listener.request("getArtistInfo2", {"id": artist}).content == (
+            direct.request("getArtistInfo2", {"id": artist}).content
+        )
+    finally:
+        listener.close()
+    radio.enabled = False
+    try:
+        assert client.request("getArtistInfo2", {"id": artist}).content == (
+            direct.request("getArtistInfo2", {"id": artist}).content
+        )
+    finally:
+        radio.enabled = True
+
+
+def test_a_library_artist_s_info_asks_nothing_while_a_client_walks_artist_pages(
+    world: DeliveryWorld, lastfm: FakeLastFm, replay: Replay
+) -> None:
+    forget(world, OKAFOR_SIMILAR_KEY)
+    ids = library_ids(world)
+    additions = world.services.additions
+    assert additions is not None
+    pages = Bursts(2, 30.0)
+    for page in ("a", "b"):
+        pages.note((ADMIN_USER, "pager"), page)
+    previous, additions.artist_sync = additions.artist_sync, pages
+    pager = world.client(headers=HOST, client="pager")
+    direct = world.nd.client(headers=HOST, client="Radio")
+    sent, before = len(lastfm.requests), replay.api_requests
+    try:
+        ours = pager.request("getArtistInfo2", {"id": ids["placed artist"]})
+        assert (
+            ours.content == direct.request("getArtistInfo2", {"id": ids["placed artist"]}).content
+        )
+        time.sleep(0.5)  # (a list made behind the answer would have asked by now)
+    finally:
+        additions.artist_sync = previous
+        pager.close()
+    assert len(lastfm.requests) == sent and replay.api_requests == before
+    assert saved_at(world, OKAFOR_SIMILAR_KEY) is None
+
+
+# --- songs only the library has, compilations, and artist info by other IDs --------------
+
+DISTANT_KEY = f"demo.xx:radio:song:demo:{BAND_SONGS['Distant']['ref']['id']}"
+COMPILATION_KEY = "demo.xx:radio:artists:umaokafor:mirakessel:silasprescott"
+
+
+def only_ours(world: DeliveryWorld) -> str:
+    found = world.nd.client().ok("search3", {"query": "Low Ceiling", "artistCount": 0})
+    return str(next(s for s in found["searchResult3"]["song"] if s["artist"] == KESSEL)["id"])
+
+
+def test_a_song_only_the_library_has_keeps_its_place(
+    world: DeliveryWorld, client: SubsonicClient
+) -> None:
+    """The catalog does not have the song listed first; the library does: it is first."""
+    forget(world, DISTANT_KEY)
+    seed = sid(BAND_SONGS["Distant"])
+    first = [s["id"] for s in similar(client, id=seed, count=2)]
+    assert first == [only_ours(world), sid(BAND_SONGS["Burning Engines"])]
+    assert similar(client, id=seed, count=1)[0] == client.ok("getSong", {"id": first[0]})["song"]
+    # The saved list holds the library's song by its ID: no search to show it again.
+    assert only_ours(world) in saved_refs(world, DISTANT_KEY)
+
+
+def test_a_compilation_s_radio_is_its_performers(
+    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm
+) -> None:
+    forget(world, COMPILATION_KEY, OKAFOR_SIMILAR_KEY)
+    direct = world.nd.client(headers=HOST, client="Radio")
+    albums = direct.ok("search3", {"query": "Summer Mix", "songCount": 0, "artistCount": 0})
+    album = next(a for a in albums["searchResult3"]["album"] if a["name"] == "Summer Mix")
+    asked = len(lastfm.asked("artist.getSimilar"))
+    songs = [s["id"] for s in similar(client, id=album["id"])]
+    okafor = [linked_song(world, s["ref"]["id"]) or sid(s) for s in OKAFOR_TOP]
+    band = [f"sh.tr.demo.{row['ref']['id']}" for row in fixture("top-songs-band")["body"]]
+    # Its performers' top songs, then those of the artists similar to them, a few of each.
+    assert songs[0] == okafor[0] and set(okafor[: radio_module.THEIR_SONGS]) <= set(songs)
+    assert set(band[: radio_module.THEIR_SONGS]) <= set(songs)
+    performers = [r["artist"] for r in lastfm.asked("artist.getSimilar")[asked:]]
+    assert performers == [OKAFOR, KESSEL, "Silas Prescott"]
+    assert saved_at(world, COMPILATION_KEY) is not None
+
+
+def test_a_linked_song_s_cold_radio_asks_the_catalog_nothing_during_a_sync(
+    world: DeliveryWorld, replay: Replay, lastfm: FakeLastFm
+) -> None:
+    forget(world, PLACED_KEY)
+    ids = library_ids(world)
+    additions = world.services.additions
+    assert additions is not None
+    pages = Bursts(2, 30.0)
+    for page in ("a", "b"):
+        pages.note((ADMIN_USER, "pager"), page)
+    previous, additions.artist_sync = additions.artist_sync, pages
+    pager = world.client(headers=HOST, client="pager")
+    before, sent = replay.api_requests, len(lastfm.requests)
+    try:
+        for ident in (ids["placed"], f"sh.tr.demo.{A_PLACED['ref']['id']}"):
+            assert {s["id"] for s in similar(pager, id=ident)} == navidrome_s(world, ids["placed"])
+    finally:
+        additions.artist_sync = previous
+        pager.close()
+    assert replay.api_requests == before and len(lastfm.requests) == sent
+
+
+def test_a_library_artist_s_info_by_its_catalog_id_an_album_s_or_a_song_s(
+    world: DeliveryWorld, client: SubsonicClient
+) -> None:
+    ids = library_ids(world)
+    artist = ids["placed artist"]
+    forget(world, OKAFOR_SIMILAR_KEY)
+    info(client, "getArtistInfo2", id=artist)
+    assert until(lambda: saved_at(world, OKAFOR_SIMILAR_KEY) is not None, 15)
+    direct = world.nd.client(headers=HOST, client="Radio")
+    listed = [a["id"] for a in info(client, "getArtistInfo2", id=artist)["similarArtist"]]
+    assert listed == [f"sh.ar.demo.{BAND_ID}", ids["owned artist"]]
+    # The catalog's ID of an artist the library has: Navidrome's info of that artist.
+    alias = info(client, "getArtistInfo2", id=f"sh.ar.demo.{OKAFOR_ID}")
+    theirs = info(direct, "getArtistInfo2", id=artist)
+    assert [a["id"] for a in alias["similarArtist"]] == listed
+    assert {k: v for k, v in alias.items() if k != "similarArtist"} == {
+        k: v for k, v in theirs.items() if k != "similarArtist"
+    }
+    # An album's or a song's ID: Navidrome's info of its artist, with the same list.
+    for ident in (ids["placed album"], ids["placed"]):
+        for method in ("getArtistInfo", "getArtistInfo2"):
+            own = direct.request(method, {"id": ident}).json()["subsonic-response"]
+            ours = client.request(method, {"id": ident}).json()["subsonic-response"]
+            if own["status"] != "ok":  # (Navidrome takes an artist's ID alone here)
+                assert ours == own, (method, ident)
+                continue
+            element = "artistInfo2" if method == "getArtistInfo2" else "artistInfo"
+            assert [a["id"] for a in ours[element]["similarArtist"]] == listed, (method, ident)
+
+
+# --- songs not shown, mapped IDs, uncertain checks, local tags, curated compilations --------
+
+
+def replace_first_saved(world: DeliveryWorld, key: str, ident: str) -> None:
+    """The saved list's first song as a library song of this ID (one that is gone)."""
+
+    async def change() -> None:
+        store = world.services.store
+        row = await store.fetchone("SELECT releases FROM discographies WHERE key = ?", [key])
+        assert row is not None
+        songs = json.loads(row["releases"])
+        assert songs[0]["ref"]["catalog"] == radio_module.LIBRARY_SONG
+        songs[0]["ref"]["id"] = ident
+        await store.execute(
+            "UPDATE discographies SET releases = ? WHERE key = ?", [json.dumps(songs), key]
+        )
+
+    world.server.call(change)
+
+
+def test_a_saved_song_the_caller_is_not_given_takes_no_place(
+    world: DeliveryWorld, client: SubsonicClient
+) -> None:
+    forget(world, DISTANT_KEY)
+    seed = sid(BAND_SONGS["Distant"])
+    similar(client, id=seed)
+    replace_first_saved(world, DISTANT_KEY, "nosuchsong00000000000")
+    assert [s["id"] for s in similar(client, id=seed, count=1)] == [
+        sid(BAND_SONGS["Burning Engines"])
+    ]
+
+
+def test_artist_info_by_the_catalog_ids_of_an_album_and_a_song_the_library_has(
+    world: DeliveryWorld, client: SubsonicClient
+) -> None:
+    ids = library_ids(world)
+    if saved_at(world, OKAFOR_SIMILAR_KEY) is None:
+        info(client, "getArtistInfo2", id=ids["placed artist"])
+        assert until(lambda: saved_at(world, OKAFOR_SIMILAR_KEY) is not None, 15)
+    listed = [f"sh.ar.demo.{BAND_ID}", ids["owned artist"]]
+    for ident in (
+        f"sh.al.demo.{item('album-soundtrack-expanded')}",
+        f"sh.tr.demo.{A_PLACED['ref']['id']}",
+    ):
+        for method in ("getArtistInfo", "getArtistInfo2"):
+            element = "artistInfo2" if method == "getArtistInfo2" else "artistInfo"
+            assert [a["id"] for a in info(client, method, id=ident)["similarArtist"]] == listed
+            as_xml = client.request(method, {"id": ident}, fmt="xml")
+            assert b'status="ok"' in as_xml.content and xsd.valid(as_xml.content), (method, ident)
+            assert as_xml.content.count(b"<similarArtist ") == 2, (method, ident, element)
+
+
+def test_an_uncertain_check_of_a_mapped_song_leaves_the_request_as_before(
+    world: DeliveryWorld, client: SubsonicClient, radio: Radio
+) -> None:
+    ids = library_ids(world)
+
+    async def unsure(*args: Any, **kwargs: Any) -> Any:
+        raise radio_module._NotTold
+
+    radio._native_item = unsure  # type: ignore[method-assign]
+    try:
+        mapped = {s["id"] for s in similar(client, id=f"sh.tr.demo.{A_PLACED['ref']['id']}")}
+    finally:
+        del radio._native_item
+    assert mapped == navidrome_s(world, ids["placed"])  # Navidrome's own radio, as before
+
+
+def test_a_list_made_from_a_linked_song_s_tags_is_saved_under_its_names(
+    world: DeliveryWorld, client: SubsonicClient, replay: Replay
+) -> None:
+    named = f"demo.xx:radio:named:{fold(OKAFOR)}:{fold(A_PLACED['title'])}"
+    forget(world, PLACED_KEY, named)
+    ids = library_ids(world)
+    replay.failing[f"songs/{A_PLACED['ref']['id']}"] = 404  # the catalog song not told now
+    try:
+        songs = [s["id"] for s in similar(client, id=ids["placed"])]
+    finally:
+        replay.failing.clear()
+    assert songs[: len(PLACED_EXPECTED)] == PLACED_EXPECTED  # made from its tags
+    assert saved_at(world, PLACED_KEY) is None and saved_at(world, named) is not None
+    # Shown again at once, while the catalog item's own list is made.
+    assert [s["id"] for s in similar(client, id=ids["placed"])][:2] == PLACED_EXPECTED[:2]
+    assert until(lambda: saved_at(world, PLACED_KEY) is not None, 15)
+
+
+def test_a_compilation_credited_to_a_curator_is_its_performers(
+    world: DeliveryWorld, client: SubsonicClient
+) -> None:
+    direct = world.nd.client(headers=HOST, client="Radio")
+    found = direct.ok("search3", {"query": "Marlow", "songCount": 0, "artistCount": 0})
+    albums = {a["name"]: a for a in found["searchResult3"]["album"]}
+    curated, single = albums["Marlow Selects"], albums["Marlow After Hours"]
+    assert curated["artist"] == "DJ Marlow" and curated.get("isCompilation") is True
+    performers = "demo.xx:radio:artists:umaokafor:mirakessel"
+    forget(world, performers, OKAFOR_KEY, "demo.xx:radio:artist:djmarlow")
+    assert similar(client, id=curated["id"])
+    assert saved_at(world, performers) is not None
+    # One performer: that performer's own radio.
+    assert similar(client, id=single["id"])
+    assert saved_at(world, OKAFOR_KEY) is not None
+    assert saved_at(world, "demo.xx:radio:artist:djmarlow") is None
+
+
+def test_during_a_sync_a_saved_album_radio_answers_and_nothing_else_is_asked(
+    world: DeliveryWorld, client: SubsonicClient, replay: Replay, lastfm: FakeLastFm
+) -> None:
+    """The album's lookup that finds its list may run (cached, as before): a saved list
+    answers. A list that is not saved is not made, and the catalog's identity is not
+    checked for it."""
+    album = f"sh.al.demo.{item('album-anniversary-standard')}"
+    forget(world, BAND_KEY, SONG_KEY)
+    saved = [s["id"] for s in similar(client, id=album)]
+    assert saved and saved_at(world, BAND_KEY) is not None
+    cache = world.services.catalog
+    assert cache is not None
+    cache.album.cache_clear()  # type: ignore[attr-defined]
+    checks: list[int] = []
+    guard = cache.validate_identity  # type: ignore[attr-defined]
+
+    async def counted() -> None:
+        checks.append(1)
+        await guard()
+
+    additions = world.services.additions
+    assert additions is not None
+    pages = Bursts(2, 30.0)
+    for page in ("a", "b"):
+        pages.note((ADMIN_USER, "pager"), page)
+    previous, additions.artist_sync = additions.artist_sync, pages
+    pager = world.client(headers=HOST, client="pager")
+    before, sent = replay.api_requests, len(lastfm.requests)
+    try:
+        assert [s["id"] for s in similar(pager, id=album)] == saved  # the saved list
+        cache.validate_identity = counted  # type: ignore[attr-defined]
+        assert similar(pager, id=SEED_ID) == []  # (no list saved: nothing to check either)
+    finally:
+        additions.artist_sync = previous
+        pager.close()
+        if "validate_identity" in vars(cache):
+            del cache.validate_identity  # type: ignore[attr-defined]
+    assert checks == [] and len(lastfm.requests) == sent
+    assert [r for r in replay.log[before:] if not r.startswith("albums/")] == []
+
+
+# --- the first answer, with a slow catalog ----------------------------------------------------
+
+SLOW_SEARCH = 1.5  # seconds a catalog search takes (a busy add-on's)
+AT_ONCE = 10  # what the catalog lets go at once (an add-on's request burst, by default)
+LONG_SEED = BAND_SONGS["Restless Pilots"]
+LONG_KEY = f"demo.xx:radio:song:demo:{LONG_SEED['ref']['id']}"
+# Fifty songs Last.fm lists as similar to it: those of catalog artists first (a search
+# each), then those of artists the library has (the placeholders' at once).
+LONG_SIMILAR = [
+    *(
+        (artist, title)
+        for songs, artist in ((BAND_SONGS, BAND), (PRESCOTT, "Silas Prescott"))
+        for title in songs
+        if "Remastered" not in title and title != LONG_SEED["title"]
+    ),
+    *(("Jonah Fairbanks", title) for title in FAIRBANKS),
+    *((OKAFOR, title) for title in OKAFOR_SONGS),
+][:50]
+SEARCHES = {
+    BAND: "search-anniversary",
+    "Silas Prescott": "search-covers",
+    "Jonah Fairbanks": "search-ep",
+    OKAFOR: "search-soundtrack",
+}
+
+
+@pytest.fixture
+def slow_catalog(
+    world: DeliveryWorld, replay: Replay, lastfm: FakeLastFm, radio: Radio
+) -> Iterator[list[tuple[float, int | None]]]:
+    """A catalog whose searches take ``SLOW_SEARCH`` and that lets ``AT_ONCE`` requests go
+    at once; Last.fm lists ``LONG_SIMILAR``. Yields each search's (time, urgency)."""
+    for artist, title in LONG_SIMILAR:
+        replay.aliases[f"{artist} {title}".lower()] = TERMS[SEARCHES[artist]]
+    lastfm.tracks[(BAND, LONG_SEED["title"])] = LONG_SIMILAR
+    cache = world.services.catalog
+    assert cache is not None
+    inner: Any = cache.inner  # type: ignore[attr-defined]
+    searches: list[tuple[float, int | None]] = []
+    asked = inner.asked
+
+    async def noted(key: str, entry: str) -> None:
+        if key == "search":
+            urgency = pacing.current()
+            searches.append((time.monotonic(), urgency.level if urgency else None))
+        await asked(key, entry)
+
+    async def at_once() -> int:
+        return AT_ONCE
+
+    inner.asked, inner.requests_at_once = noted, at_once
+    replay.slow["search"] = SLOW_SEARCH
+    forget(world, LONG_KEY)
+    try:
+        yield searches
+    finally:
+        replay.slow.clear()
+        del inner.asked, inner.requests_at_once
+        del lastfm.tracks[(BAND, LONG_SEED["title"])]
+
+
+def timed(client: SubsonicClient, ident: str, **params: Any) -> tuple[list[str], float]:
+    started = time.monotonic()
+    songs = [s["id"] for s in similar(client, id=ident, **params)]
+    return songs, time.monotonic() - started
+
+
+def test_a_slow_catalog_s_first_answer_holds_the_count_or_a_first_page_at_once(
+    world: DeliveryWorld, client: SubsonicClient, slow_catalog: list[tuple[float, int | None]]
+) -> None:
+    """Ten searches at once: the first five songs are there after one search's time, and
+    a first page of a count of fifty soon after; the list is completed in the background
+    as background work at the catalog, and the next request has it at once."""
+    five, took_five = timed(client, sid(LONG_SEED), count=5)
+    answered = time.monotonic()  # (the searches after it are the list's background part)
+    print(f"radio timing: count 5 first answer {took_five:.2f}s, {len(five)} songs")
+    assert len(five) == 5 and took_five < 2 * SLOW_SEARCH + 0.5
+    assert until(lambda: saved_at(world, LONG_KEY) is not None, 30)
+    # Before the answer the searches went at once, as the catalog lets them; after it they
+    # are background work (after the listeners' requests).
+    before = [level for at, level in slow_catalog if at < answered - SLOW_SEARCH / 2]
+    after = [level for at, level in slow_catalog if at > answered + SLOW_SEARCH / 2]
+    assert len(before) == AT_ONCE // 2 and pacing.WARM not in before  # (half the burst)
+    assert len(after) > AT_ONCE and set(after) == {pacing.WARM}
+    whole, took_saved = timed(client, sid(LONG_SEED), count=50)
+    print(f"radio timing: saved list {took_saved:.2f}s, {len(whole)} songs")
+    assert took_saved < 1.0 and len(whole) >= 40
+    assert five == whole[:5]
+    # A count of fifty: a first page, in the list's order.
+    forget(world, LONG_KEY)
+    page, took_page = timed(client, sid(LONG_SEED), count=50)
+    print(f"radio timing: count 50 first answer {took_page:.2f}s, {len(page)} songs")
+    # (Half the burst at once: two rounds for ten songs, a third when a clean or explicit
+    # twin of the first ten is shown as one.)
+    assert took_page < 3 * SLOW_SEARCH + 0.5
+    assert radio_module.FIRST_PAGE <= len(page) < len(whole)
+    assert page == whole[: len(page)]
+    assert until(lambda: saved_at(world, LONG_KEY) is not None, 30)
+
+
+def test_a_library_song_s_linked_similar_songs_answer_without_waiting_for_the_catalog(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    lastfm: FakeLastFm,
+    slow_catalog: list[tuple[float, int | None]],
+) -> None:
+    """The songs the library has are looked up there first: one Shijhon links to a catalog
+    song (a placeholder here) is that recording, with no catalog search - a library song
+    whose similar songs are placeholders answers within a catalog search's time, and the
+    list keeps the catalog's songs. An owned song Shijhon does not link is the catalog's
+    recording only after the catalog's search (its length and ISRC say which it is)."""
+    placed = [(OKAFOR, t) for t in list(OKAFOR_SONGS)[:3]]
+    lastfm.tracks[(KESSEL, "Low Ceiling")] = [
+        *placed,
+        ("Jonah Fairbanks", "Golden Rivers"),
+        *LONG_SIMILAR[:20],
+    ]
+    named = f"demo.xx:radio:named:{fold(KESSEL)}:{fold('Low Ceiling')}"
+    forget(world, named)
+    searched = len(slow_catalog)
+    try:
+        songs, took = timed(client, only_ours(world), count=3)
+        assert until(lambda: saved_at(world, named) is not None, 30)
+    finally:
+        del lastfm.tracks[(KESSEL, "Low Ceiling")]
+    print(f"radio timing: library song, linked similar songs {took:.2f}s")
+    assert took < SLOW_SEARCH and len(songs) == 3
+    assert all(not s.startswith("sh.") for s in songs)  # the library's own entries
+    refs = saved_refs(world, named)
+    assert refs[:3] == [OKAFOR_SONGS[t]["ref"]["id"] for _, t in placed]  # the catalog's
+    assert OWNED_SONG["ref"]["id"] == refs[3]  # (found by the catalog's search)
+    assert len(slow_catalog) - searched <= 21  # (no search for the placeholders)
+    whole = [s["id"] for s in similar(client, id=only_ours(world), count=4)]
+    assert whole[3] == library_ids(world)["owned"]
+
+
+def test_another_recording_under_the_same_title_is_never_the_catalog_s_song(
+    world: DeliveryWorld, client: SubsonicClient
+) -> None:
+    """The library's live take of "Glass Stones" (another length and ISRC) is not the
+    catalog's recording a source lists: the radio has the catalog's song, saved as such."""
+    forget(world, SONG_KEY)
+    songs = [s["id"] for s in similar(client, id=SEED_ID)]
+    assert sid(PRESCOTT["Glass Stones"]) in songs
+    assert PRESCOTT["Glass Stones"]["ref"]["id"] in saved_refs(world, SONG_KEY)
+
+
+@pytest.mark.parametrize("search_seconds", [SLOW_SEARCH, 0.0])
+def test_a_radio_never_delays_a_listener_s_play_or_search(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    lastfm: FakeLastFm,
+    replay: Replay,
+    slow_catalog: list[tuple[float, int | None]],
+    search_seconds: float,
+) -> None:
+    """At the add-on's own limit (the real pacer, its default 5 a second and 10 at once,
+    for every catalog request): radios made at once never delay a listener. Their
+    requests go after a listener's, take turns only while half the burst is left, and are
+    at most half the burst at once, seed lookups too - so a play's and a search's turns, a
+    listener's song lookup, and a listener's search that one of the radios is already
+    making (it joins it) all come at once, slow searches or quick ones."""
+    cache = world.services.catalog
+    assert cache is not None
+    inner: Any = cache.inner  # type: ignore[attr-defined]
+    noted, at_once = inner.asked, inner.requests_at_once
+    pace = pacing.AddonPace(pacing.Limits(5.0, 10, 0))
+    replay.slow["search"] = search_seconds
+    in_flight = [0, 0]  # the radios' catalog requests under way: now, and the most at once
+    radio_turns = [0]
+
+    async def paced(key: str, entry: str) -> None:
+        urgency = pacing.current()
+        radio = urgency is not None and urgency.yields
+        with pacing.urgent(urgency or pacing.Urgency(pacing.QUEUED)):  # (as an add-on's)
+            await pace.request()
+        radio_turns[0] += radio
+        in_flight[0] += radio
+        in_flight[1] = max(in_flight)
+        try:
+            await noted(key, entry)
+        finally:
+            in_flight[0] -= radio
+
+    async def burst() -> int:
+        return pace.burst
+
+    async def turns() -> tuple[float, float]:
+        """A play's turn and a listener's search's, as asked now."""
+        waits = []
+        for level in (pacing.PLAY, pacing.QUEUED):
+            with pacing.urgent(level):
+                started = time.monotonic()
+                await pace.request()
+                waits.append(time.monotonic() - started)
+        return waits[0], waits[1]
+
+    # A search one of the radios makes (its 30th song), as a listener asks for it.
+    artist, title = LONG_SIMILAR[30]
+    shared_term = additions_module._term(f"{artist} {title}")
+
+    async def shared_search() -> float:
+        started = time.monotonic()
+        with pacing.urgent(pacing.QUEUED):
+            await cache.search(shared_term, additions_module.SEARCH_LIMIT)
+        return time.monotonic() - started
+
+    # (Two: as many radios as are made at once, ``BUILDS``.)
+    seeds = {LONG_KEY: sid(LONG_SEED), SONG_KEY: SEED_ID}
+    forget(world, SONG_KEY)
+    inner.asked, inner.requests_at_once = paced, burst
+    waits: list[tuple[float, float]] = []
+    lookups: list[float] = []
+    shared: list[float] = []
+    try:
+        with ThreadPoolExecutor(len(seeds)) as pool:
+            answers = [pool.submit(timed, client, seed, count=5) for seed in seeds.values()]
+            # (A play and a search each second: a busy listener, two of the five a second.)
+            while not all(saved_at(world, key) for key in seeds) and len(waits) < 90:
+                waits.append(world.server.call(turns))
+                started = time.monotonic()
+                client.ok("getSong", {"id": SEED_ID})  # (a song with a lookup of its own)
+                lookups.append(time.monotonic() - started)
+                if len(waits) == 2:
+                    shared.append(world.server.call(shared_search))
+                time.sleep(1.0)
+            for answer in answers:
+                assert len(answer.result(30)[0]) >= 1
+        assert all(saved_at(world, key) for key in seeds)
+        assert radio_turns[0] >= 20 and len(waits) >= 3  # (asked all through the making)
+        assert max(max(w) for w in waits) < 0.02, max(max(w) for w in waits)
+        assert max(lookups) < 0.5, max(lookups)  # (a whole request, at once at the add-on)
+        assert shared and shared[0] < search_seconds + 0.5, shared  # (never the radio's turn)
+        assert in_flight[1] <= pace.burst // 2  # (half the burst at once at most)
+    finally:
+        inner.asked, inner.requests_at_once = noted, at_once
+
+
+# --- varied picks ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def long_list(
+    world: DeliveryWorld, replay: Replay, lastfm: FakeLastFm, radio: Radio
+) -> Iterator[list[str]]:
+    """``LONG_SIMILAR``'s radio saved, and its songs as a request is shown them in the
+    list's order; varied picks on for the test."""
+    for artist, title in LONG_SIMILAR:
+        replay.aliases[f"{artist} {title}".lower()] = TERMS[SEARCHES[artist]]
+    lastfm.tracks[(BAND, LONG_SEED["title"])] = LONG_SIMILAR
+    forget(world, LONG_KEY)
+    c = world.client(headers=HOST, client="Radio")
+    try:
+        similar(c, id=sid(LONG_SEED), count=50)
+        assert until(lambda: saved_at(world, LONG_KEY) is not None, 30)
+        ordered = [s["id"] for s in similar(c, id=sid(LONG_SEED), count=50)]
+        radio.varied = True
+        yield ordered
+    finally:
+        radio.varied = False
+        c.close()
+        del lastfm.tracks[(BAND, LONG_SEED["title"])]
+
+
+def hide_saved(world: DeliveryWorld, key: str, at: int) -> None:
+    """The saved list's song at ``at`` as a library song nobody is given (one that is gone)."""
+
+    async def change() -> None:
+        store = world.services.store
+        row = await store.fetchone("SELECT releases FROM discographies WHERE key = ?", [key])
+        assert row is not None
+        songs = json.loads(row["releases"])
+        songs[at]["ref"] = {"catalog": radio_module.LIBRARY_SONG, "id": "nosuchsong0000000000"}
+        songs[at]["isrc"] = None
+        await store.execute(
+            "UPDATE discographies SET releases = ? WHERE key = ?", [json.dumps(songs), key]
+        )
+
+    world.server.call(change)
+
+
+def test_a_few_songs_of_a_saved_radio_are_picked_at_random_from_its_top(
+    world: DeliveryWorld, client: SubsonicClient, long_list: list[str]
+) -> None:
+    """An app asking for five songs at a time gets other songs each time, all of them from
+    the radio's top (its first 20 here), none twice, never one it is not given - which
+    makes room for another. One asking for the whole list gets the same songs."""
+    top = radio_module.VARIED_TOP
+    hidden = long_list[2]
+    hide_saved(world, LONG_KEY, 2)  # (the third song of the saved list: shown to nobody)
+    picks = [[s["id"] for s in similar(client, id=sid(LONG_SEED), count=5)] for _ in range(8)]
+    allowed = set(long_list[: top + 1]) - {hidden}  # (the top, the hidden song's room given)
+    for pick in picks:
+        assert len(pick) == len(set(pick)) == 5 and set(pick) <= allowed, pick
+    assert len({frozenset(pick) for pick in picks}) > 1  # not the same five each time
+    assert len({tuple(pick) for pick in picks}) > 1
+    # Twice the count when that is more than the top: a count of 15 picks from the first 30.
+    fifteen = [s["id"] for s in similar(client, id=sid(LONG_SEED), count=15)]
+    assert len(set(fifteen)) == 15 and set(fifteen) <= set(long_list[: 2 * 15 + 1])
+    # The whole list: the same songs, in an order that may vary.
+    whole = [s["id"] for s in similar(client, id=sid(LONG_SEED), count=50)]
+    assert sorted(whole) == sorted(s for s in long_list if s != hidden)
+
+
+def test_without_varied_picks_a_radio_s_first_songs_come_in_order(
+    world: DeliveryWorld, client: SubsonicClient, radio: Radio, long_list: list[str]
+) -> None:
+    radio.varied = False
+    for _ in range(3):
+        assert [s["id"] for s in similar(client, id=sid(LONG_SEED), count=5)] == long_list[:5]
+    assert [s["id"] for s in similar(client, id=sid(LONG_SEED), count=50)] == long_list
+
+
+# --- the delta review's cases -----------------------------------------------------------------
+
+
+def test_a_song_known_while_the_caller_s_songs_are_told_is_shown(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    replay: Replay,
+    radio: Radio,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first answer's first song is one the caller is not shown, and while that is
+    told the list is completed: what became known then is told too - never no songs."""
+    forget(world, SONG_KEY)
+    replay.slow["search"] = 0.3
+    entries = radio._entries
+    calls: list[int] = []
+
+    async def first_hidden(call: Any, songs: Any, count: int, *rest: Any) -> Any:
+        calls.append(len(songs))
+        if len(calls) == 1:  # (nothing shown of the first songs: told slowly)
+            making = next(iter(radio._making.values()), None)
+            if making is not None:
+                await making.done.wait()
+            return [], 0
+        return await entries(call, songs, count, *rest)
+
+    monkeypatch.setattr(radio, "_entries", first_hidden)
+    try:
+        songs = [s["id"] for s in similar(client, id=SEED_ID, count=1)]
+    finally:
+        replay.slow.clear()
+    assert len(calls) >= 2 and calls[-1] > calls[0]  # (told again, with more songs)
+    assert songs == [sid(BAND_SONGS["Burning Engines"])]
+
+
+def age(world: DeliveryWorld, *keys: str) -> None:
+    """The saved lists as made long ago (past every age)."""
+
+    async def change() -> None:
+        for key in keys:
+            await world.services.store.execute(
+                "UPDATE discographies SET fetched_at = 0 WHERE key = ?", [key]
+            )
+
+    world.server.call(change)
+
+
+def test_an_artist_s_radio_made_again_asks_for_its_similar_artists_again(
+    world: DeliveryWorld, client: SubsonicClient, replay: Replay, lastfm: FakeLastFm
+) -> None:
+    """A radio past its age is made again with what is similar now: its similar artists,
+    past their age too, are asked for again (once), not taken from the old list."""
+    forget(world, BAND_KEY, BAND_SIMILAR_KEY)
+    similar(client, id=f"sh.ar.demo.{BAND_ID}")
+    assert until(lambda: saved_at(world, BAND_SIMILAR_KEY) is not None, 10)
+    before = lastfm.artists[BAND]
+    lastfm.artists[BAND] = ["Silas Prescott", OKAFOR]  # (what is similar now)
+    replay.aliases["silas prescott"] = TERMS["search-covers"]
+    age(world, BAND_KEY, BAND_SIMILAR_KEY)
+    asked = len(lastfm.asked("artist.getSimilar"))
+    try:
+        similar(client, id=f"sh.ar.demo.{BAND_ID}")  # (the old list, made again behind it)
+        assert until(lambda: (saved_at(world, BAND_KEY) or 0) > 0, 15)
+        assert until(lambda: (saved_at(world, BAND_SIMILAR_KEY) or 0) > 0, 15)
+    finally:
+        lastfm.artists[BAND] = before
+    assert len(lastfm.asked("artist.getSimilar")) == asked + 1  # (once)
+
+    async def names() -> list[str]:
+        store = world.services.additions.discographies  # type: ignore[union-attr]
+        saved = await store.get_artists(BAND_SIMILAR_KEY)
+        assert saved is not None and saved.fresh
+        return [name for name, _ in saved.artists]
+
+    assert "Silas Prescott" in world.server.call(names)
+
+
+# --- the real-app check of 2026-11-29 -----------------------------------------------------------
+
+
+def test_a_song_listenbrainz_does_not_know_answers_in_time_with_its_artist_s_songs(
+    world: DeliveryWorld, replay: Replay, listenbrainz: FakeListenBrainz, radio: Radio
+) -> None:
+    """For someone without Last.fm (ListenBrainz the only source, one request a second), a
+    song ListenBrainz knows nothing similar to is filled up with its artist's radio, whose
+    similar artists are not saved yet: that takes longer than the wait. The first answer
+    does not wait for it: the artist's own top songs (asked at once) as soon as ListenBrainz
+    has said it knows nothing similar."""
+    seed = BAND_SONGS["Wild Cities"]
+    key = f"demo.xx:radio:song:demo:{seed['ref']['id']}"
+    band_top = fixture("top-songs-band")["body"]
+    # Fifteen similar artists, as ListenBrainz lists them: most of them a catalog search each.
+    others = [f"Invented Peer {n}" for n in range(13)]
+    listenbrainz.artist(
+        BAND, [t["title"] for t in band_top[:5]], [OKAFOR, "Silas Prescott", *others]
+    )
+    replay.aliases["silas prescott"] = TERMS["search-covers"]
+    forget(world, key, BAND_KEY, BAND_SIMILAR_KEY)
+    additions = world.services.additions
+    assert additions is not None
+    budget, additions.budget = additions.budget, 6.0
+    replay.slow["search"] = 0.5
+    listener = SubsonicClient(
+        world.server.base_url, "listener", "invented-listener-password", headers=HOST,
+        client="Radio",
+    )  # fmt: skip
+    try:
+        started = time.monotonic()
+        with collected("shijhon.views.radio") as lines:
+            songs = [s["id"] for s in similar(listener, id=sid(seed), count=50)]
+        took = time.monotonic() - started
+        assert until(lambda: saved_at(world, key + radio_module.WITHOUT_LASTFM) is not None, 60)
+        whole = [s["id"] for s in similar(listener, id=sid(seed), count=50)]
+    finally:
+        listener.close()
+        additions.budget = budget
+        replay.slow.clear()
+    print(f"radio timing: unknown song, cold artist radio: {took:.2f}s, {len(songs)} songs")
+    tops = {f"sh.tr.demo.{t['ref']['id']}" for t in band_top}
+    asked = len(listenbrainz.requests)  # (its steps for the song, at one a second)
+    assert songs and set(songs) <= tops - {sid(seed)}
+    assert took < 3.5, took  # (ListenBrainz's answer and a top songs request, not 4.5 s)
+    assert asked > 0
+    assert any("the sources' 0 and the artist's top songs" in line for line in lines)
+    assert len(whole) > len(songs)  # (the artist's radio, with the similar artists' songs)
+
+
+def test_a_song_with_few_similar_songs_answers_with_them_then_its_artist_s_top_songs(
+    world: DeliveryWorld, replay: Replay, listenbrainz: FakeListenBrainz, radio: Radio
+) -> None:
+    """ListenBrainz knows three songs similar to it: the radio does not wait for the
+    artist's radio that fills them up - those three first, then the artist's top songs."""
+    seed = BAND_SONGS["Golden Pilots"]
+    key = f"demo.xx:radio:song:demo:{seed['ref']['id']}"
+    band_top = fixture("top-songs-band")["body"]
+    listenbrainz.song(
+        BAND,
+        seed["title"],
+        [("Silas Prescott", "Glass Stones"), (BAND, "Burning Engines"), (BAND, "Distant")],
+    )
+    others = [f"Invented Peer {n}" for n in range(13)]
+    listenbrainz.artist(BAND, [t["title"] for t in band_top[:5]], [OKAFOR, *others])
+    forget(world, key, BAND_KEY, BAND_SIMILAR_KEY)
+    additions = world.services.additions
+    assert additions is not None
+    budget, additions.budget = additions.budget, 6.0
+    replay.slow["search"] = 0.5
+    listener = SubsonicClient(
+        world.server.base_url, "listener", "invented-listener-password", headers=HOST,
+        client="Radio",
+    )  # fmt: skip
+    try:
+        with collected("shijhon.views.radio") as lines:
+            started = time.monotonic()
+            songs = [s["id"] for s in similar(listener, id=sid(seed), count=50)]
+            took = time.monotonic() - started
+        assert until(lambda: saved_at(world, key + radio_module.WITHOUT_LASTFM) is not None, 60)
+    finally:
+        listener.close()
+        additions.budget = budget
+        replay.slow.clear()
+    print(f"radio timing: three similar songs, cold artist radio: {took:.2f}s, {len(songs)}")
+    first = [sid(PRESCOTT["Glass Stones"]), sid(BAND_SONGS["Burning Engines"])]
+    first.append(sid(BAND_SONGS["Distant"]))
+    assert songs[:3] == first
+    tops = {f"sh.tr.demo.{t['ref']['id']}" for t in band_top}
+    assert songs[3:] and set(songs[3:]) <= tops - {sid(seed)} and len(set(songs)) == len(songs)
+    assert took < 4.0, took
+    assert any("the sources' 3 and the artist's top songs" in line for line in lines)

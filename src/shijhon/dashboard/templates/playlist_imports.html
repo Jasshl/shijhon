@@ -2,6 +2,7 @@
 {% from "_macros.html" import playlist_tabs %}
 {% set title = "Import a playlist" %}
 {% block main %}
+{% set live = shown and shown.run.state in ['queued','generating','publishing'] %}
 {{ playlist_tabs(prefix, "import", detail=shown is not none) }}
 {% if shown %}
 {% set run = shown.run %}
@@ -9,9 +10,10 @@
 {% set base = prefix ~ "/playlists/import/" ~ shown.id %}
 {% set view = "&show=missing" if shown.only_missing else "" %}
 {% set state_label = {'queued':'Waiting','generating':'Matching entries','publishing':'Publishing','published':'Published','preview':'Ready to review','failed':'Needs attention','uncertain':'Check publication','discarded':'Stopped'}.get(run.state, run.state|capitalize) %}
+<div class="page-part" id="import-progress" data-live{% if live %} data-running{% endif %}>
 <div class="page-head">
   <div class="page-title">
-    <p class="page-back"><a href="{{ prefix }}/playlists/import">← Imported playlists</a></p>
+    <p class="page-back"><a href="{{ prefix }}/playlists#yours">← Your playlists</a></p>
     <h1>{{ shown.name }}</h1>
     <p class="page-summary"><span class="tag{{ ' tag-set' if run.state == 'published' else ' tag-restart' if run.state in ['preview','uncertain'] else ' tag-error' if run.state == 'failed' else '' }}">{{ state_label }}</span> {{ shown.total }} entries · {{ shown.matched }} found · {{ shown.missing }} not found{% if shown.removed %} · {{ shown.removed }} removed by you{% endif %}</p>
   </div>
@@ -56,9 +58,10 @@
 {% if shown.recheck_available %}<button{% if run.state != 'preview' and not shown.unfinished %} class="btn-primary"{% endif %} name="action" value="recheck" formnovalidate>{% if run.state in ['published','discarded'] %}Recheck {{ shown.published_missing }} missing entries{% else %}Recheck again{% endif %}</button>{% endif %}
 {% if run.state in ['failed','uncertain'] %}<button name="action" value="retry">Retry</button>{% endif %}
 {% if run.state in ['queued','generating','publishing','failed','uncertain'] %}<button name="action" value="stop" formnovalidate>Stop</button>{% endif %}
-<a class="btn btn-quiet" href="{{ base }}?page={{ shown.page }}{{ view }}">Reload progress</a>
+<a class="btn btn-quiet" href="{{ base }}?page={{ shown.page }}{{ view }}" data-reload-hint>Reload progress</a>
 {% if shown.recheck_available %}<p class="form-status">Recheck searches your library and the catalog again; nothing changes until you confirm.</p>{% endif %}
 </form>
+</div>
 {% else %}
 <div class="page-head">
   <div class="page-title">
@@ -86,9 +89,8 @@
 <div class="mix-fields">{% for column in columns %}<label>{{ {'native_id': 'Navidrome song ID', 'isrc': 'ISRC', 'duration': 'Duration (seconds or M:SS)', 'duration_ms': 'Duration (milliseconds)'}.get(column, column|capitalize) }} column<input name="{{ column }}_column" maxlength="300" value="{{ form.get(column + '_column', '') }}"></label>{% endfor %}</div>
 </details>
 <div class="form-actions"><button class="btn-primary">Match entries for review</button></div></form></section>
-{% else %}<div class="notice notice-info"><p class="notice-title">Connect first</p><p><a href="{{ prefix }}/playlists#settings">Connect your Navidrome account</a> to import a playlist.</p></div>{% endif %}
-<section class="group" aria-labelledby="imports-title"><div class="group-head"><h2 id="imports-title">Your imported playlists</h2>{% if listing %}<p class="group-meta">{{ listing|length }}</p>{% endif %}</div>
-{% if listing %}<ul class="rows playlist-list">{% for item in listing %}<li><a href="{{ prefix }}/playlists/import/{{ item.id }}">{{ item.spec.name }}</a>{% if item.import_state %}<span>{{ item.import_state|capitalize }}</span>{% endif %}{% if item.missing_count %}<span class="tag tag-restart">{{ item.missing_count }} not found</span>{% endif %}</li>{% endfor %}</ul>{% else %}<p class="empty">No imports yet.</p>{% endif %}
-</section>
+{% else %}<div class="notice notice-info"><p class="notice-title">Sign in again first</p><p>Shijhon makes playlists with your saved sign-in, and none is saved for your account now. <a href="{{ prefix }}/sign-in?reauth=1&amp;next={{ prefix }}/playlists">Sign in again</a> to import a playlist.</p></div>{% endif %}
+<p class="field-help agent-note">Your imported playlists are listed with the others under <a href="{{ prefix }}/playlists#yours">Your playlists</a>.</p>
 {% endif %}
+{% if live %}<script src="{{ prefix }}/static/progress.js" defer></script>{% endif %}
 {% endblock %}

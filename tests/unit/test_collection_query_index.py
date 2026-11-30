@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import sqlite3
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -547,14 +549,14 @@ async def test_superseded_typeahead_cancels_before_publish(tmp_path: Path) -> No
     collection = tmp_path / "collection.sqlite3"
     rows = seed(collection)
     binding = Binding("one", frozenset({"1"}), (("1", "gen"),))
-    started, cancelled = anyio.Event(), anyio.Event()
+    started, canceled = anyio.Event(), anyio.Event()
 
     async def slow(start: int, limit: int) -> SourcePage:
         started.set()
         try:
             await anyio.sleep(10)
         finally:
-            cancelled.set()
+            canceled.set()
         return SourcePage(rows, len(rows))
 
     async def fast(start: int, limit: int) -> SourcePage:
@@ -568,7 +570,7 @@ async def test_superseded_typeahead_cancels_before_publish(tmp_path: Path) -> No
             await index.ensure(binding, "old search", slow, valid, lane="owner:search", wait=False)
         await started.wait()
         key = await index.ensure(binding, "new search", fast, valid, lane="owner:search")
-        await cancelled.wait()
+        await canceled.wait()
         assert (await index.page(key, binding, "song", None, 0, 10)).total == 1
         with sqlite3.connect(index.path) as conn:
             assert conn.execute("SELECT COUNT(*) FROM answers").fetchone()[0] == 1
@@ -775,7 +777,7 @@ async def test_typing_on_cancels_only_a_build_no_other_lane_waits_for(tmp_path: 
     binding = Binding("one", frozenset({"1"}), (("1", "gen"),))
     release = anyio.Event()
     started = {"a": anyio.Event(), "shared": anyio.Event()}
-    cancelled: list[str] = []
+    canceled: list[str] = []
     outcomes: dict[str, str] = {}
 
     def held(name: str) -> Callable[[int, int], Awaitable[SourcePage]]:
@@ -784,7 +786,7 @@ async def test_typing_on_cancels_only_a_build_no_other_lane_waits_for(tmp_path: 
             try:
                 await release.wait()
             except anyio.get_cancelled_exc_class():
-                cancelled.append(name)
+                canceled.append(name)
                 raise
             return SourcePage(rows, len(rows))
 
@@ -814,7 +816,7 @@ async def test_typing_on_cancels_only_a_build_no_other_lane_waits_for(tmp_path: 
         await started["a"].wait()
         await ask("ab", "ab", fast, app)
         await done["a"].wait()
-        assert outcomes == {"a": "pending", "ab": "ready"} and cancelled == ["a"]
+        assert outcomes == {"a": "pending", "ab": "ready"} and canceled == ["a"]
         # Another app's request waits for "shared" too: that build goes on and answers both.
         group.start_soon(ask, "shared", "shared", held("shared"), app)
         await started["shared"].wait()
@@ -824,7 +826,7 @@ async def test_typing_on_cancels_only_a_build_no_other_lane_waits_for(tmp_path: 
         release.set()
         await done["other app"].wait()
         await done["shared"].wait()
-        assert outcomes["other app"] == outcomes["shared"] == "ready" and cancelled == ["a"]
+        assert outcomes["other app"] == outcomes["shared"] == "ready" and canceled == ["a"]
         assert index.waiting == {}
         await index.close()
 
@@ -851,7 +853,7 @@ async def test_a_search_answered_directly_lets_a_build_finish_only_while_awaited
     release = {name: anyio.Event() for name in names}
     started = {name: anyio.Event() for name in names}
     done = {name: anyio.Event() for name in names}
-    cancelled: list[str] = []
+    canceled: list[str] = []
     outcomes: dict[str, str] = {}
     app = "one:App:search3:song"
 
@@ -861,7 +863,7 @@ async def test_a_search_answered_directly_lets_a_build_finish_only_while_awaited
             try:
                 await release[name].wait()
             except anyio.get_cancelled_exc_class():
-                cancelled.append(name)
+                canceled.append(name)
                 raise
             return SourcePage(rows, len(rows))
 
@@ -886,20 +888,20 @@ async def test_a_search_answered_directly_lets_a_build_finish_only_while_awaited
         await index.moved_on(binding, "interlude", app)
         release["intro"].set()
         await done["intro"].wait()
-        assert outcomes["intro"] == "ready" and cancelled == []
+        assert outcomes["intro"] == "ready" and canceled == []
         # Its request gave up; the build goes on until the lane moves on.
         group.start_soon(ask, "abandoned", 0.1)
         await done["abandoned"].wait()
         assert outcomes["abandoned"] == "pending" and binding.key("abandoned") in index.jobs
         await index.moved_on(binding, "abandoned!", app)
-        await until(lambda: cancelled == ["abandoned"])
+        await until(lambda: canceled == ["abandoned"])
         # The lane moved on first; the build stops when its request gives up.
         group.start_soon(ask, "given up", 0.3)
         await started["given up"].wait()
         await index.moved_on(binding, "given up!", app)
-        assert cancelled == ["abandoned"]
+        assert canceled == ["abandoned"]
         await done["given up"].wait()
-        await until(lambda: cancelled == ["abandoned", "given up"] and not index.jobs)
+        await until(lambda: canceled == ["abandoned", "given up"] and not index.jobs)
         assert index.waiting == {} and index.job_lanes == {}
         await index.close()
 
@@ -1012,7 +1014,7 @@ async def test_annotation_cancel_does_not_wait_for_cleanup_or_block_other_owners
     rows = seed(collection, 3)
     one = Binding("one", frozenset({"1"}), (("1", "gen"),))
     two = replace(one, owner_id="two")
-    started, cancelled, release = anyio.Event(), anyio.Event(), anyio.Event()
+    started, canceled, release = anyio.Event(), anyio.Event(), anyio.Event()
     query = ("getAlbumList2", (("type", "starred"),))
 
     async def old(start, limit):
@@ -1021,7 +1023,7 @@ async def test_annotation_cancel_does_not_wait_for_cleanup_or_block_other_owners
             await anyio.sleep_forever()
         finally:
             with anyio.CancelScope(shield=True):
-                cancelled.set()
+                canceled.set()
                 await release.wait()
 
     async def fetch(start, limit):
@@ -1034,7 +1036,7 @@ async def test_annotation_cancel_does_not_wait_for_cleanup_or_block_other_owners
         await started.wait()
         with anyio.fail_after(1):
             await index.annotations_changed("one")
-            await cancelled.wait()
+            await canceled.wait()
             await index.ensure(two, "songs", fetch, valid)
             await index.ensure(one, query, fetch, valid)
         release.set()
@@ -1068,3 +1070,351 @@ async def test_retired_filtered_generation_cannot_publish_after_annotation_write
     index._publish("staging", binding.key(query), binding)
     assert not await index.has_ready(binding, query)
     await index.close()
+
+
+@pytest.mark.anyio
+async def test_usable_says_whether_reads_have_facts_and_starts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The readiness check's question (``usable``): between the snapshot's commit and its
+    facts' commit, lists answer "indexing", and so does the check; asking writes nothing.
+    Once the facts are written both are ready, also for a new QueryIndex on the same cache
+    (a restart)."""
+    import threading
+
+    collection = tmp_path / "collection.sqlite3"
+    rows = seed(collection, 3)
+    binding = Binding("one", frozenset({"1"}), (("1", "gen"),))
+    paused = threading.Event()
+    original = QueryIndex._facts
+
+    def held(self: QueryIndex, conn: sqlite3.Connection, binding: Binding) -> None:
+        paused.wait(10)  # (a large library's facts take long to write)
+        original(self, conn, binding)
+
+    monkeypatch.setattr(QueryIndex, "_facts", held)
+
+    async def fetch(start: int, limit: int) -> SourcePage:
+        return SourcePage(rows, len(rows))
+
+    async with anyio.create_task_group() as group:
+        index = QueryIndex(
+            tmp_path / "cache" / "db", collection, group.start_soon,
+            budgets=Budgets(wait_seconds=0.2),
+        )  # fmt: skip
+        assert not await index.usable("1")
+        assert not index.writing_facts and not index.jobs  # (the question started nothing)
+        with pytest.raises(IndexPending):  # a list waits for the facts being written
+            await index.ensure(binding, "songs", fetch, valid)
+        assert not await index.usable("1")
+        paused.set()
+        await until(lambda: not index.jobs)
+        assert await index.usable("1")
+        key = await index.ensure(binding, "songs", fetch, valid)
+        assert (await index.page(key, binding, "song", None, 0, 10)).total == 1
+        await index.close()
+        again = QueryIndex(tmp_path / "cache" / "db", collection, group.start_soon)
+        assert await again.usable("1")
+        await again.close()
+
+
+@pytest.mark.anyio
+async def test_one_deadline_across_the_list_build_and_the_facts_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's 8 s / 30 s finding: a patient request (a real-audio account's) has one
+    deadline for its list's build and the reads after it, not a fresh fixed wait for the
+    facts; an ordinary request keeps the usual wait; and when nothing completes, the whole
+    request ends at its deadline."""
+    from shijhon.collection import query_index as module
+
+    collection = tmp_path / "collection.sqlite3"
+    seed(collection, 3)
+    binding = Binding("one", frozenset({"1"}), (("1", "gen"),))
+    behind = {"left": 0}
+
+    def snapshot(self: QueryIndex, binding: Binding, mode: Any, work: Any, live: bool) -> str:
+        if behind["left"]:
+            behind["left"] -= 1
+            raise module._FactsBehind
+        return "read"
+
+    async with anyio.create_task_group() as group:
+        index = QueryIndex(
+            tmp_path / "cache" / "db", collection, group.start_soon,
+            budgets=Budgets(wait_seconds=0.1),
+        )  # fmt: skip
+        await index.open()
+        monkeypatch.setattr(QueryIndex, "_in_snapshot", snapshot)
+
+        def facts_after(seconds: float) -> None:
+            def write(binding: Binding) -> anyio.Event:
+                event = anyio.Event()
+
+                async def later() -> None:
+                    await anyio.sleep(seconds)
+                    event.set()
+
+                group.start_soon(later)
+                return event
+
+            monkeypatch.setattr(index, "_write_facts_once", write)
+
+        async def read() -> str:
+            return await index._read(binding, None, lambda conn, view: "unused")
+
+        facts_after(0.4)
+        behind["left"] = 1
+        with pytest.raises(IndexPending):  # an ordinary request: the usual 0.1 s
+            await read()
+        behind["left"] = 1
+        with module.patience(2):  # a patient one: the facts come within its deadline
+            started = time.monotonic()
+            assert await read() == "read"
+            assert 0.3 < time.monotonic() - started < 1.5
+        facts_after(60)
+        behind["left"] = 4
+        with module.patience(0.3):  # neither comes: it ends at its deadline
+            started = time.monotonic()
+            with pytest.raises(IndexPending):
+                await read()
+            assert time.monotonic() - started < 0.6
+
+        async def slow(start: int, limit: int) -> SourcePage:
+            await anyio.sleep(5)
+            return SourcePage([], 0)
+
+        with module.patience(0.3):  # the build's wait is bounded by the same deadline
+            started = time.monotonic()
+            with pytest.raises(IndexPending):
+                await index.ensure(binding, "slow", slow, valid, patience=30)
+            assert time.monotonic() - started < 0.8
+        await index.close()
+        group.cancel_scope.cancel()  # (the facts that never come)
+
+
+@pytest.mark.anyio
+async def test_usable_reads_the_committed_facts_not_the_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Delta review blocking 1, by the eviction itself: with room for one list, a new
+    snapshot's list evicts the old one and its facts are pruned while the new snapshot's
+    are still being written - no complete generation at all. ``usable`` says so although
+    the reads' hint (``prepared``) still names the old one; once written, it is usable."""
+    import threading
+
+    collection = tmp_path / "collection.sqlite3"
+    rows = seed(collection, 3)
+    old = Binding("one", frozenset({"1"}), (("1", "gen"),))
+    new = Binding("one", frozenset({"1"}), (("1", "genB"),))
+    paused = threading.Event()
+    original = QueryIndex._facts
+
+    def held(self: QueryIndex, conn: sqlite3.Connection, binding: Binding) -> None:
+        if binding.generations[0][1] == "genB":
+            paused.wait(10)
+        original(self, conn, binding)
+
+    monkeypatch.setattr(QueryIndex, "_facts", held)
+
+    async def fetch(start: int, limit: int) -> SourcePage:
+        return SourcePage(rows, len(rows))
+
+    async with anyio.create_task_group() as group:
+        index = QueryIndex(
+            tmp_path / "cache" / "db", collection, group.start_soon,
+            budgets=Budgets(queries=1, wait_seconds=0.3),
+        )  # fmt: skip
+        key = await index.ensure(old, "first", fetch, valid)
+        await index.page(key, old, "song", None, 0, 10)
+        assert await index.usable("1")
+        index.prepared["1"] = "gen"  # (as reads leave it)
+        with sqlite3.connect(collection) as conn:  # a new snapshot is published
+            conn.execute("UPDATE collection_index SET generation='genB'")
+            conn.execute("UPDATE collection_tracks SET generation='genB'")
+        with pytest.raises(IndexPending):  # its list waits for the facts being written
+            await index.ensure(new, "second", fetch, valid)
+        assert index._complete("1") == []  # (the old facts were pruned with their list)
+        assert not await index.usable("1")
+        paused.set()
+        await until(lambda: not index.jobs)
+        assert await index.usable("1")
+        await index.close()
+
+
+@pytest.mark.anyio
+async def test_a_patient_read_keeps_its_deadline_and_leaves_nothing_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Delta reviews: an almost-spent deadline buys no fresh selection wait (the writer's
+    lock held elsewhere); and callers whose deadline passed while they waited for a turn -
+    a reader slot, the writer's lock - leave the queue: nothing of theirs runs later, and
+    the next ordinary read and writer go first. An ordinary read keeps its own budgets."""
+    import threading
+
+    from shijhon.collection import query_index as module
+
+    collection = tmp_path / "collection.sqlite3"
+    seed(collection, 3)
+    binding = Binding("one", frozenset({"1"}), (("1", "gen"),))
+    state = {"behind": 0}
+    gate = threading.Event()
+    order: list[str] = []
+    selections: list[str] = []
+
+    def snapshot(self: QueryIndex, binding: Binding, mode: Any, work: Any, live: bool) -> str:
+        if state["behind"]:
+            state["behind"] -= 1
+            raise module._SelectionBehind
+        if work == "hold":
+            gate.wait(5)
+        order.append(str(work))
+        return "live" if live else "kept"
+
+    async with anyio.create_task_group() as group:
+        index = QueryIndex(
+            tmp_path / "cache" / "db", collection, group.start_soon,
+            budgets=Budgets(selection_wait_seconds=0.35, read_workers=1),
+        )  # fmt: skip
+        await index.open()
+        monkeypatch.setattr(QueryIndex, "_in_snapshot", snapshot)
+        monkeypatch.setattr(
+            QueryIndex, "_write_selection", lambda self, b, m: selections.append("written")
+        )
+
+        async def read(work: Any = "read") -> str:
+            return await index._read(binding, None, work)
+
+        holding, held = anyio.Event(), anyio.Event()
+
+        async def hold_the_writer() -> None:
+            async with index.lock:
+                held.set()
+                await holding.wait()
+
+        group.start_soon(hold_the_writer)
+        await held.wait()
+        state["behind"] = 1
+        with module.patience(0.05):
+            started = time.monotonic()
+            with pytest.raises(IndexPending):
+                await read()
+            assert time.monotonic() - started < 0.25  # (not the 0.35 s selection wait)
+
+        # 24 patient requests time out waiting for the writer's lock: none writes later.
+        async def patient_selection() -> None:
+            with module.patience(0.05):
+                assert await index._keep_selection(binding, None) is True
+
+        async with anyio.create_task_group() as callers:
+            for _ in range(24):
+                callers.start_soon(patient_selection)
+        holding.set()
+        async with index.lock:  # the next writer comes first: nothing queued before it
+            assert selections == []
+        assert selections == []
+
+        # One reader slot, held; 24 patient reads time out waiting for it.
+        group.start_soon(read, "hold")
+        await until(lambda: index.reads.borrowed_tokens == 1)
+
+        async def patient_read() -> None:
+            with module.patience(0.05), pytest.raises(IndexPending):
+                await read("expired")
+
+        async with anyio.create_task_group() as callers:
+            for _ in range(24):
+                callers.start_soon(patient_read)
+        gate.set()
+        assert await read("next") == "kept"
+        assert order == ["hold", "next"]  # (the next ordinary read ran second, not 25th)
+        state["behind"] = 1
+        assert await read() == "kept"  # an ordinary read: its selection kept, then read
+        assert selections == ["written"]
+        await index.close()
+
+
+@pytest.mark.anyio
+async def test_a_patient_lists_state_waits_keep_its_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Second delta review should-fix 1: a patient request waits for the index's scheduling
+    (held by another list's lookup) only within its deadline, also for a list that is
+    ready; and a wait that used its deadline up reads no list state after it."""
+    from shijhon.collection import query_index as module
+
+    collection = tmp_path / "collection.sqlite3"
+    rows = seed(collection, 3)
+    binding = Binding("one", frozenset({"1"}), (("1", "gen"),))
+
+    async def fetch(start: int, limit: int) -> SourcePage:
+        return SourcePage(rows, len(rows))
+
+    async def slow(start: int, limit: int) -> SourcePage:
+        await anyio.sleep(5)
+        return SourcePage(rows, len(rows))
+
+    async with anyio.create_task_group() as group:
+        index = QueryIndex(tmp_path / "cache" / "db", collection, group.start_soon)
+        await index.ensure(binding, "ready", fetch, valid)
+        held, release = anyio.Event(), anyio.Event()
+
+        async def another_lookup() -> None:
+            async with index.scheduling:
+                held.set()
+                await release.wait()
+
+        group.start_soon(another_lookup)
+        await held.wait()
+        with module.patience(0.05):
+            started = time.monotonic()
+            with pytest.raises(IndexPending):
+                await index.ensure(binding, "ready", fetch, valid, patience=30)
+            assert time.monotonic() - started < 0.25
+        release.set()
+        assert await index.ensure(binding, "ready", fetch, valid)  # (ordinary: as before)
+
+        reads: list[str] = []
+        original = QueryIndex._state
+        monkeypatch.setattr(
+            QueryIndex, "_state", lambda self, key: reads.append(key) or original(self, key)
+        )
+        with module.patience(0.1), pytest.raises(IndexPending):
+            await index.ensure(binding, "slow", slow, valid, patience=30)
+        assert len(reads) == 1  # (the lookup before the wait; none after it)
+        await index.close()
+        group.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_usables_file_check_is_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Second delta review should-fix 4: a slow filesystem look for the cache's file stalls
+    no other work on the loop; a missing cache is still not usable."""
+    collection = tmp_path / "collection.sqlite3"
+    seed(collection, 3)
+    original = Path.exists
+
+    def slow_exists(self: Path, *args: Any, **kwargs: Any) -> bool:
+        if self.name == "db":
+            time.sleep(0.16)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", slow_exists)
+    async with anyio.create_task_group() as group:
+        index = QueryIndex(tmp_path / "cache" / "db", collection, group.start_soon)
+        ticks: list[float] = []
+        stop = anyio.Event()
+
+        async def tick() -> None:
+            while not stop.is_set():
+                ticks.append(time.monotonic())
+                await anyio.sleep(0.01)
+
+        group.start_soon(tick)
+        await anyio.sleep(0.02)
+        assert not await index.usable("1")  # (no cache file yet)
+        stop.set()
+        gaps = [b - a for a, b in itertools.pairwise(ticks)]
+        assert max(gaps) < 0.1  # (the loop went on during the 0.16 s look)

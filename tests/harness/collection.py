@@ -17,13 +17,15 @@ def prepare_collection(
     *,
     user: str = ADMIN_USER,
     password: str = ADMIN_PASSWORD,
+    prefix: str = "",
 ) -> str:
     """Use a real caller login, then await a complete snapshot through root services.
 
     Opt in only in fixtures whose tests need library enumeration. This neither saves
     catalog membership nor substitutes service credentials for caller source reads.
+    ``prefix``: the server's ``[server] path_prefix``.
     """
-    browser = Browser(server.base_url)
+    browser = Browser(server.base_url, prefix=prefix)
     try:
         assert browser.sign_in(user, password).status_code == 303
     finally:

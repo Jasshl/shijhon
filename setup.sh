@@ -7,8 +7,12 @@
 #
 # It asks which Navidrome, where your music is, and an account: a username and a password
 # for your own in a new Navidrome, or an admin account of yours, which creates Shijhon's
-# own. ./setup.sh --help lists the options that answer instead. The databases and caches
-# are kept in Docker volumes.
+# own. ./setup.sh --help lists the options that answer instead; with --no-questions, or
+# without a terminal, it asks nothing. The databases and caches are kept in Docker volumes.
+#
+# Shijhon's image is the one published for this release, pulled from the GitHub container
+# registry. It is built from the checkout instead with catalog adapters, in a checkout that
+# is not a release's (a development checkout), or with --build.
 #
 # An existing configuration, password file or Navidrome database is kept, an existing
 # packaging/.env is used, and the run goes on from what is there.
@@ -23,6 +27,7 @@ umask 077
 unset own_password service_password token answer nd_answer nd_body
 unset -f printf read 2>/dev/null || :
 existing_overlay=compose.existing-navidrome.yaml
+build_overlay=compose.build.yaml
 default_network=172.30.99
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
@@ -54,13 +59,20 @@ needs. Each answer can be given as an option instead:
   --navidrome-data DATA  that Navidrome's data, for the usage export: its folder, or its
                          Docker volume's name (optional; docs/deployment.md)
   --port N               the port your apps connect to (default: $default_port)
-  --adapters "SPEC ..."  catalog adapters to install, the legacy way to get a catalog
-                         (optional; docs/catalogs.md)
   --agent-url URL        the address AI agents connect to over MCP: an HTTPS origin
                          such as https://music.example.com (optional; an http://
                          address on a home network turns on plain HTTP for it)
   --no-questions         ask nothing: use the options, and the defaults for the rest
   -h, --help             this text
+
+Two more options are never asked about:
+
+  --adapters "SPEC ..."  catalog adapters to install, the legacy way to get a catalog;
+                         an add-on's catalog, chosen on the dashboard, needs none
+                         (docs/catalogs.md). The image is then built here.
+  --build                build Shijhon's image from this checkout rather than pull the
+                         one published for its release (chosen by itself with
+                         --adapters, and in a checkout that is not a release's)
 
 Without a terminal it asks nothing either. Run again, it goes on from what is there.
 EOF
@@ -130,6 +142,11 @@ own_password_file=""
 port=""
 adapters=""
 adapters_given=false
+# Whether the image is built here (compose.build.yaml) rather than pulled, why, and whether
+# --build asked for it.
+build=false
+build_given=false
+build_reason=""
 agent_url=""
 agent_private=false
 questions=true
@@ -154,6 +171,7 @@ while [ "$#" -gt 0 ]; do
         --navidrome-data) need_value "$@"; nd_data=$2; nd_data_given=true; shift 2 ;;
         --port) need_value "$@"; port=$2; shift 2 ;;
         --adapters) need_value "$@"; adapters=$2; adapters_given=true; shift 2 ;;
+        --build) build_given=true; shift ;;
         --agent-url) need_value "$@"; agent_url=$2; shift 2 ;;
         --no-questions) questions=false; shift ;;
         -h | --help) usage; exit 0 ;;
@@ -187,6 +205,21 @@ has_control() {
 # meaning to. The folder exists.
 resolved() {
     (CDPATH='' cd -- "$1" && pwd -P)
+}
+
+# Whether this checkout is the release whose image compose.yaml pulls ($image_version, set
+# below), so that the published image holds what it would build: a Git checkout at the
+# release's tag, without changes to what goes into the image. A folder that is not a Git
+# checkout of its own (a release's archive) counts as one.
+release_checkout() {
+    command -v git >/dev/null 2>&1 || return 0
+    top=$(git -C "$here" rev-parse --show-toplevel 2>/dev/null) || return 0
+    [ "$(resolved "$top" 2>/dev/null)" = "$here" ] || return 0
+    [ -n "$image_version" ] || return 1
+    git -C "$here" tag --points-at HEAD 2>/dev/null | grep -q -x -F -e "v$image_version" || return 1
+    changed=$(git -C "$here" status --porcelain -- Dockerfile .dockerignore pyproject.toml uv.lock \
+        README.md LICENSE NOTICE src 2>/dev/null) || return 1
+    [ -z "$changed" ]
 }
 
 path_problem() {
@@ -234,10 +267,16 @@ env_has() {
         "^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$1[[:space:]]*[=:]" "$env_file"
 }
 
-# This machine's address on the local network, when it can be told for certain: the address
-# of the interface the default route uses, if that is an Ethernet or Wi-Fi interface with a
-# private address. Otherwise nothing (a VPN, a virtual machine's own network, no network).
-lan_address() {
+# This machine's address on the local network ($lan), when it can be told for certain: the
+# address of the interface the default route uses, if that is an Ethernet or Wi-Fi interface
+# with a private address. Under WSL it is Windows' address, where Docker Desktop (or WSL's
+# mirrored networking) publishes the port. Otherwise nothing: a VPN, a virtual machine's own
+# network, no network. Looked up once.
+lan=""
+lan_looked=false
+look_up_lan() {
+    $lan_looked && return 0
+    lan_looked=true
     found=""
     case $(uname -s) in
         Darwin)
@@ -247,17 +286,65 @@ lan_address() {
             esac
             ;;
         Linux)
-            if ! grep -qi microsoft /proc/version 2>/dev/null; then
+            if in_wsl; then
+                if [ "$docker_system" = "Docker Desktop" ] ||
+                    [ "$(wslinfo --networking-mode 2>/dev/null)" = mirrored ]; then
+                    found=$(windows_lan_address)
+                fi
+            else
                 way=$(ip -4 route get 1.1.1.1 2>/dev/null) || way=""
                 interface=$(printf '%s\n' "$way" | sed -n 's/.* dev \([^ ]*\).*/\1/p')
                 case $interface in
-                    e* | w*) found=$(printf '%s\n' "$way" | sed -n 's/.* src \([0-9.]*\).*/\1/p') ;;
+                    e* | w* | br[0-9]* | bond*) found=$(printf '%s\n' "$way" | sed -n 's/.* src \([0-9.]*\).*/\1/p') ;;
                 esac
             fi
             ;;
     esac
     case $found in
-        10.*.*.* | 192.168.*.* | 172.1[6-9].*.* | 172.2[0-9].*.* | 172.3[01].*.*) printf '%s' "$found" ;;
+        10.*.*.* | 192.168.*.* | 172.1[6-9].*.* | 172.2[0-9].*.* | 172.3[01].*.*) lan=$found ;;
+    esac
+}
+
+in_wsl() {
+    [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null
+}
+
+# Windows' address on the local network, asked of Windows: the IPv4 address of the Ethernet
+# or Wi-Fi adapter its default route prefers.
+windows_lan_address() {
+    command -v powershell.exe >/dev/null 2>&1 || return 0
+    # shellcheck disable=SC2016 # PowerShell's own variables
+    query='$up = (Get-NetAdapter -Physical | Where-Object Status -eq Up).ifIndex;
+        Get-NetRoute -DestinationPrefix 0.0.0.0/0 -ErrorAction SilentlyContinue |
+        Where-Object { $up -contains $_.ifIndex } |
+        Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1 |
+        ForEach-Object { Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $_.ifIndex } |
+        Select-Object -First 1 -ExpandProperty IPAddress'
+    powershell.exe -NoProfile -NonInteractive -Command "$query" </dev/null 2>/dev/null |
+        tr -d '\r' | sed -n '1s/^[[:space:]]*\([0-9.]*\).*/\1/p'
+}
+
+# Where to find this machine's address on the network, when it could not be told.
+lan_hint() {
+    case $(uname -s) in
+        Darwin)
+            say "System Settings shows it under Network, in the details of your Wi-Fi or Ethernet"
+            say "connection."
+            ;;
+        Linux)
+            if in_wsl; then
+                say "Windows shows it in Settings, under Network & internet, in the properties of your"
+                say "Wi-Fi or Ethernet connection."
+                if [ "$docker_system" != "Docker Desktop" ]; then
+                    say "Docker installed inside WSL, rather than Docker Desktop, is reached from other"
+                    say "devices only with WSL's mirrored networking turned on."
+                fi
+            else
+                say "The command ip -4 addr shows it: the inet address of your Ethernet or Wi-Fi"
+                say "connection, such as 192.168.1.20."
+            fi
+            ;;
+        *) say "Your system's network settings show it." ;;
     esac
 }
 
@@ -380,6 +467,18 @@ if [ "${COMPOSE_FILE+set}" != set ] && ! env_has COMPOSE_FILE && [ -n "$others" 
             print longest
         }
     ') || fail "the project's containers use conflicting Compose file sets. Set COMPOSE_FILE in packaging/.env to the files to use, then run ./setup.sh again."
+    # The files in packaging/ by their names, as .env names them. Compose's own file alone
+    # is what Compose uses anyway: nothing to keep.
+    compose_files=$(printf '%s\n' "$compose_files" | awk -F, -v dir="$packaging/" '
+        NF {
+            for (i = 1; i <= NF; i++) {
+                file = $i
+                if (index(file, dir) == 1) file = substr(file, length(dir) + 1)
+                out = out (i > 1 ? "," : "") file
+            }
+            print out
+        }')
+    [ "$compose_files" != compose.yaml ] || compose_files=""
     if [ -n "$compose_files" ]; then
         separator=${COMPOSE_PATH_SEPARATOR:-}
         if [ -z "$separator" ] && [ -f "$env_file" ]; then
@@ -479,6 +578,9 @@ if [ -f "$env_file" ] && ! $partial_env; then
         *"$existing_overlay"*) existing=true ;;
         *) existing=false ;;
     esac
+    case $files in
+        *"$build_overlay"*) build=true ;;
+    esac
     if ! { navidrome_data=$(data_folder NAVIDROME_DATA navidrome-data) &&
         shijhon_data=$(data_folder SHIJHON_DATA shijhon-data) &&
         usage_data=$(data_folder USAGE_EXPORT_DATA usage-export); }; then
@@ -504,6 +606,51 @@ else
         volumes=$(printf '%s\n' "$volumes" | tr '\n' ' ')
         fail "Docker has volumes of the Compose project \"$project\", an earlier installation's data: ${volumes% }. To go on with that installation, put its packaging/.env and packaging/config back. To start afresh, remove them first, which deletes that data: docker volume rm ${volumes% }"
     fi
+fi
+
+# --- Shijhon's image: pulled or built ----------------------------------------------------
+
+# The published image of this checkout's release, unless something calls for one built here.
+# An existing packaging/.env says which with its COMPOSE_FILE: --build adds compose.build.yaml
+# to it, and the run stops when the image it would pull cannot be the right one.
+# The release whose published image compose.yaml pulls: the version of this checkout.
+image_version=$(sed -n 's|^[[:space:]]*image:.*ghcr\.io/[^/]*/shijhon:\([^[:space:]]*\).*|\1|p' \
+    "$packaging/compose.yaml")
+image_version=${image_version%%"$newline"*}
+save_build=false
+compose_separator=${COMPOSE_PATH_SEPARATOR:-}
+if [ -z "$compose_separator" ] && [ -f "$env_file" ]; then
+    compose_separator=$(env_value COMPOSE_PATH_SEPARATOR) ||
+        fail "COMPOSE_PATH_SEPARATOR in packaging/.env cannot be read"
+fi
+compose_separator=${compose_separator:-:}
+development=false
+release_checkout || development=true
+if [ -n "$adapters" ]; then
+    build_reason=" with the catalog adapters"
+elif $development; then
+    build_reason=", which is not release ${image_version:-?} as tagged"
+fi
+if $have_env && ! $build; then
+    env_adapters=$(env_value SHIJHON_ADAPTERS) ||
+        fail "SHIJHON_ADAPTERS in packaging/.env cannot be read: write it as SHIJHON_ADAPTERS='...'"
+    [ -z "$env_adapters" ] || $build_given ||
+        fail "packaging/.env names catalog adapters (SHIJHON_ADAPTERS), which only an image built here has: run ./setup.sh --build, which adds $build_overlay to COMPOSE_FILE in packaging/.env."
+    if $development && ! $build_given; then
+        fail "this checkout is not release ${image_version:-?} as tagged (at its tag, unchanged), so the published image is not what it holds. Run ./setup.sh --build to build the image here (it adds $build_overlay to COMPOSE_FILE in packaging/.env), or check out the release's tag (git checkout v${image_version:-?})."
+    fi
+    if $build_given; then
+        if [ "${COMPOSE_FILE+set}" = set ] && ! $remember_compose_files; then
+            fail "COMPOSE_FILE is set in this shell, and Docker Compose uses it in place of packaging/.env: add $build_overlay to it, then run ./setup.sh again."
+        fi
+        build_files="${files:-compose.yaml}$compose_separator$build_overlay"
+        COMPOSE_FILE=$build_files
+        export COMPOSE_FILE
+        build=true
+        save_build=true
+    fi
+elif $build_given || $development || [ -n "$adapters" ]; then
+    build=true
 fi
 
 # A configuration that believes a reverse proxy, with the port open to every address: a
@@ -672,8 +819,8 @@ port_in_use() {
     if nc -z -w 2 127.0.0.1 "$1" >/dev/null 2>&1; then
         return 0
     fi
-    address=$(lan_address) || address=""
-    [ -n "$address" ] && nc -z -w 2 "$address" "$1" >/dev/null 2>&1
+    look_up_lan
+    [ -n "$lan" ] && nc -z -w 2 "$lan" "$1" >/dev/null 2>&1
 }
 
 user_problem() {
@@ -945,8 +1092,23 @@ accounts_first() {
     fi
 }
 
+# base_path <path>: whether a path is a BaseURL (or a path prefix) as Shijhon takes one: it
+# begins with "/", and its parts hold letters, digits, "-", "_", "~" and "." and do not
+# begin with a dot.
+base_path() {
+    case $1 in
+        /?*) ;;
+        *) return 1 ;;
+    esac
+    case ${1#/} in
+        *//* | */ | *[!A-Za-z0-9._~/-]* | .* | */.*) return 1 ;;
+    esac
+    return 0
+}
+
 # Your Navidrome's address, as Shijhon's container reaches it: http(s), a host and a port,
-# at the root (no path). Written into the configuration as a TOML string.
+# and its BaseURL as the path when it has one. Written into the configuration as a TOML
+# string.
 nd_url_problem() {
     if has_control "$1"; then
         say "the address has a character that cannot be typed (a line break, a tab)"
@@ -960,6 +1122,18 @@ nd_url_problem() {
             ;;
     esac
     nd_rest=${1#*://}
+    nd_path=""
+    case $nd_rest in
+        */*)
+            nd_path=/${nd_rest#*/}
+            nd_rest=${nd_rest%%/*}
+            ;;
+    esac
+    nd_path=${nd_path%/}
+    if [ -n "$nd_path" ] && ! base_path "$nd_path"; then
+        say "the address's path is your Navidrome's BaseURL, such as http://navidrome:4533/music: its parts hold letters, digits, -, _, ~ and . only"
+        return 0
+    fi
     case $nd_rest in
         \[*\]) nd_host=$nd_rest nd_port="" ;;
         \[*\]:*)
@@ -980,7 +1154,7 @@ nd_url_problem() {
         *) if [ "${#nd_port}" -gt 5 ] || [ "$nd_port" -gt 65535 ]; then nd_shape=false; fi ;;
     esac
     if ! $nd_shape; then
-        say "the address is http:// or https://, a host and a port, and no path: Navidrome has to be at the root of its address"
+        say "the address is http:// or https://, a host and a port, then your Navidrome's BaseURL if it has one"
         return 0
     fi
     case $nd_host in
@@ -1117,6 +1291,7 @@ else
         fail "--navidrome-data goes with --navidrome-url, for a Navidrome you already run"
     fi
 
+    look_up_lan # once, here: the port checks below run in subshells
     if [ -n "$port" ]; then
         problem=$(port_problem "$port") && fail "$problem"
     else
@@ -1135,12 +1310,6 @@ else
         fi
     fi
 
-    if ! $adapters_given && $questions; then
-        say "Catalog adapters are the legacy, optional way to get a catalog: an add-on's catalog,"
-        say "chosen later on the dashboard, needs none. To install one anyway, give its address."
-        ask "Catalog adapters to install, if any (docs/catalogs.md; blank: none)" ""
-        adapters=$answer
-    fi
     case $adapters in
         *"'"* | *"$newline"*) fail "the catalog adapters cannot contain a quote or a line break" ;;
     esac
@@ -1258,8 +1427,11 @@ if ! $have_env; then
         [ "$port" = "$default_port" ] || printf 'SHIJHON_PORT=%s\n' "$port"
         [ -z "$adapters" ] || env_line SHIJHON_ADAPTERS "$adapters"
         printf 'SHIJHON_NETWORK=%s\n' "$net"
+        files=compose.yaml
+        ! $existing || files="$files$compose_separator$existing_overlay"
+        ! $build || files="$files$compose_separator$build_overlay"
+        [ "$files" = compose.yaml ] || env_line COMPOSE_FILE "$files"
         if $existing; then
-            env_line COMPOSE_FILE "compose.yaml:$existing_overlay"
             [ -z "$nd_data" ] || env_line EXISTING_NAVIDROME_DATA "$nd_data"
             [ -z "$nd_volume" ] || env_line EXISTING_NAVIDROME_VOLUME "$nd_volume"
             [ -z "$nd_data$nd_volume" ] || printf 'COMPOSE_PROFILES=usage-export\n'
@@ -1279,7 +1451,14 @@ if $save_project; then
     say "COMPOSE_PROJECT_NAME=$project is saved in packaging/.env: Compose commands in packaging/ act on this installation, also in another terminal."
 fi
 
-if $remember_compose_files; then
+if $save_build; then
+    # The last COMPOSE_FILE line is the one Compose uses; this one keeps the files before it.
+    {
+        printf '\n'
+        env_line COMPOSE_FILE "$build_files"
+    } >>"$env_file"
+    did "$build_overlay added to COMPOSE_FILE in packaging/.env: the image is built here"
+elif $remember_compose_files; then
     {
         printf '\n'
         env_line COMPOSE_FILE "$compose_files"
@@ -1335,13 +1514,30 @@ fi
 
 # --- Navidrome and its accounts ----------------------------------------------------------
 
+# $nd_base: the path Compose's Navidrome is under (its BaseURL: SHIJHON_PATH_PREFIX in
+# packaging/.env, docs/deployment.md, "Under a path of your address"), or nothing. Read once.
+nd_base=""
+nd_base_read=false
+navidrome_base() {
+    $nd_base_read && return 0
+    nd_base_read=true
+    env_has SHIJHON_PATH_PREFIX || return 0
+    nd_base=$(env_value SHIJHON_PATH_PREFIX) ||
+        fail "SHIJHON_PATH_PREFIX in packaging/.env cannot be read. Write it as SHIJHON_PATH_PREFIX='/music', then run ./setup.sh again."
+    nd_base=${nd_base%/}
+    if [ -n "$nd_base" ] && ! base_path "$nd_base"; then
+        fail "SHIJHON_PATH_PREFIX in packaging/.env is a path such as /music, whose parts hold letters, digits, -, _, ~ and . only"
+    fi
+}
+
 # One request to Navidrome, from inside its own container: <path> [<JSON body>] [<token>].
 # Everything - the address, the body with its password, the token - is given to curl on
 # its standard input. The answer's body in $nd_body, its status in $nd_status.
 nd_request() {
+    navidrome_base
     nd_answer=$(
         {
-            printf 'url = "http://127.0.0.1:4533%s"\n' "$1"
+            printf 'url = "http://127.0.0.1:4533%s%s"\n' "$nd_base" "$1"
             if [ -n "${2:-}" ]; then
                 printf 'header = "Content-Type: application/json"\n'
                 printf 'data = "%s"\n' "$(escaped "$2")"
@@ -1478,10 +1674,17 @@ navidrome_changes() {
     say ""
 }
 
-# Built first, started second: containers made by the command that also built their image
-# are made again by the next "up", and a second run of this script should change nothing.
-say "Building Shijhon's image (the first build takes a few minutes) ..."
-compose build || fail "Shijhon's image could not be built (the message above says why)"
+# Built or pulled first, started second: containers made by the command that also built
+# their image are made again by the next "up", and a second run of this script should
+# change nothing.
+if $build; then
+    say "Building Shijhon's image from this checkout$build_reason (the first build takes a few minutes) ..."
+    compose build || fail "Shijhon's image could not be built (the message above says why)"
+else
+    say "Pulling Shijhon's image, release $image_version ..."
+    compose pull shijhon ||
+        fail "Shijhon's image could not be pulled (the message above says why). A release's image is published some minutes after the release. To build it from this checkout instead, run ./setup.sh --build."
+fi
 
 # Shijhon's account in the Navidrome you run, made through your admin account by Shijhon's
 # own command, from Shijhon's network: what Shijhon will reach is what is tried. Your
@@ -1548,44 +1751,69 @@ existing_account() {
 if $existing && [ ! -f "$password_file" ]; then
     existing_account
 fi
+# The path Shijhon is reached under ([server] path_prefix in the configuration), or nothing.
+public_prefix=$(configured server path_prefix) || public_prefix=""
 say "Starting Shijhon ..."
 compose up -d ||
     fail "Shijhon could not be started (the message above says why; when it is the port, change SHIJHON_PORT in packaging/.env)"
+# Whether apps can use the library: Shijhon's own check (shijhon check, which reads its
+# health answer at the configuration's address), waited for up to two minutes. Exit status
+# 0: they can; 3: Shijhon answers, and the report says what is not ready yet; 2: the check
+# itself cannot run (the configuration, or an image without it): said at once; anything
+# else: it does not answer (yet).
 deadline=$(($(date +%s) + 120))
+ready=false
 while :; do
     remaining=$((deadline - $(date +%s)))
     [ "$remaining" -gt 0 ] || fail "Shijhon does not answer after two minutes: docker compose logs shijhon (in packaging/)"
-    [ "$remaining" -le 5 ] || remaining=5
-    if compose exec -T shijhon python -c "import sys, urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/rest/ping.view', timeout=int(sys.argv[1]))" "$remaining" </dev/null 2>/dev/null; then
+    status=0
+    report=$(compose exec -T shijhon shijhon --config /config/shijhon.toml check --wait "$remaining" </dev/null 2>&1) || status=$?
+    if [ "$status" -eq 0 ]; then
+        ready=true
         break
     fi
+    [ "$status" -ne 3 ] || break
+    [ "$status" -ne 2 ] || fail "Shijhon's check could not run: $report"
     sleep 1
 done
 
 say ""
-say "Shijhon is running. Connect your apps to it, never to Navidrome:"
+say "Shijhon is running."
+say ""
+say "$report"
 say ""
 open=false
 case $bind in
     "" | 0.0.0.0)
         open=true
-        address=$(lan_address) || address=""
-        [ -n "$address" ] || address="<this machine's address>"
-        say "  on this machine      http://127.0.0.1:$port"
-        say "  from your network    http://$address:$port"
-        say "  the dashboard        http://127.0.0.1:$port/shijhon/"
+        look_up_lan
+        if [ -n "$lan" ]; then
+            say "  Apps on your network    http://$lan:$port$public_prefix"
+            say "  Apps on this machine    http://127.0.0.1:$port$public_prefix"
+            say "  The dashboard           http://$lan:$port$public_prefix/shijhon/"
+        else
+            say "  Apps on this machine    http://127.0.0.1:$port$public_prefix"
+            say "  The dashboard           http://127.0.0.1:$port$public_prefix/shijhon/"
+        fi
         ;;
     127.* | localhost)
-        say "  on this machine      http://127.0.0.1:$port"
-        say "  the dashboard        http://127.0.0.1:$port/shijhon/"
+        say "  Apps on this machine    http://127.0.0.1:$port$public_prefix"
+        say "  The dashboard           http://127.0.0.1:$port$public_prefix/shijhon/"
         ;;
     *)
-        say "  your apps            http://$bind:$port"
-        say "  the dashboard        http://$bind:$port/shijhon/"
+        say "  Apps                    http://$bind:$port$public_prefix"
+        say "  The dashboard           http://$bind:$port$public_prefix/shijhon/"
         ;;
 esac
 if [ -n "$agent_url" ]; then
-    say "  AI agents (MCP)      $agent_url/shijhon/mcp"
+    say "  AI agents (MCP)         $agent_url$public_prefix/shijhon/mcp"
+fi
+say ""
+say "In each app, add Shijhon's address as a server. If the app asks for the server type,"
+say "choose Subsonic or OpenSubsonic, not Navidrome."
+if $open && [ -z "$lan" ]; then
+    say "From other devices, use this machine's address on your network in place of 127.0.0.1."
+    lan_hint
 fi
 say ""
 if $existing; then
@@ -1610,5 +1838,9 @@ fi
 if [ -z "$navidrome_data$shijhon_data$usage_data" ]; then
     say "The databases are in Docker volumes. Backups: docs/deployment.md, \"Backups\"."
 fi
-say "Next: add add-ons on the dashboard's Add-ons page and choose one's catalog on its"
-say "Catalog page (docs/add-ons.md, docs/catalogs.md)."
+say "Next: add add-ons on the dashboard's Add-ons page, then press Use its catalog there on"
+say "the one whose catalog you want (docs/add-ons.md, docs/catalogs.md)."
+if ! $ready; then
+    say "Once the steps above are done, check again in packaging/:"
+    say "  docker compose exec shijhon shijhon check"
+fi

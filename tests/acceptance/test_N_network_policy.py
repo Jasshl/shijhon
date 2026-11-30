@@ -46,7 +46,7 @@ def test_explicit_loopback_allowance_works(world: DeliveryWorld) -> None:
     addon = world.addon("Local")
     world.add_source(addon, reach=Reach.LOOPBACK)
     song, _, audio = world.placeholder_track("n-loopback", [addon])
-    assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+    assert world.client().request("stream", {"id": song}).content == world.final_form(song, audio)
 
 
 @pytest.mark.parametrize(

@@ -153,7 +153,8 @@ def test_peek_gives_back_every_byte() -> None:
 def test_a_widened_answer_is_cut_back_to_what_the_source_sent() -> None:
     """A probe widened to the first 512 KB and cut back to the client's range: never past
     the bytes the source's answer holds; a 200 (its total unknown) goes as sent."""
-    from shijhon.delivery.playback import ByteRange, Opened, _narrowed
+    from shijhon.delivery.plays import Opened
+    from shijhon.delivery.ranges import ByteRange, _narrowed
 
     async def body() -> AsyncIterator[bytes]:
         yield b"x" * 65536

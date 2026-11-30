@@ -182,8 +182,8 @@ def _export(navidrome_db: Path, out: Path, mode: int, answers: str | None) -> Sn
     # happened in Navidrome before this time is in the export. The file it names must be
     # the one read: looked at again once it is read (a database put in its place between
     # the two would be another one under this one's name).
-    taken = Snapshot(time.time(), answers, _identity(navidrome_db))
-    source, unchanged = _open(navidrome_db)
+    taken = Snapshot(time.time(), answers, identity(navidrome_db))
+    source, unchanged = open_pinned(navidrome_db)
     target: sqlite3.Connection | None = None
     staged: Path | None = None
     try:
@@ -235,7 +235,7 @@ def _export(navidrome_db: Path, out: Path, mode: int, answers: str | None) -> Sn
         source.execute("ROLLBACK")
         if not unchanged():
             raise ExportError("Navidrome's database changed while it was read")
-        if _identity(navidrome_db) != taken.source:
+        if identity(navidrome_db) != taken.source:
             raise ExportError("Navidrome's database was replaced while it was read")
         _sync(staged)
         os.replace(staged, out)
@@ -258,7 +258,7 @@ def _export(navidrome_db: Path, out: Path, mode: int, answers: str | None) -> Sn
             staged.unlink(missing_ok=True)
 
 
-def _identity(navidrome_db: Path) -> str:
+def identity(navidrome_db: Path) -> str:
     """Which file this is (its device and inode): another file at the same path differs."""
     stat = navidrome_db.stat()
     return f"{stat.st_dev}:{stat.st_ino}"
@@ -304,9 +304,12 @@ def _never_over(navidrome_db: Path, out: Path) -> None:
         raise ExportError(f"{out} exists and is not a usage export: not overwritten")
 
 
-def _open(navidrome_db: Path) -> tuple[sqlite3.Connection, Callable[[], bool]]:
+def open_pinned(navidrome_db: Path) -> tuple[sqlite3.Connection, Callable[[], bool]]:
     """Navidrome's database, read-only, in a read transaction - and how to tell, once it is
     read, that what was read is one state of it.
+
+    The connection may be used from another thread than the one that opened it (a backup
+    holds it in one worker thread and copies it in another), never by two at once.
 
     Navidrome keeps its database in WAL mode: a reader needs the ``-wal`` and ``-shm``
     files beside it, which exist only while some program has the database open (an idle
@@ -319,7 +322,9 @@ def _open(navidrome_db: Path) -> tuple[sqlite3.Connection, Callable[[], bool]]:
     resolved = navidrome_db.resolve()
     uri = resolved.as_uri()
     try:
-        source = sqlite3.connect(uri + "?mode=ro", uri=True, isolation_level=None)
+        source = sqlite3.connect(
+            uri + "?mode=ro", uri=True, isolation_level=None, check_same_thread=False
+        )
         try:
             source.execute("PRAGMA query_only = ON")
             source.execute("BEGIN")
@@ -355,7 +360,9 @@ def _open(navidrome_db: Path) -> tuple[sqlite3.Connection, Callable[[], bool]]:
             time.sleep(min(settled, SETTLED_NS) / 1e9)
             if state() != before:
                 raise ExportError(f"{navidrome_db} is being written: tried again")
-        source = sqlite3.connect(uri + "?mode=ro&immutable=1", uri=True, isolation_level=None)
+        source = sqlite3.connect(
+            uri + "?mode=ro&immutable=1", uri=True, isolation_level=None, check_same_thread=False
+        )
         source.execute("BEGIN")
     except (OSError, sqlite3.Error) as exc:
         raise ExportError(f"{navidrome_db} cannot be opened ({exc})") from None

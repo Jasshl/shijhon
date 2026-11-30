@@ -137,12 +137,13 @@ audio** on the Cleanup page) has separate retention settings.
 
 | Surface | Selected library behavior |
 | --- | --- |
-| OpenSubsonic `getAlbumList`, `getAlbumList2` | Filter before paging; return exact `X-Total-Count` and selected album counts/duration. In `getAlbumList2`, a partly owned album carries its complete counts/duration, as on the album page, while all its original songs are selected: before its fill those of the matched release, while its original songs are still the ones the match found, after it Navidrome's for the whole album, whose added songs need not be selected. With `type=newest`, an account that follows artists gets its [new releases](../how-it-works.md#new-releases) first, as catalog albums: they count before the selected albums for paging and in `X-Total-Count`, and a release in the library stays among them only while the selection hides its album. |
+| OpenSubsonic `getAlbumList`, `getAlbumList2` | Filter before paging; return exact `X-Total-Count` and selected album counts/duration. A partly owned album carries its complete counts/duration, as on the album page, while all its original songs are selected: before its fill those of the matched release, while its original songs are still the ones the match found, after it Navidrome's for the whole album, whose added songs need not be selected. With `type=newest`, an account that follows artists gets its [new releases](../how-it-works.md#new-releases) first, as catalog albums: they count before the selected albums for paging and in `X-Total-Count`, and a release in the library stays among them only while the selection hides its album. |
 | `getArtists`, `getIndexes` | Hide empty library artists. |
 | `getArtist` | Every native album the caller may access, independently of the active library; retain catalog discovery supplements. Partly owned albums shown complete carry their complete counts/duration, as on the album page. |
-| `search2`, `search3` | Apply the selection to local matches, including empty-query synchronization; retain separate catalog discovery. `search3` album entries carry complete counts/duration as `getAlbumList2` does. A catalog song or album whose library copy the selection hides stays among the catalog additions, once, and opens or plays that library copy without adding anything. |
+| `search2`, `search3` | Apply the selection to local matches, including empty-query synchronization; retain separate catalog discovery. Album entries carry complete counts/duration as the album lists do. A catalog song or album whose library copy the selection hides stays among the catalog additions, once, and opens or plays that library copy without adding anything. |
 | `getGenres`, `getSongsByGenre`, `getRandomSongs`, `getScanStatus` | Selected genres, songs, shuffle candidates and song count. |
-| `getAlbum`, album `getMusicDirectory` | Complete album tracks and matching counts/duration, independently of the active library. Matched partly owned albums also show their missing catalog tracks before preparation. Folder navigation remains selected. |
+| `getAlbum`, album `getMusicDirectory` | Complete album tracks and matching counts/duration, independently of the active library. Matched partly owned albums also show their missing catalog tracks before preparation. |
+| Artist `getMusicDirectory` | The artist's albums of the selected library, then the catalog's releases of that artist the library lacks. A release in the library whose album the selection hides stays among them, once, and opens that library album. A partly owned album carries its complete counts/duration under the same condition as in the album lists. |
 | Native `/api/song`, `/api/album`, `/api/artist`, `/api/genre`, `/api/tag` | Filter library lists before totals, paging and random selection. Explicit album details and their song pages retain the complete native album. |
 | Direct song IDs, explicit native ID references, playlists, queues, favorites, scrobbles and media | Retain native access rules and contents independently of the active selection. |
 
@@ -217,7 +218,7 @@ request's body after checking its actual song IDs in the same policy snapshot.
 A search whose native answer for a kind fits in one source page (fewer than 500 entries,
 or none) is that complete result: the selection applies to it directly, in the search's
 one snapshot, so it waits for no background query generation and none is kept or
-cancelled. Only larger results and empty-query synchronization are prepared.
+canceled. Only larger results and empty-query synchronization are prepared.
 
 Source requests use the original caller's credentials. The shared provenance scan uses
 pages of at most 500; private native query transport uses at most 5,000 rows per read,

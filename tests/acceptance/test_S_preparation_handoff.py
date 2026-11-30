@@ -1,4 +1,4 @@
-"""A cancelled preparation observer detaches from a shared real app download."""
+"""A canceled preparation observer detaches from a shared real app download."""
 
 from __future__ import annotations
 
@@ -14,15 +14,17 @@ import pytest
 from shijhon.delivery.download_first import track_of
 from tests.conftest import NavidromeFactory
 from tests.harness.agents import connect_agent
+from tests.harness.dashboard import sign_in_once
 from tests.harness.delivery import delivery_world
 from tests.harness.navidrome import ADMIN_PASSWORD, ADMIN_USER
 
 
-def test_cancelled_preparation_leaves_shared_app_download_running(
+def test_canceled_preparation_leaves_shared_app_download_running(
     navidrome_factory: NavidromeFactory,
     tmp_path: Path,
 ) -> None:
     with delivery_world(navidrome_factory(), tmp_path, bulk_downloads=1) as world:
+        sign_in_once(world.server.base_url, ADMIN_USER, ADMIN_PASSWORD)
         addon = world.addon("Local handoff audio")
         song, tracks, _audio = world.placeholder_track("prepare-handoff", [addon])
         world.add_source(addon)
@@ -33,7 +35,7 @@ def test_cancelled_preparation_leaves_shared_app_download_running(
         async def prepare() -> tuple[str, str, str]:
             login = await service.client.login(ADMIN_USER, ADMIN_PASSWORD, "127.0.0.1")
             owner = login["id"]
-            await service.connect(owner, ADMIN_USER, ADMIN_PASSWORD, "127.0.0.1")
+            await service.connect(owner, ADMIN_USER)
             auth = await service.connection(owner, ADMIN_USER)
             playlist = await service.client.call(
                 auth, "createPlaylist", [("name", "Native handoff playlist"), ("songId", song)]
@@ -87,7 +89,7 @@ def test_cancelled_preparation_leaves_shared_app_download_running(
 
         async def check() -> None:
             batch = (await service.repo.batches(owner))[0]
-            assert batch["id"] == ident and batch["state"] == "cancelled"
+            assert batch["id"] == ident and batch["state"] == "canceled"
             assert batch["failed"] == 0 and batch["items"][0]["state"] == "paused"
             assert (await fetcher.settled(song))["state"] == "delivered"
             assert fetcher._waiting == {} and not fetcher._locks.held(song)
@@ -110,6 +112,7 @@ def test_revoked_batch_at_eof_hands_file_to_valid_app_with_one_hourly_turn(
         user_download_burst=1,
         agents=change != "generation",
     ) as world:
+        sign_in_once(world.server.base_url, ADMIN_USER, ADMIN_PASSWORD)
         addon = world.addon("Local acquired audio")
         song, tracks, _audio = world.placeholder_track("verify-handoff", [addon])
         world.add_source(addon)
@@ -149,7 +152,7 @@ def test_revoked_batch_at_eof_hands_file_to_valid_app_with_one_hourly_turn(
             monkeypatch.setattr(fetcher, "ensure", guarded)
             login = await service.client.login(ADMIN_USER, ADMIN_PASSWORD, "127.0.0.1")
             owner = login["id"]
-            await service.connect(owner, ADMIN_USER, ADMIN_PASSWORD, "127.0.0.1")
+            await service.connect(owner, ADMIN_USER)
             auth = await service.connection(owner, ADMIN_USER)
             playlist = await service.client.call(
                 auth, "createPlaylist", [("name", "Acquired native playlist"), ("songId", song)]
@@ -206,11 +209,12 @@ def test_revoked_batch_at_eof_hands_file_to_valid_app_with_one_hourly_turn(
         async def check() -> None:
             batch = (await service.repo.batches(owner))[0]
             assert batch["id"] == ident
+            # The batch's authority changed: the song and its batch pause for Resume.
+            assert batch["failed"] == 0 and batch["state"] == "paused"
+            assert batch["items"][0]["state"] == "paused"
             if change == "generation":
-                assert batch["failed"] == 1
-                assert "Authorization or library changed" in batch["items"][0]["error"]
+                assert "Your sign-in or the library changed" in batch["error"]
             else:
-                assert batch["failed"] == 0 and batch["state"] == "paused"
                 assert "Agent authorization changed" in batch["error"]
             assert (await fetcher.settled(song))["state"] == "delivered"
             assert fetcher.limits and fetcher.limits._users[ADMIN_USER].allowance == 0

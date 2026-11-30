@@ -78,7 +78,7 @@ def test_an_add_on_with_only_search_and_stream_plays_the_right_recording(
         track(key, "live-" + key, title=f"Title {key} Song 1 (Live)"),
         track(key, "right-" + key),
     ]
-    assert played(stream(world, song)) == audio.read_bytes()
+    assert played(stream(world, song)) == world.final_form(song, audio)
     (search,) = addon.requests("search")
     assert search["params"]["q"] == f"Artist {key} Title {key} Song 1"
     assert [r["key"] for r in addon.requests("stream")] == ["right-" + key]
@@ -106,7 +106,7 @@ def test_another_recording_is_refused_and_the_next_add_on_plays(
     other(world, searcher, "near-" + key, 2)
     searcher.search_tracks = [track(key, "near-" + key, **fields)]
     with collected("shijhon.delivery.playback") as lines:
-        assert played(stream(world, song)) == audio.read_bytes()
+        assert played(stream(world, song)) == world.final_form(song, audio)
     assert len(searcher.requests("search")) == 1
     assert not searcher.requests("stream")  # never asked for the other recording's link
     assert backup.requests("resolve-isrc")
@@ -136,7 +136,7 @@ def test_of_several_results_the_right_one_plays(world: DeliveryWorld, fresh: Non
         track(key, "far-" + key, durationMs=5_500),  # acceptable, 2.5 s off
         track(key, "right-" + key, durationMs=3_100),
     ]
-    assert played(stream(world, song)) == audio.read_bytes()
+    assert played(stream(world, song)) == world.final_form(song, audio)
     assert [r["key"] for r in addon.requests("stream")] == ["right-" + key]
 
 
@@ -161,7 +161,7 @@ def test_of_clean_and_explicit_twins_the_explicit_one_plays(
         track(key, "clean-" + key, durationMs=3_000, **clean),
         track(key, "explicit-" + key, durationMs=3_900, **explicit),
     ]
-    assert played(stream(world, song)) == audio.read_bytes()
+    assert played(stream(world, song)) == world.final_form(song, audio)
     assert [r["key"] for r in addon.requests("stream")] == ["explicit-" + key]
 
 
@@ -176,7 +176,7 @@ def test_an_isrc_in_a_result_settles_it(world: DeliveryWorld, fresh: None) -> No
     right = track(key, "right-" + key, isrc=fakes[addon].isrc)
     del right["duration"]
     addon.search_tracks = [track(key, "twin-" + key), right]
-    assert played(stream(world, song)) == audio.read_bytes()
+    assert played(stream(world, song)) == world.final_form(song, audio)
     assert [r["key"] for r in addon.requests("stream")] == ["right-" + key]
 
 
@@ -192,7 +192,7 @@ def test_a_search_error_falls_through_to_the_next_add_on(
     song, _, audio = world.placeholder_track(key, [searcher, backup], track_id="right-" + key)
     searcher.search_tracks = [track(key, "right-" + key)]
     searcher.search_status = status
-    assert played(stream(world, song)) == audio.read_bytes()
+    assert played(stream(world, song)) == world.final_form(song, audio)
     assert len(searcher.requests("search")) == 1 and not searcher.requests("stream")
     assert backup.requests("stream")
     # "Too many requests" leaves the add-on alone, as after any lookup's.
@@ -210,7 +210,7 @@ def test_an_add_on_that_declares_resolve_is_never_searched(
     song, fakes, audio = world.placeholder_track(key, [resolver, backup], available=False)
     fakes[backup].available = True
     resolver.search_tracks = [track(key, fakes[resolver].key())]
-    assert played(stream(world, song)) == audio.read_bytes()
+    assert played(stream(world, song)) == world.final_form(song, audio)
     assert resolver.requests("resolve-isrc") and resolver.requests("resolve")
     assert not resolver.requests("search") and not resolver.requests("stream")
 
@@ -221,7 +221,7 @@ def test_the_search_is_a_request_at_the_add_on_s_limit(world: DeliveryWorld, fre
     key = "ks-paced"
     song, _, audio = world.placeholder_track(key, [addon], track_id="right-" + key)
     addon.search_tracks = [track(key, "right-" + key)]
-    assert played(stream(world, song)) == audio.read_bytes()
+    assert played(stream(world, song)) == world.final_form(song, audio)
     api = [r["endpoint"] for r in addon.requests() if r["endpoint"] != "audio"]
     assert api == ["manifest", "search", "stream"]
     (source,) = world.server.call(world.services.sources.enabled)

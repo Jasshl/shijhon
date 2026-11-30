@@ -20,8 +20,9 @@ from shijhon.matching.matcher import (
     INCOMPLETE,
     LARGER,
     NUMBERED_DIFFERENTLY,
-    PICKABLE,
+    OTHER_TITLES,
     SEVERAL,
+    UNNUMBERED,
     Matcher,
     Outcome,
     OwnedAlbum,
@@ -114,9 +115,8 @@ class Catalog:
 
 async def match(album: OwnedAlbum, *releases: CatalogRelease, **options: Any) -> Any:
     twins = options.pop("twins", Twins.EXPLICIT)
-    pick = options.pop("pick", False)
     catalog = Catalog(*releases, **options)
-    return await Matcher(catalog, twins=twins).match(album, pick=pick)  # type: ignore[arg-type]
+    return await Matcher(catalog, twins=twins).match(album)  # type: ignore[arg-type]
 
 
 @pytest.mark.anyio
@@ -161,8 +161,8 @@ async def test_compilations_with_the_recordings_never_fill_the_album() -> None:
     ]
     found = await match(album, *hits, release("a"))
     assert found.outcome is Outcome.FILL and found.release.ref.id == "a"
-    found = await match(album, *hits)  # only compilations
-    assert found.outcome is Outcome.REVIEW and "other titles" in found.reason
+    found = await match(album, *hits)  # only compilations: not completed
+    assert found.outcome is Outcome.NONE and found.reason == OTHER_TITLES
 
 
 @pytest.mark.anyio
@@ -189,9 +189,11 @@ async def test_a_complete_album_gets_no_bonus_tracks() -> None:
     deluxe = release("dlx", "Harbor Lights (Deluxe)", count=9)
     found = await match(owned([1, 2, 3, 4, 5]), deluxe, standard)
     assert found.outcome is Outcome.COMPLETE and found.release.ref.id == "std"
-    # Only the larger edition in the catalog: it may be bonus tracks only - review.
+    # Only the larger edition in the catalog: it may be bonus tracks only - complete as it
+    # is (the larger edition named, but nothing completes the album from it).
     found = await match(owned([1, 2, 3, 4, 5]), deluxe)
-    assert found.outcome is Outcome.REVIEW
+    assert found.outcome is Outcome.COMPLETE and found.reason == LARGER
+    assert found.unfilled and found.release.ref.id == "dlx"
 
 
 @pytest.mark.anyio
@@ -230,15 +232,6 @@ def numbered_differently() -> tuple[OwnedAlbum, CatalogRelease]:
 
 
 @pytest.mark.anyio
-async def test_a_release_numbered_differently_goes_to_review() -> None:
-    """A new track would take an owned track's number (automatic picks off)."""
-    album, shuffled = numbered_differently()
-    found = await match(album, shuffled, pick=False)
-    assert found.outcome is Outcome.REVIEW and found.reason == NUMBERED_DIFFERENTLY
-    assert not found.picked
-
-
-@pytest.mark.anyio
 async def test_a_release_without_track_numbers_fills_only_files_numbered_like_its_order() -> None:
     """A catalog that sends no track numbers counts a release's tracks in the order it
     lists them (``numbered`` off): filled only when every owned song sits where that order
@@ -249,7 +242,7 @@ async def test_a_release_without_track_numbers_fills_only_files_numbered_like_it
     album = owned([2, 4])
     second_disc = tuple(dataclasses.replace(s, disc=2, number=s.number - 1) for s in album.songs)
     found = await match(dataclasses.replace(album, songs=second_disc), listed)
-    assert found.outcome is Outcome.REVIEW and "without numbers" in found.reason
+    assert found.outcome is Outcome.NONE and found.reason == UNNUMBERED
     # The same owned files and a release with the catalog's own numbers: as before.
     found = await match(dataclasses.replace(album, songs=second_disc), release("nu"))
     assert found.outcome is Outcome.FILL
@@ -259,12 +252,12 @@ async def test_a_release_without_track_numbers_fills_only_files_numbered_like_it
 async def test_an_incomplete_release_says_nothing_about_what_is_complete() -> None:
     """A release whose track list could not be read in full (a track left out): owning
     every track that was read does not make the album complete, and nothing is filled from
-    it - it goes to review. The owned files' own totals still can say "complete"."""
+    it - it is tried again later. The owned files' own totals still can say "complete"."""
     partial = dataclasses.replace(release("pt", count=2), incomplete=True, track_count=3)
     found = await match(owned([1, 2]), partial)
-    assert found.outcome is Outcome.REVIEW and "could not be read in full" in found.reason
+    assert found.outcome is Outcome.RETRY and found.reason == INCOMPLETE
     found = await match(owned([1]), partial)
-    assert found.outcome is Outcome.REVIEW
+    assert found.outcome is Outcome.RETRY
     whole = await match(owned([1, 2]), release("wh", count=2))
     assert whole.outcome is Outcome.COMPLETE
     album = owned([1, 2])
@@ -283,18 +276,9 @@ async def test_owned_files_without_a_rating_follow_the_twins_setting() -> None:
 
 
 @pytest.mark.anyio
-async def test_several_plausible_editions_go_to_review() -> None:
-    """Automatic picks off."""
-    one, two = release("one"), release("two")  # identical as far as the album can tell
-    found = await match(owned([1, 2]), one, two, pick=False)
-    assert found.outcome is Outcome.REVIEW and sorted(found.candidates) == ["x:one", "x:two"]
-    assert found.reason == SEVERAL and not found.picked
-
-
-@pytest.mark.anyio
 async def test_a_pick_takes_the_first_found_of_identical_editions() -> None:
     one, two = release("one"), release("two")
-    found = await match(owned([1, 2]), one, two, pick=True)
+    found = await match(owned([1, 2]), one, two)
     assert found.outcome is Outcome.FILL and found.release.ref.id == "one"
     assert found.picked == SEVERAL and found.reason == f"picked automatically ({SEVERAL})"
     assert sorted(found.candidates) == ["x:one", "x:two"] and found.missing == 3
@@ -326,7 +310,7 @@ async def test_a_pick_prefers_the_most_owned_tracks_matched_exactly() -> None:
             )
         ),
     )
-    found = await match(album, shuffled, straight, pick=True)
+    found = await match(album, shuffled, straight)
     assert found.outcome is Outcome.FILL and found.release.ref.id == "st"
     # By ISRC as well: owned files numbered their own way, with the second edition's codes.
     one, two = release("one"), release("two")
@@ -334,7 +318,7 @@ async def test_a_pick_prefers_the_most_owned_tracks_matched_exactly() -> None:
         dataclasses.replace(s, number=s.number + 3, isrcs=(f"ZZTWO{s.number:05d}",))
         for s in owned([1, 2]).songs
     )
-    found = await match(dataclasses.replace(owned([1, 2]), songs=renumbered), one, two, pick=True)
+    found = await match(dataclasses.replace(owned([1, 2]), songs=renumbered), one, two)
     assert found.outcome is Outcome.FILL and found.release.ref.id == "two"
 
 
@@ -342,7 +326,7 @@ async def test_a_pick_prefers_the_most_owned_tracks_matched_exactly() -> None:
 async def test_a_pick_settles_a_release_numbered_differently() -> None:
     """The release keeps its numbering: the track it adds shares an owned song's number."""
     album, shuffled = numbered_differently()
-    found = await match(album, shuffled, pick=True)
+    found = await match(album, shuffled)
     assert found.outcome is Outcome.FILL and found.release.ref.id == "sh"
     assert found.picked == NUMBERED_DIFFERENTLY and found.missing == 1
 
@@ -362,9 +346,7 @@ async def test_a_pick_prefers_a_release_numbered_like_the_owned_files() -> None:
             for t in other.tracks
         ),
     )
-    found = await match(album, shuffled, other, pick=False)
-    assert found.outcome is Outcome.REVIEW and found.reason == NUMBERED_DIFFERENTLY
-    found = await match(album, shuffled, other, pick=True)
+    found = await match(album, shuffled, other)
     assert found.outcome is Outcome.FILL and found.release.ref.id == "st"
     assert found.picked == SEVERAL
 
@@ -373,12 +355,12 @@ async def test_a_pick_prefers_a_release_numbered_like_the_owned_files() -> None:
 async def test_a_pick_passes_over_releases_it_cannot_fill_from() -> None:
     one = dataclasses.replace(release("one"), incomplete=True)
     two = release("two")
-    found = await match(owned([1, 2]), one, two, pick=True)
+    found = await match(owned([1, 2]), one, two)
     assert found.outcome is Outcome.FILL and found.release.ref.id == "two"
-    # None it could fill from: review for the most likely one's reason - never one that a
-    # pick settles (the album would be matched again and again).
-    found = await match(owned([1, 2]), one, dataclasses.replace(two, incomplete=True), pick=True)
-    assert found.outcome is Outcome.REVIEW and found.reason == INCOMPLETE
+    # None it could fill from: the most likely one's reason decides - a track list not
+    # read in full is tried again later.
+    found = await match(owned([1, 2]), one, dataclasses.replace(two, incomplete=True))
+    assert found.outcome is Outcome.RETRY and found.reason == INCOMPLETE and found.unfilled
     # Two tracks to add at one disc and number (a catalog that numbers a second disc as the
     # first): it keeps its numbering, so it is passed over.
     folded = release("fo", count=7)
@@ -389,16 +371,75 @@ async def test_a_pick_passes_over_releases_it_cannot_fill_from() -> None:
             for t in folded.tracks
         ),
     )
-    found = await match(owned([1, 2]), folded, release("fo2", count=7), pick=True)
+    found = await match(owned([1, 2]), folded, release("fo2", count=7))
     assert found.outcome is Outcome.FILL and found.release.ref.id == "fo2"
     again = dataclasses.replace(folded, ref=CatalogRef("x", "f3"))
-    found = await match(owned([1, 2]), folded, again, pick=True)
-    assert found.outcome is Outcome.REVIEW and found.reason == DOUBLED
+    found = await match(owned([1, 2]), folded, again)
+    assert found.outcome is Outcome.NONE and found.reason == DOUBLED
     big = release("dx1", "Harbor Lights (Deluxe)", count=9)
     bigger = release("dx2", "Harbor Lights (Deluxe)", count=9)
-    found = await match(owned([1, 2]), big, bigger, pick=True)  # perhaps a whole album
-    assert found.outcome is Outcome.REVIEW and found.reason == LARGER
-    assert found.reason not in PICKABLE
+    found = await match(owned([1, 2]), big, bigger)  # perhaps a whole album: complete
+    assert found.outcome is Outcome.COMPLETE and found.reason == LARGER and found.unfilled
+
+
+def doubling(ident: str, **kwargs: Any) -> CatalogRelease:
+    """A release whose tracks 3 and 4 (none owned by ``owned([1, 2])``) are both listed as
+    track 3."""
+    found = release(ident, count=4, **kwargs)
+    return dataclasses.replace(
+        found,
+        tracks=tuple(
+            dataclasses.replace(t, number=3) if t.number == 4 else t for t in found.tracks
+        ),
+    )
+
+
+@pytest.mark.anyio
+async def test_two_songs_to_add_never_share_a_place_whoever_chose_the_release() -> None:
+    """The edition choice's only release lists two tracks to add at one disc and number:
+    no fill from it, also when nothing is picked (the owned songs keep their numbers)."""
+    found = await match(owned([1, 2]), doubling("dbl"))
+    assert found.outcome is Outcome.NONE and found.reason == DOUBLED and found.unfilled
+    # Another plausible release (of another year) has them at places of their own: picked.
+    other = release("ok", count=4, year="2001-01-01")
+    found = await match(owned([1, 2]), doubling("dbl"), other)
+    assert found.outcome is Outcome.FILL and found.release.ref.id == "ok"
+    assert found.picked == SEVERAL and DOUBLED in found.reason
+
+
+@pytest.mark.anyio
+async def test_a_preferred_release_that_fails_a_safety_check_gives_way_to_another() -> None:
+    """The release of the owned year cannot be filled from - its track list was not read in
+    full, or it is unnumbered in another order than the owned files: a complete release of
+    another year that fits is picked instead of trying again or giving up."""
+    partial = dataclasses.replace(release("pt", count=5), incomplete=True, track_count=6)
+    whole = release("wh", count=5, year="2001-01-01")
+    found = await match(owned([1, 2]), partial, whole)
+    assert found.outcome is Outcome.FILL and found.release.ref.id == "wh"
+    assert found.picked == SEVERAL and INCOMPLETE in found.reason
+    # Alone, the preferred release's reason still decides: tried again later.
+    found = await match(owned([1, 2]), partial)
+    assert found.outcome is Outcome.RETRY and found.reason == INCOMPLETE
+    album = owned([2, 4])
+    second_disc = tuple(dataclasses.replace(s, disc=2, number=s.number - 1) for s in album.songs)
+    album = dataclasses.replace(album, songs=second_disc)
+    listed = dataclasses.replace(release("un"), numbered=False)
+    numbered = release("nu", year="2001-01-01")
+    found = await match(album, listed, numbered)
+    assert found.outcome is Outcome.FILL and found.release.ref.id == "nu"
+    found = await match(album, listed, dataclasses.replace(numbered, incomplete=True))
+    assert found.outcome is Outcome.NONE and found.reason == UNNUMBERED
+
+
+@pytest.mark.anyio
+async def test_a_preferred_larger_edition_keeps_a_gapless_album_complete() -> None:
+    """The edition choice prefers a larger edition (the owned year) of a gapless album: it
+    may be the whole standard edition - complete, and no other release is tried."""
+    deluxe = release("dx", "Harbor Lights (Deluxe)", count=9)
+    remaster = release("rm", "Harbor Lights (Remastered)", count=7, year="2001-01-01")
+    found = await match(owned([1, 2, 3]), deluxe, remaster)
+    assert found.outcome is Outcome.COMPLETE and found.reason == LARGER
+    assert found.release.ref.id == "dx" and found.unfilled
 
 
 @pytest.mark.anyio

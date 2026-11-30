@@ -414,7 +414,7 @@ async def test_songs_not_scored_yet_have_the_rest_but_no_features(setup: Setup) 
 
 
 @pytest.mark.anyio
-async def test_similar_to_one_song_uses_its_neighbours(setup: Setup) -> None:
+async def test_similar_to_one_song_uses_its_neighbors(setup: Setup) -> None:
     await setup.sync.sync()
     found = await setup.sound.similar(["nd-5"], count=4)
     assert found == ["nd-4", "nd-6", "nd-3", "nd-7"]  # nearest first, the seed left out
@@ -428,7 +428,7 @@ async def test_similar_to_several_songs_blends_them_and_avoids_others(setup: Set
     await setup.sync.sync()
     found = await setup.sound.similar(["nd-2", "nd-4"], avoid=["nd-8"], count=3)
     assert len(found) == 3 and "nd-2" not in found and "nd-4" not in found
-    assert found[0] == "nd-3" or found[0] in ("nd-1", "nd-5")  # around the centre, nearest first
+    assert found[0] == "nd-3" or found[0] in ("nd-1", "nd-5")  # around the center, nearest first
     body = setup.fake.requests("alchemy")[0]["body"]
     assert body["server"] == SERVER and body["temperature"] == 0  # a ranking, not a sample
     assert body["items"] == [

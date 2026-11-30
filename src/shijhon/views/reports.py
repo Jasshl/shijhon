@@ -6,7 +6,13 @@ then continues unchanged (commits, forwarding).
 Only reports and queues with catalog songs or placeholders matter to warm-ahead (owned
 songs need no add-on): others are forwarded without anything kept, as before. Keeping
 this is work, so for those the caller's credentials are checked first (cached); with
-warm-ahead off nothing is kept or checked.
+warm-ahead off nothing is kept or checked for it.
+
+A song reported as playing is also told to ``heard`` (the account, the client, its address
+and the song's key), whatever warm-ahead does: "now playing" shows the real format of a
+play from the add-ons on the entry of the client that reported it, also when the app
+streams under another client name (``Interceptor.note_report``). Only for catalog songs and
+placeholders; a report may come before the stream it goes with.
 """
 
 from __future__ import annotations
@@ -16,6 +22,7 @@ from collections.abc import Callable
 
 from shijhon.delivery.listening import Listening
 from shijhon.proxy.app import Handler, HandlerResult, RequestContext
+from shijhon.proxy.forwarding import request_address
 from shijhon.proxy.params import RestCall
 from shijhon.store import Store
 from shijhon.views.ids import CatalogId
@@ -27,15 +34,24 @@ REPORTS = ("scrobble", "reportPlayback", "savePlayQueue", "savePlayQueueByIndex"
 
 class Reports:
     def __init__(
-        self, store: Store, listening: Listening, *, enabled: Callable[[], bool] = lambda: True
+        self,
+        store: Store,
+        listening: Listening,
+        *,
+        enabled: Callable[[], bool] = lambda: True,
+        heard: Callable[[str, str, str, str], None] | None = None,
     ) -> None:
         self.store = store
         self.listening = listening
         self.enabled = enabled  # warm-ahead is on (the setting can change at runtime)
+        # Told of a song reported as playing (account, client, address, key): for "now
+        # playing".
+        self.heard = heard
 
     def wrap(self, method: str, inner: Handler | None) -> Handler:
         async def handle(call: RestCall, ctx: RequestContext) -> HandlerResult:
-            if self.enabled():
+            playing = method in ("scrobble", "reportPlayback")
+            if self.enabled() or (self.heard is not None and playing):
                 try:
                     await self._note(method, call, ctx)
                 except Exception as exc:  # never in the way of the request itself
@@ -77,6 +93,10 @@ class Reports:
         caller = await ctx.caller()
         if caller is None:
             return
+        if playing and self.heard is not None and method in ("scrobble", "reportPlayback"):
+            self.heard(caller.username, call.client, request_address(call.headers), keys[playing])
+        if not self.enabled():
+            return  # (warm-ahead is off: nothing kept for it)
         if queue is not None:
             self.listening.saved_queue(
                 caller.username, [keys[i] for i in queue], index, client=call.client

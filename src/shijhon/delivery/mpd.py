@@ -36,9 +36,9 @@ import itertools
 import math
 import re
 import struct
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import BinaryIO
+from typing import BinaryIO, Protocol
 from urllib.parse import urljoin
 from xml.etree.ElementTree import Element, ParseError
 
@@ -157,7 +157,7 @@ def plan(data: bytes, url: str, quality: tuple[str, str] = ("any", "lossless")) 
                 continue  # (video, text: not for a song)
             codec = (rep.get("codecs") or aset.get("codecs") or "").split(",")[0].strip()
             codec = _SAFE.sub("", codec)[:32]  # (it goes into reasons and the log)
-            kind = _kind(codec) if mime == "audio/mp4" else None
+            kind = codec_kind(codec) if mime == "audio/mp4" else None
             shown = codec or _SAFE.sub("", mime)[:32] or "?"
             reps.append(_Rep(period, aset, rep, shown, kind, _bandwidth(rep)))
     if not reps:
@@ -166,7 +166,7 @@ def plan(data: bytes, url: str, quality: tuple[str, str] = ("any", "lossless")) 
     if not playable:
         names = ", ".join(sorted({r.codec for r in reps}))
         raise Unsupported(f"no AAC, FLAC, ALAC or MP3 audio in MP4 ({names[:80]})")
-    chosen = _choose(playable, *quality)
+    chosen = choose(playable, *quality)
     assert chosen.kind is not None
     base = url
     for level in (root, period, chosen.aset, chosen.rep):
@@ -223,10 +223,24 @@ def _even(
     return _Times((each,) * (count - 1) + (last,), timescale, offset)
 
 
-def _choose(reps: list[_Rep], low: str, high: str) -> _Rep:
-    """The highest-ranked representation from ``low`` to ``high`` (``QUALITIES``)."""
+class Offer(Protocol):
+    """One quality a manifest offers: a DASH representation, or an HLS variant or audio
+    rendition (``delivery.hls``)."""
 
-    def inside(r: _Rep) -> bool:
+    @property
+    def codec(self) -> str: ...
+
+    @property
+    def kind(self) -> str | None: ...
+
+    @property
+    def bandwidth(self) -> int: ...
+
+
+def choose[O: Offer](reps: Sequence[O], low: str, high: str) -> O:
+    """The highest-ranked offer from ``low`` to ``high`` (``QUALITIES``)."""
+
+    def inside(r: O) -> bool:
         if r.kind in LOSSLESS:
             return high == "lossless"
         if low == "lossless":
@@ -235,7 +249,7 @@ def _choose(reps: list[_Rep], low: str, high: str) -> _Rep:
         above = low == "any" or kbps >= int(low) * (1 - BOUND_TOLERANCE)
         return above and (high == "lossless" or kbps <= int(high) * (1 + BOUND_TOLERANCE))
 
-    def rank(r: _Rep) -> tuple[bool, int, int]:
+    def rank(r: O) -> tuple[bool, int, int]:
         kind = 2 if r.codec.lower() == "mp4a.40.2" else 1 if r.kind == "aac" else 0
         return r.kind in LOSSLESS, r.bandwidth, kind
 
@@ -407,7 +421,8 @@ def _check_address(url: str) -> None:
         raise Unsupported("an address that is not http(s)")
 
 
-def _kind(codec: str) -> str | None:
+def codec_kind(codec: str) -> str | None:
+    """What a codec as manifests name it is: "flac", "alac", "aac", "mp3", or None."""
     lower = codec.lower()
     if lower in LOSSLESS:
         return lower

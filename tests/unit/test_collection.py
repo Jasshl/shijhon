@@ -806,7 +806,7 @@ async def test_cancellation_at_snapshot_replacement_never_exposes_half_an_index(
     try:
         with anyio.CancelScope() as scope:
 
-            def cancelling(sql, params=()):
+            def canceling(sql, params=()):
                 marker = (
                     "UPDATE collection_tracks SET present=0"
                     if stage == "before"
@@ -824,7 +824,7 @@ async def test_cancellation_at_snapshot_replacement_never_exposes_half_an_index(
 
                 return run()
 
-            store.conn.execute = cancelling
+            store.conn.execute = canceling
             await service.refresh("one", "1")
             await anyio.lowlevel.checkpoint()
         store.conn.execute = execute

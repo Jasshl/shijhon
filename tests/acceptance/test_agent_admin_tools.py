@@ -1,6 +1,6 @@
-"""An administrator's agent: the Library's review list read and settled through the
-dashboard's own actions, and the server's status, over a disposable Navidrome with the demo
-catalog's records replayed (the albums of suite I's review list, as in ``test_Q_library``).
+"""An administrator's agent: the Library page's lists of albums owned in part read, and an
+album's action taken through the dashboard's own actions, and the server's status, over a
+disposable Navidrome with the demo catalog's records replayed (as in ``test_Q_library``).
 
 Above all, who may: an account that is a Navidrome administrator at the moment of the
 call, whose grant holds the permission. Each test uses albums of its own."""
@@ -22,41 +22,39 @@ import pytest
 
 from shijhon.agents.admin import NOT_ADMIN
 from shijhon.delivery.sources import Attention
-from tests.acceptance.test_Q_library import _reviewed, album_id, outcome, wait_for_result
+from shijhon.fill.fills import SPLIT
+from tests.acceptance.test_Q_library import (
+    IRON,
+    SALT,
+    STONES,
+    WOLVES,
+    album_id,
+    elsewhere,
+    library_world,
+    match,
+    outcome,
+    owned,
+    view_all,
+    wait_for_result,
+)
 from tests.conftest import NavidromeFactory
 from tests.harness.agents import call_tool, connect_agent, consent_page
-from tests.harness.collection import prepare_collection
 from tests.harness.dashboard import Browser
-from tests.harness.delivery import DeliveryWorld, delivery_world
-from tests.harness.library import write_album
-from tests.harness.navidrome import ADMIN_PASSWORD, ADMIN_USER
-from tests.harness.replay import Replay
+from tests.harness.delivery import DeliveryWorld
+from tests.harness.navidrome import ADMIN_PASSWORD, ADMIN_USER, NavidromeInstance
 
-FILLED = _reviewed("Northern Hits")
-KEPT = _reviewed("Northern Hits Two")
-REMATCHED = _reviewed("Northern Hits Three")
-LISTED = _reviewed("Northern Hits Four")  # left as it is
-REVOKED = _reviewed("Northern Hits Five")
-DEMOTED = _reviewed("Northern Hits Six")
-WAITING = _reviewed("Northern Hits Seven")  # its actions wait; left in the list
-RACED = _reviewed("Northern Hits Eight")
-RACED_OTHER = _reviewed("Northern Hits Nine")
-REPLAYED = _reviewed("Northern Hits Ten")
-UNREGISTERED = _reviewed("Northern Hits Eleven")
-ALBUMS = [
-    FILLED,
-    KEPT,
-    REMATCHED,
-    LISTED,
-    REVOKED,
-    DEMOTED,
-    WAITING,
-    RACED,
-    RACED_OTHER,
-    REPLAYED,
-    UNREGISTERED,
-]
-RELEASE = "demo:900000101"
+SCOPE = "demo.xx"
+CHECKED = elsewhere("Northern Hits")
+LISTED = elsewhere("Northern Hits Two")  # left as it is
+DEMOTED = elsewhere("Northern Hits Three")
+REPLAYED = elsewhere("Northern Hits Four")
+MATCHED = [SALT, STONES, IRON, WOLVES, CHECKED, LISTED, DEMOTED, REPLAYED]
+WAITING = owned("Corin Vale", "Tide Tables")  # its actions wait; seeded by its test
+RACED = owned("Corin Vale", "Tide Tables Two")
+RACED_OTHER = owned("Corin Vale", "Tide Tables Three")
+PART = owned("Jonah Fairbanks", "wild stones (Remastered)")
+LOOKED = owned("Ines Calder", "Low Winter Sun")
+SEEDED = [WAITING, RACED, RACED_OTHER, PART, LOOKED]
 LISTENER = ("listener", "listener-password")
 DEPUTY = ("deputy", "deputy-password")
 World = tuple[DeliveryWorld, Browser, dict[str, str]]
@@ -66,34 +64,19 @@ World = tuple[DeliveryWorld, Browser, dict[str, str]]
 def world(
     navidrome_factory: NavidromeFactory, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[World]:
-    nd = navidrome_factory()
-    for album in ALBUMS:
-        write_album(nd.music, album)
-    nd.scan(full=True)
-    users = {LISTENER[0]: nd.create_user(*LISTENER), DEPUTY[0]: nd.create_user(*DEPUTY)}
-    # A second administrator, to demote and promote (made one after it has its library).
-    deputy = nd.native("GET", f"user/{users[DEPUTY[0]]}").json()
-    nd.native("PUT", f"user/{users[DEPUTY[0]]}", json={**deputy, "isAdmin": True})
-    fill = {
-        "enabled": True,
-        "open_budget_seconds": 15,
-        "background_pause_seconds": 0,
-        "auto_min_songs": 1,
-        "library_pass": "off",
-        "pass_requests_per_second": 50,
-    }
-    with delivery_world(
-        nd, tmp_path_factory.mktemp("agent-admin"), catalog=Replay().catalog(), fill=fill,
-        agents=True,
-    ) as w:  # fmt: skip
-        w.app.dashboard.attempts.limit = 10_000
-        prepare_collection(nd, w.server)
-        for index, album in enumerate(ALBUMS):  # viewed: matched, to the review list
-            w.client(client=f"viewer-{index}").ok("getAlbum", {"id": album_id(w, album.title)})
-        deadline = time.monotonic() + 60
-        while any(outcome(w, album) != "review" for album in ALBUMS):
-            assert time.monotonic() < deadline, "the albums did not reach the review list"
-            time.sleep(0.2)
+    users: dict[str, str] = {}
+
+    def accounts(nd: NavidromeInstance) -> None:
+        users.update({LISTENER[0]: nd.create_user(*LISTENER), DEPUTY[0]: nd.create_user(*DEPUTY)})
+        # A second administrator, to demote and promote (made one after it has its library).
+        deputy = nd.native("GET", f"user/{users[DEPUTY[0]]}").json()
+        nd.native("PUT", f"user/{users[DEPUTY[0]]}", json={**deputy, "isAdmin": True})
+
+    tmp = tmp_path_factory.mktemp("agent-admin")
+    with library_world(
+        navidrome_factory, tmp, [*MATCHED, *SEEDED], usage=False, agents=True, before=accounts
+    ) as w:
+        view_all(w, MATCHED)
         # (More agents connect here than one address may within the limits' window.)
         for attempts in ("register_attempts", "authorize_attempts", "login_attempts"):
             getattr(w.app.agents, attempts).limit = 10_000
@@ -170,17 +153,56 @@ def end_access(world: World, how: str, name: str) -> None:
 def match_row(w: DeliveryWorld, ident: str) -> dict[str, Any] | None:
     row = w.server.call(
         lambda: w.services.store.fetchone(
-            "SELECT * FROM album_matches WHERE album_id = ? AND scope = 'demo.xx'", [ident]
+            "SELECT * FROM album_matches WHERE album_id = ? AND scope = ?", [ident, SCOPE]
         )
     )
     return dict(row) if row is not None else None
 
 
+def put_row(w: DeliveryWorld, row: dict[str, Any]) -> None:
+    """A match as it was (a test that changed it puts it back)."""
+
+    async def write() -> None:
+        await w.services.store.execute(
+            f"INSERT OR REPLACE INTO album_matches ({', '.join(row)})"  # noqa: S608
+            f" VALUES ({', '.join('?' * len(row))})",
+            list(row.values()),
+        )
+
+    w.server.call(write)
+
+
+def seed(w: DeliveryWorld, album: Any, outcome_: str, reason: str = "", **more: Any) -> str:
+    ident = album_id(w, album.title)
+
+    async def write() -> None:
+        await w.services.store.execute(
+            "INSERT OR REPLACE INTO album_matches (album_id, scope, outcome, reason,"
+            " checked_at, title, artist, release_ref, owned_songs) VALUES (?, ?, ?, ?, ?, ?, ?,"
+            " ?, 1)",
+            [ident, SCOPE, outcome_, reason, time.time(), album.title, album.artist,
+             more.get("release_ref")],
+        )  # fmt: skip
+
+    w.server.call(write)
+    return ident
+
+
+def forget(w: DeliveryWorld, *albums: Any) -> None:
+    async def delete() -> None:
+        for album in albums:
+            await w.services.store.execute(
+                "DELETE FROM album_matches WHERE album_id = ?", [album_id(w, album.title)]
+            )
+
+    w.server.call(delete)
+
+
 def settled(world: World, token: str, album: str) -> dict[str, Any]:
     """The album's last action once it is no longer running."""
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + 120
     while True:
-        answer = tool(world, token, "get_review_list", album_id=album)
+        answer = tool(world, token, "get_album_completion", album_id=album)
         if answer.get("last_action", {}).get("state") != "running":
             return answer
         assert time.monotonic() < deadline, "the background action did not finish"
@@ -193,152 +215,263 @@ def set_admin(world: World, user: str, admin: bool) -> None:
     w.nd.native("PUT", f"user/{users[user]}", json={**account, "isAdmin": admin})
 
 
-def test_an_administrators_agent_reads_and_settles_the_review_list(world: World) -> None:
+def listed(world: World, token: str, which: str) -> dict[str, dict[str, Any]]:
+    answer = tool(world, token, "get_album_completion", list=which)
+    assert answer["ok"] and answer["list"] == which, answer
+    return {album["title"]: album for album in answer["albums"]}
+
+
+def test_an_administrators_agent_reads_the_lists_and_acts_on_albums(world: World) -> None:
     w, _, _ = world
     token = connect(world, (ADMIN_USER, ADMIN_PASSWORD), "admin", "Settler")["access_token"]
-    listed = tool(world, token, "get_review_list")
-    assert listed["ok"] and listed["total"] >= 4 and listed["page"] == 1
-    by_title = {album["title"]: album for album in listed["albums"]}
-    row = by_title[LISTED.title]
-    assert row["artist"] == "Esme Ashdown" and row["album_id"] == album_id(w, LISTED.title)
-    assert row["why"] == "Only on releases with other titles" and row["detail"]
-    assert row["owned_songs"] == 1 and not row["part_of_another_album"]
-    # The releases offered, described as the page describes them (title, year, songs).
-    assert RELEASE in [r["release"] for r in row["releases"]]
-    assert all(", " in r["description"] and "song" in r["description"] for r in row["releases"])
+    first = tool(world, token, "get_album_completion")  # needs a look, by default
+    assert first["ok"] and first["list"] == "needs_a_look" and first["page"] == 1
+    assert first["catalog_resting"] is False
+    completed = listed(world, token, "completed")
+    stones = completed[STONES.title]
+    assert stones["album_id"] == album_id(w, STONES.title) and stones["artist"] == STONES.artist
+    assert stones["owned_songs"] == 1 and stones["release_tracks"] == 9
+    assert stones["edition"]["description"] == "wild stones, 2010, 9 songs"
+    assert stones["edition_chosen"] == "Shijhon chose it among several that fit."
+    assert stones["songs_added"] is False and stones["added_songs_used"] is False
+    [other] = stones["other_editions"]
+    assert other["release"] != stones["edition"]["release"]
+    assert other["description"] == "wild stones, 2010, 9 songs"
+    assert stones["actions"] == ["change_edition", "dont_complete"]
+    salt = completed[SALT.title]
+    assert salt["edition_chosen"] == "The edition that fits your files best."
+    assert all(", " in e["description"] for e in salt["other_editions"])
+    not_completed = listed(world, token, "not_completed")
+    row = not_completed[LISTED.title]
+    assert row["why"] == "Found only on other albums" and row["detail"]
+    assert row["actions"] == ["check_again"] and row["owned_songs"] == 1
+    # No Don't complete for them, and no edition to choose: said with the list.
+    whole = tool(world, token, "get_album_completion", list="not_completed")
+    assert "no edition to choose" in whole["note"]
+    assert "Don't complete is not offered" in whole["note"]
 
-    # Keep as is: done at once, through the page's own action.
-    kept = album_id(w, KEPT.title)
-    answer = tool(
-        world, token, "settle_review_album", album_id=kept, action="keep",
-        idempotency_key="keep-northern-two",
-    )  # fmt: skip
-    assert answer["ok"] and answer["result"]["state"] == "kept", answer
-    assert "is kept as it is" in answer["result"]["message"]
-    assert outcome(w, KEPT) == "kept"
-    assert tool(world, token, "get_review_list", album_id=kept)["in_review_list"] is False
+    # Don't complete, nothing added: done at once, through the page's own action.
+    iron = album_id(w, IRON.title)
+    before = match_row(w, iron)
+    assert before is not None
+    try:
+        answer = tool(
+            world, token, "change_album_completion", album_id=iron, action="dont_complete",
+            idempotency_key="dont-iron-wolves",
+        )  # fmt: skip
+        assert answer["ok"] and answer["result"]["state"] == "finished", answer
+        assert "is left with its own songs" in answer["result"]["message"]
+        assert outcome(w, IRON) == "kept"
+        read = tool(world, token, "get_album_completion", album_id=iron)
+        assert read["list"] == "not_completed" and "last_action" not in read
+        assert listed(world, token, "not_completed")[IRON.title]["actions"] == ["complete_again"]
+        # Complete again: in the background, with the page's own result.
+        answer = tool(
+            world, token, "change_album_completion", album_id=iron, action="complete_again",
+            idempotency_key="again-iron-wolves",
+        )  # fmt: skip
+        assert answer["ok"] and answer["result"]["state"] in ("running", "finished"), answer
+        if answer["result"]["state"] == "running":
+            assert "get_album_completion" in answer["next"]
+        after = settled(world, token, iron)
+        assert after["list"] == "completed" and after["last_action"]["state"] == "finished"
+        assert "is completed now" in after["last_action"]["message"]
+    finally:
+        put_row(w, before)
 
-    # Fill from a named release: in the background, with the page's own result.
-    filled = album_id(w, FILLED.title)
-    answer = tool(
-        world, token, "settle_review_album", album_id=filled, action="fill", release=RELEASE,
-        idempotency_key="fill-northern-hits",
-    )  # fmt: skip
-    assert answer["ok"] and answer["result"]["state"] in ("running", "finished"), answer
-    if answer["result"]["state"] == "running":
-        assert "get_review_list" in answer["next"]
-    after = settled(world, token, filled)
-    assert after["in_review_list"] is False
-    assert after["last_action"]["state"] == "finished"
-    assert "filled from" in after["last_action"]["message"]
-    assert "13 songs added" in after["last_action"]["message"]
-    assert outcome(w, FILLED) == "filled"
-    # The same key does not start the action again; other input under it is refused.
-    again = tool(
-        world, token, "settle_review_album", album_id=filled, action="fill", release=RELEASE,
-        idempotency_key="fill-northern-hits",
-    )  # fmt: skip
-    assert again["ok"] and again["replayed"] is True and "next" not in again
-    assert again["result"] == after["last_action"]  # the result of the action it started
-    other = tool(
-        world, token, "settle_review_album", album_id=filled, action="keep",
-        idempotency_key="fill-northern-hits",
-    )  # fmt: skip
-    assert other["ok"] is False and other["error"]["code"] == "conflict"
+    # Change edition: one of the other editions, in the background; only its match changes.
+    ident = album_id(w, STONES.title)
+    before = match_row(w, ident)
+    assert before is not None
+    try:
+        answer = tool(
+            world, token, "change_album_completion", album_id=ident, action="change_edition",
+            release=other["release"], idempotency_key="edition-wild-stones",
+        )  # fmt: skip
+        assert answer["ok"] and answer["result"]["state"] in ("running", "finished"), answer
+        after = settled(world, token, ident)
+        assert after["last_action"]["state"] == "finished"
+        assert "is shown complete with" in after["last_action"]["message"]
+        assert (match_row(w, ident) or {})["release_ref"] == other["release"]
+        # The same key does not start the action again; other input under it is refused.
+        again = tool(
+            world, token, "change_album_completion", album_id=ident, action="change_edition",
+            release=other["release"], idempotency_key="edition-wild-stones",
+        )  # fmt: skip
+        assert again["ok"] and again["replayed"] is True and "next" not in again
+        assert again["result"] == after["last_action"]  # the result of the action it started
+        conflict = tool(
+            world, token, "change_album_completion", album_id=ident, action="dont_complete",
+            idempotency_key="edition-wild-stones",
+        )  # fmt: skip
+        assert conflict["ok"] is False and conflict["error"]["code"] == "conflict"
+    finally:
+        put_row(w, before)
 
-    # Only a release the album lists; a fill needs one, a keep takes none.
+    # Only an edition the album lists; change_edition needs one, the others take none.
     wrong = tool(
-        world, token, "settle_review_album", album_id=album_id(w, LISTED.title), action="fill",
-        release="demo:999999999", idempotency_key="fill-unlisted-one",
+        world, token, "change_album_completion", album_id=ident, action="change_edition",
+        release="demo:999999999", idempotency_key="edition-unlisted-one",
     )  # fmt: skip
     assert wrong["ok"] and wrong["result"]["state"] == "refused"
-    assert "choose one of the listed releases" in wrong["result"]["message"]
+    assert "choose one of the other editions listed for it" in wrong["result"]["message"]
     for arguments in (
+        {"action": "change_edition"},
+        {"action": "dont_complete", "release": other["release"]},
         {"action": "fill"},
-        {"action": "keep", "release": RELEASE},
-        {"action": "remove"},
+        {"action": "keep"},
+        {"action": "rematch"},
     ):
         refused = tool(
-            world, token, "settle_review_album", album_id=album_id(w, LISTED.title),
+            world, token, "change_album_completion", album_id=ident,
             idempotency_key="invalid-input-1", **arguments,
         )  # fmt: skip
-        assert refused.get("ok") is not True
-    assert outcome(w, LISTED) == "review"
-
-    # Match again: no files added, and the page's sentence about the new result.
-    rematched = album_id(w, REMATCHED.title)
-    tool(
-        world, token, "settle_review_album", album_id=rematched, action="rematch",
-        idempotency_key="rematch-northern-three",
+        assert refused.get("ok") is not True, arguments
+    # An action that is not for the album: refused, and said why.
+    notfor = tool(
+        world, token, "change_album_completion", album_id=ident, action="complete_again",
+        idempotency_key="not-for-this-album",
     )  # fmt: skip
-    after = settled(world, token, rematched)
-    assert "still needs review" in after["last_action"]["message"]
-    assert outcome(w, REMATCHED) == "review"
+    assert notfor["result"]["state"] == "refused"
+    assert "Complete again is for albums an administrator chose" in notfor["result"]["message"]
+    assert outcome(w, STONES) == "deferred"
+
+    # Check again: no files added, and the page's sentence about the result.
+    checked = album_id(w, CHECKED.title)
+    tool(
+        world, token, "change_album_completion", album_id=checked, action="check_again",
+        idempotency_key="check-northern-hits",
+    )  # fmt: skip
+    after = settled(world, token, checked)
+    assert "is not completed: found only on other albums." in after["last_action"]["message"]
+    assert after["list"] == "not_completed" and outcome(w, CHECKED) == "none"
+
+
+def test_refusals_for_a_part_and_for_added_songs_nobody_can_tell_the_use_of(
+    world: World,
+) -> None:
+    """A part of another album's release is acted on through that album; songs added to an
+    album are taken out only where Shijhon can tell whether anyone used them."""
+    w, _, _ = world
+    token = connect(world, (ADMIN_USER, ADMIN_PASSWORD), "admin", "Refused")["access_token"]
+    stones = album_id(w, STONES.title)
+    part = seed(w, PART, "review", f"part of Jonah Fairbanks - wild stones (album {stones}):"
+                " shown complete there", release_ref="demo:900000133")  # fmt: skip
+    try:
+        answer = tool(
+            world, token, "change_album_completion", album_id=part, action="check_again",
+            idempotency_key="a-part-checked",
+        )  # fmt: skip
+        assert answer["result"]["state"] == "refused"
+        assert (
+            "is part of another album's release: act on that album" in (answer["result"]["message"])
+        )
+        read = tool(world, token, "get_album_completion", album_id=part)
+        assert read["list"] is None  # (no list's: said on its album)
+        [row] = [a for a in listed(world, token, "completed").values() if a["album_id"] == stones]
+        assert row["also_plays_songs_from"] == [PART.title]
+    finally:
+        forget(w, PART)
+    wolves = album_id(w, WOLVES.title)
+    fills = w.services.fills
+    assert fills is not None
+    if outcome(w, WOLVES) == "deferred":
+        w.server.call(lambda: fills.fill_album(wolves, "a test's first use"), timeout=120)
+    assert outcome(w, WOLVES) == "filled"
+    row = listed(world, token, "completed")[WOLVES.title]
+    assert row["songs_added"] is True and row["added_songs_used"] is False
+    for action, more in (("dont_complete", {}), ("change_edition", {})):
+        if action == "change_edition":
+            more = {"release": row["other_editions"][0]["release"]}
+        answer = tool(
+            world, token, "change_album_completion", album_id=wolves, action=action,
+            idempotency_key=f"no-usage-{action}".replace("_", "-"), **more,
+        )  # fmt: skip
+        assert answer["result"]["state"] == "refused", (action, answer)
+        assert "Shijhon cannot see whether anyone uses its songs" in answer["result"]["message"]
+    assert outcome(w, WOLVES) == "filled"
 
 
 def test_the_status_says_what_needs_an_administrator_and_nothing_private(world: World) -> None:
     w, _, _ = world
     token = connect(world, (ADMIN_USER, ADMIN_PASSWORD), "admin", "Reader")["access_token"]
+    seed(w, LOOKED, "review", SPLIT)
     addon = w.addon("status-addon")
     source = w.add_source(addon)
-    answer = tool(world, token, "get_server_status")
-    assert answer["ok"], answer
-    assert answer["versions"]["shijhon"] and answer["versions"]["navidrome"]
-    assert answer["versions"]["database_schema"] == answer["versions"]["database_schema_expected"]
-    assert answer["navidrome"]["state"] == "answering" and answer["navidrome"]["albums"] >= 1
-    assert answer["catalog"]["state"] in ("ok", "resting")
-    assert answer["review_list"]["albums"] >= 1
-    assert any("review list" in line for line in answer["needs_attention"])
-    assert answer["cleanup"]["mode"] in ("off", "dry_run", "on")
-    assert answer["restart"] == {"pending": False, "settings": []}
-    assert [a["name"] for a in answer["addons"]] == ["status-addon"]
-    # No address, credential or account: not the add-on's, Navidrome's or the catalog's.
-    text = json.dumps(answer)
-    assert addon.base_url not in text and "127.0.0.1" not in text and "://" not in text
-    assert ADMIN_USER not in text and ADMIN_PASSWORD not in text
-    assert LISTENER[0] not in text and DEPUTY[0] not in text
-
-    # An add-on that needs its operator names its page only when that is a plain address.
-    sources = w.services.sources
-
-    def needing(page: str | None) -> dict[str, Any]:
-        sources._attention[source] = Attention("sign_in", page, time.time())
-        [item] = tool(world, token, "get_server_status")["addons"]
-        return dict(item)
-
     try:
-        plain = needing("https://addon.invalid/sign-in")
-        assert plain == {
-            "name": "status-addon",
-            "state": "needs_sign_in",
-            "sign_in_page": "https://addon.invalid/sign-in",
-        }
-        for private in (
-            "https://addon.invalid/sign-in?key=secret-value",
-            "https://addon.invalid/sign-in#secret-value",
-            "https://someone:secret-value@addon.invalid/sign-in",
-            "https://someone@addon.invalid/sign-in",
-            "https://addon.invalid/sign-in?",
-        ):
-            item = needing(private)
-            assert item == {"name": "status-addon", "state": "needs_sign_in"}, private
-        said = tool(world, token, "get_server_status")
-        assert any("status-addon needs its operator" in line for line in said["needs_attention"])
-        assert "secret-value" not in json.dumps(said)
+        answer = tool(world, token, "get_server_status")
+        assert answer["ok"], answer
+        assert answer["versions"]["shijhon"] and answer["versions"]["navidrome"]
+        assert (
+            answer["versions"]["database_schema"] == answer["versions"]["database_schema_expected"]
+        )
+        assert answer["navidrome"]["state"] == "answering" and answer["navidrome"]["albums"] >= 1
+        assert answer["catalog"]["state"] in ("ok", "resting")
+        assert answer["albums_needing_a_look"] >= 1 and "review_list" not in answer
+        assert any("a look on the Library page" in line for line in answer["needs_attention"]), (
+            answer["needs_attention"]
+        )
+        assert answer["cleanup"]["mode"] in ("off", "dry_run", "on")
+        assert answer["restart"] == {"pending": False, "settings": []}
+        assert [a["name"] for a in answer["addons"]] == ["status-addon"]
+        # No address, credential or account: not the add-on's, Navidrome's or the catalog's.
+        text = json.dumps(answer)
+        assert addon.base_url not in text and "127.0.0.1" not in text and "://" not in text
+        assert ADMIN_USER not in text and ADMIN_PASSWORD not in text
+        assert LISTENER[0] not in text and DEPUTY[0] not in text
+        listed_look = tool(world, token, "get_album_completion")
+        [row] = [a for a in listed_look["albums"] if a["title"] == LOOKED.title]
+        assert row["question"] == "Navidrome kept the added songs apart from this album"
+        assert row["suggested_action"] == "check_again"
+        assert row["actions"] == ["check_again", "dont_complete"]
+
+        # An add-on that needs its operator names its page only when that is a plain
+        # address.
+        sources = w.services.sources
+
+        def needing(page: str | None) -> dict[str, Any]:
+            sources._attention[source] = Attention("sign_in", page, time.time())
+            [item] = tool(world, token, "get_server_status")["addons"]
+            return dict(item)
+
+        try:
+            plain = needing("https://addon.invalid/sign-in")
+            assert plain == {
+                "name": "status-addon",
+                "state": "needs_sign_in",
+                "sign_in_page": "https://addon.invalid/sign-in",
+            }
+            for private in (
+                "https://addon.invalid/sign-in?key=secret-value",
+                "https://addon.invalid/sign-in#secret-value",
+                "https://someone:secret-value@addon.invalid/sign-in",
+                "https://someone@addon.invalid/sign-in",
+                "https://addon.invalid/sign-in?",
+            ):
+                item = needing(private)
+                assert item == {"name": "status-addon", "state": "needs_sign_in"}, private
+            said = tool(world, token, "get_server_status")
+            assert any(
+                "status-addon needs its operator" in line for line in said["needs_attention"]
+            )
+            assert "secret-value" not in json.dumps(said)
+        finally:
+            sources._attention.pop(source, None)
     finally:
-        sources._attention.pop(source, None)
+        forget(w, LOOKED)
+        w.clear_sources()
 
 
 def test_administration_needs_the_permission_and_an_administrator_now(world: World) -> None:
     w, browser, users = world
     base = w.server.base_url
     store = w.services.store
-    review = album_id(w, DEMOTED.title)
+    ident = album_id(w, DEMOTED.title)
     calls: list[tuple[str, dict[str, Any]]] = [
-        ("get_review_list", {}),
-        ("get_review_list", {"album_id": review}),
-        ("settle_review_album", {"album_id": review, "action": "keep",
-                                 "idempotency_key": "not-allowed-keep"}),
+        ("get_album_completion", {}),
+        ("get_album_completion", {"album_id": ident}),
+        ("change_album_completion", {"album_id": ident, "action": "check_again",
+                                     "idempotency_key": "not-allowed-check"}),
         ("get_server_status", {}),
     ]  # fmt: skip
 
@@ -348,7 +481,8 @@ def test_administration_needs_the_permission_and_an_administrator_now(world: Wor
             assert answer["ok"] is False and answer["error"]["code"] == code, (name, answer)
             # Nothing of the installation in a refusal.
             assert "Esme Ashdown" not in str(answer) and "versions" not in answer
-        assert outcome(w, DEMOTED) == "review"
+        assert outcome(w, DEMOTED) == "none"
+        assert w.app.dashboard.jobs.latest(ident) is None
 
     # An administrator's grant without the permission: said, with what is missing.
     narrow = connect(world, (ADMIN_USER, ADMIN_PASSWORD), "create status library", "Narrow")
@@ -358,6 +492,11 @@ def test_administration_needs_the_permission_and_an_administrator_now(world: Wor
     feature = tool(world, narrow["access_token"], "get_capabilities")["features"]
     assert feature["server_administration"]["permitted"] is False
     assert feature["server_administration"]["ready"] is False
+    assert feature["server_administration"]["tools"] == [
+        "get_album_completion",
+        "change_album_completion",
+        "get_server_status",
+    ]
 
     # An account that is no administrator is not offered the permission, and cannot take
     # it by sending the field anyway.
@@ -392,15 +531,17 @@ def test_administration_needs_the_permission_and_an_administrator_now(world: Wor
     assert feature["server_administration"]["administrator"] is False
     assert feature["server_administration"]["ready"] is False
 
-    # An administrator is offered it, cleared; with it, the tools work - until the account
-    # is demoted in Navidrome, with no new sign-in in between, and again once it is
-    # promoted back.
+    # An administrator is offered it, cleared, in the page's words; with it, the tools
+    # work - until the account is demoted in Navidrome, with no new sign-in in between, and
+    # again once it is promoted back.
     _, page, _ = consent_page(browser.http, base, *DEPUTY, "create status admin", "Offer")
     offered = page.split('name="scope_admin"', 1)[1].split(">", 1)[0]
     assert "checked" not in offered and "Navidrome administrator" in page
+    assert "decide how partly owned albums are completed" in page
+    assert "review list" not in page
     deputy = connect(world, DEPUTY, "create status admin", "Deputy")["access_token"]
     assert tool(world, deputy, "get_server_status")["ok"] is True
-    assert tool(world, deputy, "get_review_list")["ok"] is True
+    assert tool(world, deputy, "get_album_completion")["ok"] is True
     feature = tool(world, deputy, "get_capabilities")["features"]["server_administration"]
     assert feature["administrator"] is True and feature["ready"] is True
     set_admin(world, DEPUTY[0], False)
@@ -426,69 +567,65 @@ def test_administration_needs_the_permission_and_an_administrator_now(world: Wor
     for name, arguments in calls:
         status, answer = call_tool(browser.http, base, revoking, name, arguments)
         assert status == 401 and answer == {}, name
-    assert outcome(w, DEMOTED) == "review"
+    assert outcome(w, DEMOTED) == "none"
 
 
 @pytest.mark.parametrize("how", ["revoked", "demoted", "client removed"])
-def test_a_fill_under_way_stops_when_the_agent_may_no_longer_act(world: World, how: str) -> None:
+def test_a_change_under_way_stops_when_the_agent_may_no_longer_act(world: World, how: str) -> None:
     w, _, _ = world
-    album = {"revoked": REVOKED, "demoted": DEMOTED, "client removed": UNREGISTERED}[how]
     name = f"Stopped {how}"
     token = connect(world, DEPUTY, "admin", name)["access_token"]
     fills = w.services.fills
     assert fills is not None
-    ident = album_id(w, album.title)
-    # A release no test fills an album from: one release fills one album only.
-    [row] = [a for a in tool(world, token, "get_review_list")["albums"] if a["album_id"] == ident]
-    release = next(r["release"] for r in row["releases"] if r["release"] != RELEASE)
+    ident = album_id(w, SALT.title)
+    before = match_row(w, ident)
+    assert before is not None and before["outcome"] == "deferred"
+    row = listed(world, token, "completed")[SALT.title]
+    release = row["other_editions"][0]["release"]
     go = threading.Event()
-    choose = fills.choose
+    change = fills.change_edition
 
-    async def held(album_id: str, release_ref: str, **more: Any) -> Any:
-        # The fill has started; the agent's access ends before it writes anything.
+    async def held(album: str, ref: str, *args: Any, **more: Any) -> Any:
+        # The change has started; the agent's access ends before it decides anything.
         await anyio.to_thread.run_sync(go.wait)
-        return await choose(album_id, release_ref, **more)
+        return await change(album, ref, *args, **more)
 
-    async def placeholders() -> int:
-        row = await w.services.store.fetchone("SELECT COUNT(*) AS n FROM placeholders")
-        return int(row["n"]) if row else 0
-
-    before = w.server.call(placeholders)
-    fills.choose = held  # type: ignore[method-assign]
+    fills.change_edition = held  # type: ignore[method-assign]
     try:
         answer = tool(
-            world, token, "settle_review_album", album_id=ident, action="fill",
-            release=release, idempotency_key=f"fill-while-{how}".replace(" ", "-"),
+            world, token, "change_album_completion", album_id=ident, action="change_edition",
+            release=release, idempotency_key=f"change-while-{how}".replace(" ", "-"),
         )  # fmt: skip
         assert answer["ok"] and answer["result"]["state"] == "running", answer
         end_access(world, how, name)
         go.set()
-        wait_for_result(w, album)
+        job = wait_for_result(w, SALT)
     finally:
         go.set()
-        fills.choose = choose  # type: ignore[method-assign]
+        fills.change_edition = change  # type: ignore[method-assign]
         set_admin(world, DEPUTY[0], True)
-    job = w.app.dashboard.jobs.latest(ident)
-    assert job is not None and job.ok is False and NOT_ADMIN in job.message, job
-    assert outcome(w, album) == "review" and w.server.call(placeholders) == before
+    assert job.ok is False and NOT_ADMIN in job.message, job
+    assert match_row(w, ident) == before
 
 
-def test_a_fill_outlasts_the_token_it_was_asked_with(world: World) -> None:
-    """Tokens are replaced every hour; the agent's grant, not the call's token, is what a
-    fill under way is checked against."""
+def test_a_change_outlasts_the_token_it_was_asked_with(world: World) -> None:
+    """Tokens are replaced every hour; the agent's grant, not the call's token, is what an
+    action under way is checked against."""
     w, _, _ = world
     token = connect(world, DEPUTY, "admin", "Refreshed")["access_token"]
     fills = w.services.fills
     assert fills is not None
-    ident = album_id(w, LISTED.title)
+    ident = album_id(w, SALT.title)
+    row = listed(world, token, "completed")[SALT.title]
+    release = row["other_editions"][0]["release"]
     go = threading.Event()
-    choose = fills.choose
+    change = fills.change_edition
 
-    async def held(album_id: str, release_ref: str, **more: Any) -> Any:
+    async def held(album: str, ref: str, *args: Any, **more: Any) -> Any:
         await anyio.to_thread.run_sync(go.wait)
-        await w.services.engine._writable()  # where a fill asks before it writes
+        await w.services.engine._writable()  # where a write asks before it starts
         await fills._decidable()  # ... and before it records a decision
-        return SimpleNamespace(outcome="complete", added=0)
+        return SimpleNamespace(outcome="deferred", removed=0, added=11, reason="")
 
     async def replace_token() -> None:
         await w.services.store.execute(
@@ -496,25 +633,24 @@ def test_a_fill_outlasts_the_token_it_was_asked_with(world: World) -> None:
             " (SELECT id FROM playlist_agent_tokens WHERE name='Refreshed')"
         )
 
-    fills.choose = held  # type: ignore[method-assign]
+    fills.change_edition = held  # type: ignore[method-assign]
     try:
         answer = tool(
-            world, token, "settle_review_album", album_id=ident, action="fill",
-            release=RELEASE, idempotency_key="fill-past-its-token",
+            world, token, "change_album_completion", album_id=ident, action="change_edition",
+            release=release, idempotency_key="change-past-its-token",
         )  # fmt: skip
         assert answer["ok"] and answer["result"]["state"] == "running", answer
         w.server.call(replace_token)
         go.set()
-        wait_for_result(w, LISTED)
+        job = wait_for_result(w, SALT)
     finally:
         go.set()
-        fills.choose = choose  # type: ignore[method-assign]
-    job = w.app.dashboard.jobs.latest(ident)
-    assert job is not None and job.ok is True and "it is complete" in job.message, job
-    assert outcome(w, LISTED) == "review"
+        fills.change_edition = change  # type: ignore[method-assign]
+    assert job.ok is True and "is shown complete with" in job.message, job
+    assert outcome(w, SALT) == "deferred"
 
 
-WAITS = ["keep", "rematch before forgetting", "rematch before recording"]
+WAITS = ["dont_complete", "check_again", "check_again before recording"]
 
 
 @pytest.mark.parametrize("wait", WAITS)
@@ -522,42 +658,43 @@ WAITS = ["keep", "rematch before forgetting", "rematch before recording"]
 def test_a_decision_is_not_changed_once_the_agent_may_no_longer_act(
     world: World, how: str, wait: str
 ) -> None:
-    """A keep and a match again wait - for the album's locks, for Navidrome, for the
+    """Don't complete and Check again wait - for the album's locks, for Navidrome, for the
     catalog - and are asked about again after each wait, immediately before a decision is
-    forgotten or recorded: an agent whose access ended meanwhile changes nothing more."""
+    recorded: an agent whose access ended meanwhile changes nothing more."""
     w, _, _ = world
     name = f"Waiting {how} {wait}"
     token = connect(world, DEPUTY, "admin", name)["access_token"]
     fills = w.services.fills
     assert fills is not None
-    ident = album_id(w, WAITING.title)
+    action = "dont_complete" if wait == "dont_complete" else "check_again"
+    ident = seed(w, WAITING, "deferred" if action == "dont_complete" else "none",
+                 "no release has every owned track (1 looked at)")  # fmt: skip
     before = match_row(w, ident)
-    assert before is not None and before["outcome"] == "review"
-    action = "keep" if wait == "keep" else "rematch"
     entered, go = threading.Event(), threading.Event()
-    original = {"keep": fills.keep, "rematch": fills.rematch, "group": fills._match_group}
+    original = {"dont": fills.dont_complete, "again": fills.check_again,
+                "group": fills._match_group}  # fmt: skip
 
-    async def keep(album: str, **more: Any) -> Any:
+    async def dont(album: str, *args: Any, **more: Any) -> Any:
         entered.set()  # asked about before it started: it waits for the album's lock now
-        return await original["keep"](album, **more)
+        return await original["dont"](album, *args, **more)
 
-    async def rematch(album: str, **more: Any) -> Any:
-        if wait == "rematch before forgetting":
+    async def again(album: str, *args: Any, **more: Any) -> Any:
+        if wait == "check_again":
             entered.set()
-        return await original["rematch"](album, **more)
+        return await original["again"](album, *args, **more)
 
     async def match_group(*args: Any, **more: Any) -> Any:
-        if wait == "rematch before recording":  # the old match is forgotten: the catalog
+        if wait == "check_again before recording":  # matched now: the catalog is asked
             entered.set()
             await anyio.to_thread.run_sync(go.wait)
         return await original["group"](*args, **more)
 
-    fills.keep, fills.rematch, fills._match_group = keep, rematch, match_group  # type: ignore[method-assign]
-    lock = LockHeld(w, ident) if wait != "rematch before recording" else None
+    fills.dont_complete, fills.check_again, fills._match_group = dont, again, match_group  # type: ignore[method-assign]
+    lock = LockHeld(w, ident) if wait != "check_again before recording" else None
     try:
         with ThreadPoolExecutor(1) as pool:
             call = tool_later(
-                pool, world, token, "settle_review_album", album_id=ident, action=action,
+                pool, world, token, "change_album_completion", album_id=ident, action=action,
                 idempotency_key=f"wait-{how}-{wait}".replace(" ", "-"),
             )  # fmt: skip
             try:
@@ -568,34 +705,22 @@ def test_a_decision_is_not_changed_once_the_agent_may_no_longer_act(
                 if lock is not None:
                     lock.free()
             answer = call.result(90)
-        wait_for_result(w, WAITING)
-        job = w.app.dashboard.jobs.latest(ident)
-        after = match_row(w, ident)
-        if wait == "rematch before recording":
-            # Forgotten while the agent might; the new match was not recorded.
-            assert after is None
-        else:
-            assert after == before
-        if action == "rematch":
-            assert job is not None and job.ok is False and NOT_ADMIN in job.message, job
+        if action == "check_again":
+            job = wait_for_result(w, WAITING)
+            assert job.ok is False and NOT_ADMIN in job.message, job
+        assert match_row(w, ident) == before  # nothing recorded
         # The call itself ends refused: by then the agent may not even read its result.
         assert answer["status"] == 401 or answer["ok"] is False, answer
-        assert "is kept as it is" not in str(answer)
+        assert "is left with its own songs" not in str(answer)
     finally:
         go.set()
-        fills.keep, fills.rematch, fills._match_group = (  # type: ignore[method-assign]
-            original["keep"],
-            original["rematch"],
+        fills.dont_complete, fills.check_again, fills._match_group = (  # type: ignore[method-assign]
+            original["dont"],
+            original["again"],
             original["group"],
         )
         set_admin(world, DEPUTY[0], True)
-        # The album as every test finds it: matched again by a view, in the review list.
-        if match_row(w, ident) is None:
-            w.client(client="restoring").ok("getAlbum", {"id": ident})
-        deadline = time.monotonic() + 60
-        while outcome(w, WAITING) != "review":
-            assert time.monotonic() < deadline, "the album did not return to the review list"
-            time.sleep(0.2)
+        forget(w, WAITING)
 
 
 def test_one_key_stands_for_one_action_also_for_calls_at_the_same_time(world: World) -> None:
@@ -603,33 +728,34 @@ def test_one_key_stands_for_one_action_also_for_calls_at_the_same_time(world: Wo
     token = connect(world, (ADMIN_USER, ADMIN_PASSWORD), "admin", "Racing")["access_token"]
     fills = w.services.fills
     assert fills is not None
-    first, other = album_id(w, RACED.title), album_id(w, RACED_OTHER.title)
-    keep = fills.keep
+    first = seed(w, RACED, "deferred", "1 owned, of 9: shown complete")
+    other = seed(w, RACED_OTHER, "deferred", "1 owned, of 9: shown complete")
+    dont = fills.dont_complete
     entered = threading.Event()
-    kept: list[str] = []
+    decided: list[str] = []
 
-    async def counted(album: str, **more: Any) -> Any:
-        kept.append(album)
+    async def counted(album: str, *args: Any, **more: Any) -> Any:
+        decided.append(album)
         entered.set()
-        return await keep(album, **more)
+        return await dont(album, *args, **more)
 
-    fills.keep = counted  # type: ignore[method-assign]
+    fills.dont_complete = counted  # type: ignore[method-assign]
     lock = LockHeld(w, first)
-    asked = {"action": "keep", "idempotency_key": "one-key-two-calls"}
+    asked = {"action": "dont_complete", "idempotency_key": "one-key-two-calls"}
     try:
         with ThreadPoolExecutor(3) as pool:
             under_way = tool_later(
-                pool, world, token, "settle_review_album", album_id=first, **asked
+                pool, world, token, "change_album_completion", album_id=first, **asked
             )
             try:
                 assert entered.wait(60), "the first call did not start"
                 # Other input under the key while the first call is under way: refused,
                 # and that album is left alone.
-                refused = tool(world, token, "settle_review_album", album_id=other, **asked)
+                refused = tool(world, token, "change_album_completion", album_id=other, **asked)
                 assert refused["ok"] is False and refused["error"]["code"] == "conflict"
                 # The same input joins the first call: it starts nothing of its own.
                 joined = tool_later(
-                    pool, world, token, "settle_review_album", album_id=first, **asked
+                    pool, world, token, "change_album_completion", album_id=first, **asked
                 )
                 time.sleep(1.0)
                 assert not joined.done()
@@ -637,44 +763,64 @@ def test_one_key_stands_for_one_action_also_for_calls_at_the_same_time(world: Wo
                 lock.free()
             done, same = under_way.result(60), joined.result(60)
     finally:
-        fills.keep = keep  # type: ignore[method-assign]
-    assert done["ok"] and done["result"]["state"] == "kept" and "replayed" not in done
-    assert same["ok"] and same["replayed"] is True and same["result"] == done["result"]
-    assert kept == [first]
-    assert outcome(w, RACED) == "kept" and outcome(w, RACED_OTHER) == "review"
+        fills.dont_complete = dont  # type: ignore[method-assign]
+    try:
+        assert done["ok"] and done["result"]["state"] == "finished" and "replayed" not in done
+        assert same["ok"] and same["replayed"] is True and same["result"] == done["result"]
+        assert decided == [first]
+        assert outcome(w, RACED) == "kept" and outcome(w, RACED_OTHER) == "deferred"
+    finally:
+        forget(w, RACED, RACED_OTHER)
 
 
 def test_a_key_keeps_its_own_result_for_an_hour_and_until_a_restart(world: World) -> None:
     w, _, _ = world
     token = connect(world, (ADMIN_USER, ADMIN_PASSWORD), "admin", "Replaying")["access_token"]
     ident = album_id(w, REPLAYED.title)
-    wrong = {"album_id": ident, "action": "fill", "release": "demo:999999999",
+    wrong = {"album_id": ident, "action": "change_edition", "release": "demo:999999999",
              "idempotency_key": "replayed-refusal"}  # fmt: skip
-    again = {"album_id": ident, "action": "rematch", "idempotency_key": "replayed-rematch"}
-    refused = tool(world, token, "settle_review_album", **wrong)
+    again = {"album_id": ident, "action": "check_again", "idempotency_key": "replayed-check"}
+    refused = tool(world, token, "change_album_completion", **wrong)
     assert refused["result"]["state"] == "refused"
-    tool(world, token, "settle_review_album", **again)
-    rematched = settled(world, token, ident)["last_action"]
-    assert "still needs review" in rematched["message"]
+    assert "Change edition is for completed albums." in refused["result"]["message"]
+    tool(world, token, "change_album_completion", **again)
+    checked = settled(world, token, ident)["last_action"]
+    assert "is not completed: found only on other albums" in checked["message"]
     # Each key answers with what its own call did, not with the album's latest action.
-    replay = tool(world, token, "settle_review_album", **wrong)
+    replay = tool(world, token, "change_album_completion", **wrong)
     assert replay["replayed"] is True and replay["result"] == refused["result"]
-    replay = tool(world, token, "settle_review_album", **again)
-    assert replay["replayed"] is True and replay["result"] == rematched
-    # An uncertain result is settled by reading the album: a match again can leave it in
-    # the list, so its last action says how it went.
-    read = tool(world, token, "get_review_list", album_id=ident)
-    assert read["in_review_list"] is True and read["last_action"] == rematched
+    replay = tool(world, token, "change_album_completion", **again)
+    assert replay["replayed"] is True and replay["result"] == checked
+    # An uncertain result is settled by reading the album: a check can leave it in its
+    # list, so its last action says how it went.
+    read = tool(world, token, "get_album_completion", album_id=ident)
+    assert read["list"] == "not_completed" and read["last_action"] == checked
 
     # After an hour the key is forgotten, and so it is by a restart: the call is then a
     # new one (here one that changes nothing).
     asked = w.app.agents.tools.admin._asked
     [key] = [k for k in asked if k[1] == "replayed-refusal"]
     asked[key].at -= 3601
-    fresh = tool(world, token, "settle_review_album", **wrong)
+    fresh = tool(world, token, "change_album_completion", **wrong)
     assert "replayed" not in fresh and fresh["result"]["state"] == "refused"
-    assert tool(world, token, "settle_review_album", **wrong)["replayed"] is True
+    assert tool(world, token, "change_album_completion", **wrong)["replayed"] is True
     asked.clear()  # (what a restart leaves of them)
-    fresh = tool(world, token, "settle_review_album", **wrong)
+    fresh = tool(world, token, "change_album_completion", **wrong)
     assert "replayed" not in fresh and fresh["result"]["state"] == "refused"
-    assert outcome(w, REPLAYED) == "review"
+    assert outcome(w, REPLAYED) == "none"
+
+
+def test_an_album_shijhon_has_no_match_for_is_said(world: World) -> None:
+    w, _, _ = world
+    token = connect(world, (ADMIN_USER, ADMIN_PASSWORD), "admin", "Unknown")["access_token"]
+    ident = album_id(w, LOOKED.title)
+    forget(w, LOOKED)
+    assert tool(world, token, "get_album_completion", album_id=ident)["list"] is None
+    answer = tool(
+        world, token, "change_album_completion", album_id=ident, action="check_again",
+        idempotency_key="no-match-at-all",
+    )  # fmt: skip
+    assert answer["result"]["state"] == "no_match", answer
+    assert match(w, LOOKED) is None
+    bad = tool(world, token, "get_album_completion", list="review")
+    assert bad.get("ok") is not True

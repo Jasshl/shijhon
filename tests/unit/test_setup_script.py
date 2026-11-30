@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import pty
 import select
 import shutil
@@ -21,12 +22,18 @@ import subprocess
 import sys
 import termios
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
+VERSION = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["version"]
 OWN_PASSWORD = 'pä55 "quoted" \\ $HOME `x` it\'s'
+SUBSONIC = (
+    "In each app, add Shijhon's address as a server. If the app asks for the server type,\n"
+    "choose Subsonic or OpenSubsonic, not Navidrome."
+)
 
 # The stand-in for ``docker``: what the script asks of Docker and of Navidrome's interface.
 DOCKER = r"""
@@ -83,6 +90,8 @@ if args == ["info", "--format", "{{.OperatingSystem}}"]:
     finish(0 if state["daemon"] else 1, state["system"] + "\n")
 if args[:2] == ["ps", "-a"]:
     project = args[3].removeprefix("label=com.docker.compose.project=")
+    if "config_files" in args[5]:
+        finish(0, "".join(f + "\n" for f in state["config_files"].get(project, [])))
     finish(0, "".join(d + "\n" for d in state["projects"].get(project, [])))
 if args == ["volume", "ls", "-q"]:
     finish(0, "".join(v + "\n" for v in state["volumes"]))
@@ -149,11 +158,21 @@ if args == ["compose", "build"]:
         finish(1)
     state["built"] = True
     finish()
+if args == ["compose", "pull", "shijhon"]:
+    if state["pull_fails"]:
+        sys.stderr.write("manifest unknown\n")
+        finish(1)
+    state["built"] = True  # the image is there: pulled
+    finish()
 if args == ["compose", "up", "-d"]:
     state["shijhon"] = state["built"]
     finish(0 if state["built"] else 1)
 if args[:4] == ["compose", "exec", "-T", "shijhon"]:
-    finish(0 if state["shijhon"] else 1)
+    if not state["shijhon"]:
+        finish(1)
+    assert args[4:] == ["shijhon", "--config", "/config/shijhon.toml", "check", "--wait",
+                        args[-1]] and int(args[-1]) > 0  # fmt: skip
+    finish(*state["check"])  # shijhon check: its status and its report
 if args[:4] == ["compose", "exec", "-T", "navidrome"] and not reads_input:
     finish(0 if state["navidrome"] else 1)  # the readiness check
 if reads_input:
@@ -162,6 +181,11 @@ if reads_input:
         key, value = re.fullmatch(r'(\w+) = "(.*)"', line).groups()
         config.setdefault(key, []).append(unquoted(value))
     path = config["url"][0].removeprefix("http://127.0.0.1:4533")
+    # Navidrome under a BaseURL: anything else is redirected to its web interface.
+    base = state.get("nd_base", "")
+    if not path.startswith(base + "/"):
+        finish(0, "\n302")
+    path = path[len(base):]
     body = json.loads(config["data"][0]) if "data" in config else None
     token = next((h.split("Bearer ", 1)[1] for h in config.get("header", []) if "Bearer" in h), "")
     users = state["users"]
@@ -194,6 +218,9 @@ finish(64)
 """
 
 
+EXEC_SHIJHON = ["compose", "exec", "-T", "shijhon"]
+
+
 class Setup:
     """A checkout with the script, a stand-in Docker and a music folder."""
 
@@ -201,7 +228,7 @@ class Setup:
         self.root = tmp_path / "check out"  # a space: every path is quoted
         (self.root / "packaging").mkdir(parents=True)
         shutil.copy(REPO / "setup.sh", self.root / "setup.sh")
-        for name in ("compose.yaml", "shijhon.example.toml"):
+        for name in ("compose.yaml", "compose.build.yaml", "shijhon.example.toml"):
             shutil.copy(REPO / "packaging" / name, self.root / "packaging" / name)
         self.packaging = self.root / "packaging"
         self.music = tmp_path / "my music"
@@ -219,24 +246,37 @@ class Setup:
             daemon=True,
             system="Ubuntu 24.04 LTS",
             projects={},
+            config_files={},
             volumes=[],
             navidrome_fails=False,
             raced=False,
             navidrome=False,
             built=False,
             shijhon=False,
+            check=[0, "Ready: apps can use the library.\n"],
             build_fails=False,
+            pull_fails=False,
             users={},
             networks={},
             network_fails=False,
             routes=[],
+            # This machine as the script finds its address on the network: its kernel, the
+            # default route's interface and address (none, unless a test gives one: the
+            # port checks would try to reach it), and under WSL Windows' answers.
+            kernel=platform.system(),
+            interface=None,
+            lan=None,
+            windows_lan=None,
+            wsl_mode="nat",
             running={"reachable": True, "users": {}, "admins": []},
             compose_version="v2.38.2",
         )
         # This machine's routes, as the script reads them, are the state's.
         routes = (
             "import json, os, sys\n"
-            "routes = json.load(open(os.environ['STUB_STATE']))['routes']\n"
+            "state = json.load(open(os.environ['STUB_STATE']))\n"
+            "routes, lan = state['routes'], state['lan']\n"
+            "interface = state['interface'] or 'eth0'\n"
             "if sys.argv[1:] == ['-rn', '-f', 'inet']:\n"
             "    print('Routing tables\\n\\nInternet:')\n"
             "    print('Destination        Gateway            Flags  Netif Expire')\n"
@@ -245,11 +285,36 @@ class Setup:
             "elif sys.argv[1:] == ['-4', 'route', 'show', 'table', 'all']:\n"
             "    print('default via 192.0.2.1 dev eth0')\n"
             "    for route in routes: print(route + ' dev eth0 scope link')\n"
+            "elif sys.argv[1:] == ['-4', 'route', 'get', '1.1.1.1'] and lan:\n"
+            "    print(f'1.1.1.1 via 192.0.2.1 dev {interface} src {lan} uid 1000')\n"
+            "else:\n"
+            "    sys.exit(1)\n"
+        )
+        # And the tools that tell this machine's address on the network.
+        lan = (
+            "import json, os, sys\n"
+            "state = json.load(open(os.environ['STUB_STATE']))\n"
+            "lan = state['lan']\n"
+            "interface = state['interface'] or ('en0' if state['kernel'] == 'Darwin' else 'eth0')\n"
+            "tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]\n"
+            "if tool == 'uname':\n"
+            "    print(state['kernel'])\n"
+            "elif tool == 'route' and args == ['-n', 'get', 'default'] and lan:\n"
+            "    print(f'   route to: default\\ndestination: default\\n  interface: {interface}')\n"
+            "elif tool == 'ipconfig' and args == ['getifaddr', interface] and lan:\n"
+            "    print(lan)\n"
+            "elif tool == 'powershell.exe' and state['windows_lan']:\n"
+            "    sys.stdout.write(state['windows_lan'] + '\\r\\n')\n"
+            "elif tool == 'wslinfo' and args == ['--networking-mode']:\n"
+            "    print(state['wsl_mode'])\n"
             "else:\n"
             "    sys.exit(1)\n"
         )
         for tool in ("netstat", "ip"):
             (self.bin / tool).write_text(f"#!{sys.executable}\n{routes}")
+            (self.bin / tool).chmod(0o755)
+        for tool in ("uname", "route", "ipconfig", "powershell.exe", "wslinfo"):
+            (self.bin / tool).write_text(f"#!{sys.executable}\n{lan}")
             (self.bin / tool).chmod(0o755)
         self.password_file = tmp_path / "own-password"
         self.password_file.write_text(OWN_PASSWORD + "\n")
@@ -302,6 +367,15 @@ class Setup:
             self.packaging / "config" / "navidrome-password",
         ]
         return {str(f): (f.read_bytes(), f.stat().st_mtime_ns) for f in files if f.exists()}
+
+
+def image_steps(setup: Setup, start: int = 0) -> list[list[str]]:
+    """The calls that pulled or built Shijhon's image, from call ``start`` on."""
+    return [
+        c["args"]
+        for c in setup.state["calls"][start:]
+        if c["args"][:2] in (["compose", "build"], ["compose", "pull"])
+    ]
 
 
 def free_port() -> int:
@@ -363,13 +437,21 @@ def test_a_run_without_questions_sets_everything_up(setup: Setup, shell: str) ->
     assert OWN_PASSWORD not in done.stdout and service_password not in done.stdout
 
     assert "Shijhon is running" in done.stdout
-    assert f"http://127.0.0.1:{setup.port}" in done.stdout
-    assert f"http://127.0.0.1:{setup.port}/shijhon/" in done.stdout
-    assert "from your network" in done.stdout and "not encrypted" in done.stdout
+    # A release's checkout pulls the image published for it, and builds nothing.
+    assert image_steps(setup) == [["compose", "pull", "shijhon"]]
+    assert f"Pulling Shijhon's image, release {VERSION} ..." in done.stdout
+    assert f"Apps on this machine    http://127.0.0.1:{setup.port}\n" in done.stdout
+    assert f"The dashboard           http://127.0.0.1:{setup.port}/shijhon/\n" in done.stdout
+    assert SUBSONIC in done.stdout and "not encrypted" in done.stdout
     assert 'The databases are in Docker volumes. Backups: docs/deployment.md, "Backups".' in (
         done.stdout
     )
     assert "Warning" not in done.stdout
+    # The last step: the Add-ons page's own button chooses the catalog.
+    assert done.stdout.endswith(
+        "Next: add add-ons on the dashboard's Add-ons page, then press Use its catalog there on\n"
+        "the one whose catalog you want (docs/add-ons.md, docs/catalogs.md).\n"
+    )
 
 
 def test_a_second_run_asks_nothing_and_overwrites_nothing(setup: Setup) -> None:
@@ -510,10 +592,11 @@ def test_without_a_terminal_a_missing_answer_stops_the_run(setup: Setup) -> None
 
 
 def test_a_run_that_stopped_halfway_says_what_is_done_and_goes_on(setup: Setup) -> None:
-    setup.set_state(build_fails=True)
+    setup.set_state(pull_fails=True)
     stopped = setup.run(*setup.answers())
     assert stopped.returncode == 1
-    assert "Shijhon's image could not be built" in stopped.stderr
+    assert "Shijhon's image could not be pulled" in stopped.stderr
+    assert "run ./setup.sh --build" in stopped.stderr
     assert "The setup did not finish. Done so far:" in stopped.stderr
     for step in (
         "packaging/.env written",
@@ -528,7 +611,7 @@ def test_a_run_that_stopped_halfway_says_what_is_done_and_goes_on(setup: Setup) 
     before = setup.written()
     users = setup.state["users"]
 
-    setup.set_state(build_fails=False)
+    setup.set_state(pull_fails=False)
     again = setup.run()
     assert again.returncode == 0, again.stderr
     assert "Shijhon is running" in again.stdout
@@ -695,6 +778,7 @@ def test_an_installation_with_data_folders_keeps_them(setup: Setup, tmp_path: Pa
         assert "Warning" not in done.stdout
     assert sorted(p.name for p in setup.packaging.iterdir()) == [
         ".env",
+        "compose.build.yaml",
         "compose.yaml",
         "config",
         "shijhon.example.toml",
@@ -833,7 +917,7 @@ def test_trusted_proxies_with_the_port_open_stop_a_run(setup: Setup) -> None:
         env.write("SHIJHON_BIND=127.0.0.1\n")
     done = setup.run()
     assert done.returncode == 0, done.stderr
-    assert "from your network" not in done.stdout and "not encrypted" not in done.stdout
+    assert "your network" not in done.stdout and "not encrypted" not in done.stdout
     assert f"http://127.0.0.1:{setup.port}/shijhon/" in done.stdout
 
 
@@ -879,9 +963,333 @@ def test_no_command_is_given_a_secret_as_an_argument_or_in_its_environment(
 
 
 def test_adapters_go_into_the_env_file(setup: Setup) -> None:
+    """Adapters are installed into an image built here: the build file joins COMPOSE_FILE."""
     spec = "example @ https://example.invalid/a.tar.gz#sha256=0 other==1.0"
-    assert setup.run(*setup.answers(), "--adapters", spec).returncode == 0
-    assert f"SHIJHON_ADAPTERS='{spec}'" in (setup.packaging / ".env").read_text().splitlines()
+    done = setup.run(*setup.answers(), "--adapters", spec)
+    assert done.returncode == 0, done.stderr
+    env = (setup.packaging / ".env").read_text().splitlines()
+    assert f"SHIJHON_ADAPTERS='{spec}'" in env
+    assert "COMPOSE_FILE='compose.yaml:compose.build.yaml'" in env
+    assert image_steps(setup) == [["compose", "build"]]
+    assert "Building Shijhon's image from this checkout with the catalog adapters" in done.stdout
+
+    # A later run builds again, and pulls nothing.
+    calls = len(setup.state["calls"])
+    assert setup.run().returncode == 0
+    assert image_steps(setup, calls) == [["compose", "build"]]
+
+
+def test_a_failed_build_says_so(setup: Setup) -> None:
+    setup.set_state(build_fails=True)
+    stopped = setup.run(*setup.answers(), "--build")
+    assert stopped.returncode == 1
+    assert "Shijhon's image could not be built" in stopped.stderr
+    assert "COMPOSE_FILE='compose.yaml:compose.build.yaml'" in (
+        (setup.packaging / ".env").read_text().splitlines()
+    )
+
+
+# --- the image: pulled for a release, built for a development checkout ---------------------
+
+
+def git(setup: Setup, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(setup.root), *args],
+        check=True,
+        capture_output=True,
+        env={
+            **setup.env(),
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+        },
+    )
+
+
+def committed(setup: Setup, tag: str | None) -> None:
+    """The checkout as a Git repository with one commit, tagged ``tag``."""
+    (setup.root / "src").mkdir()
+    (setup.root / "src" / "module.py").write_text("x = 1\n")
+    (setup.root / ".gitignore").write_text("packaging/.env\npackaging/config/\n")
+    git(setup, "init", "-q")
+    git(setup, "add", "-A")
+    git(setup, "commit", "-q", "-m", "a commit")
+    if tag:
+        git(setup, "tag", tag)
+
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+
+
+@needs_git
+@pytest.mark.parametrize(
+    ("tag", "change", "built"),
+    [
+        (f"v{VERSION}", None, False),  # the release's tag
+        (None, None, True),  # a commit of the default branch
+        ("v0.0.1", None, True),  # another release's tag
+        (f"v{VERSION}", "src/module.py", True),  # the release, changed
+        (f"v{VERSION}", "src/new.py", True),  # the release, with a file added
+        (f"v{VERSION}", "packaging/notes.txt", False),  # changed outside the image
+    ],
+)
+def test_a_checkout_that_is_not_the_release_builds_its_image(
+    setup: Setup, tag: str | None, change: str | None, built: bool
+) -> None:
+    committed(setup, tag)
+    if change:
+        (setup.root / change).write_text("changed\n")
+    done = setup.run(*setup.answers())
+    assert done.returncode == 0, done.stderr
+    env = (setup.packaging / ".env").read_text().splitlines()
+    if built:
+        assert image_steps(setup) == [["compose", "build"]]
+        assert "COMPOSE_FILE='compose.yaml:compose.build.yaml'" in env
+        assert f"which is not release {VERSION} as tagged" in done.stdout
+    else:
+        assert image_steps(setup) == [["compose", "pull", "shijhon"]]
+        assert not any(line.startswith("COMPOSE_FILE") for line in env)
+
+
+@needs_git
+def test_a_rerun_in_a_development_checkout_asks_for_a_build(setup: Setup) -> None:
+    """An installation that pulls, in a checkout moved off its release's tag: the run stops
+    before anything is changed, and --build switches it to a build."""
+    committed(setup, f"v{VERSION}")
+    assert setup.run(*setup.answers()).returncode == 0
+    (setup.root / "src" / "module.py").write_text("x = 2\n")
+    before = setup.written()
+
+    stopped = setup.run()
+    assert stopped.returncode == 1
+    assert f"this checkout is not release {VERSION} as tagged" in stopped.stderr
+    assert "./setup.sh --build" in stopped.stderr
+    assert setup.written() == before
+
+    calls = len(setup.state["calls"])
+    switched = setup.run("--build")
+    assert switched.returncode == 0, switched.stderr
+    assert image_steps(setup, calls) == [["compose", "build"]]
+    env = (setup.packaging / ".env").read_text().splitlines()
+    assert env[-1] == "COMPOSE_FILE='compose.yaml:compose.build.yaml'"
+
+    calls = len(setup.state["calls"])
+    again = setup.run()
+    assert again.returncode == 0, again.stderr
+    assert image_steps(setup, calls) == [["compose", "build"]]
+    assert (setup.packaging / ".env").read_text().splitlines() == env
+
+
+def test_adapters_in_an_env_without_the_build_file_stop_the_run(setup: Setup) -> None:
+    """An installation from before images were published, with adapters: pulling would
+    leave them out."""
+    assert setup.run(*setup.answers()).returncode == 0
+    with (setup.packaging / ".env").open("a") as env:
+        env.write("SHIJHON_ADAPTERS='example==1.0'\n")
+    stopped = setup.run()
+    assert stopped.returncode == 1
+    assert "packaging/.env names catalog adapters" in stopped.stderr
+    assert "./setup.sh --build" in stopped.stderr
+
+    switched = setup.run("--build")
+    assert switched.returncode == 0, switched.stderr
+    assert (setup.packaging / ".env").read_text().splitlines()[-1] == (
+        "COMPOSE_FILE='compose.yaml:compose.build.yaml'"
+    )
+
+
+def test_build_with_a_running_navidrome_keeps_its_compose_file(setup: Setup) -> None:
+    a_running_navidrome(setup)
+    done = setup.run(*running_answers(setup, "--build"))
+    assert done.returncode == 0, done.stderr
+    assert (
+        "COMPOSE_FILE='compose.yaml:compose.existing-navidrome.yaml:compose.build.yaml'"
+        in (setup.packaging / ".env").read_text().splitlines()
+    )
+
+
+def its_containers(setup: Setup, *files: str) -> None:
+    """The installation's containers, started with these Compose files (by Compose's labels:
+    absolute paths, separated by commas)."""
+    packaging = str(setup.packaging.resolve())
+    setup.set_state(
+        projects={"shijhon": [packaging]},
+        config_files={"shijhon": [",".join(f"{packaging}/{f}" for f in files)]},
+    )
+
+
+def test_containers_of_the_default_file_add_no_compose_file(setup: Setup) -> None:
+    assert setup.run(*setup.answers()).returncode == 0
+    its_containers(setup, "compose.yaml")
+    before = setup.written()
+    again = setup.run()
+    assert again.returncode == 0, again.stderr
+    assert setup.written() == before
+
+    # --build then names the two files, by name.
+    built = setup.run("--build")
+    assert built.returncode == 0, built.stderr
+    assert (setup.packaging / ".env").read_text().splitlines()[-1] == (
+        "COMPOSE_FILE='compose.yaml:compose.build.yaml'"
+    )
+
+
+def test_containers_started_with_another_file_keep_it_by_name(setup: Setup) -> None:
+    assert setup.run(*setup.answers()).returncode == 0
+    its_containers(setup, "compose.yaml", "compose.imports.yaml")
+    again = setup.run()
+    assert again.returncode == 0, again.stderr
+    env = (setup.packaging / ".env").read_text().splitlines()
+    assert env[-1] == "COMPOSE_FILE='compose.yaml:compose.imports.yaml'"
+
+
+def test_build_keeps_the_files_of_the_containers(setup: Setup) -> None:
+    assert setup.run(*setup.answers()).returncode == 0
+    its_containers(setup, "compose.yaml", "compose.imports.yaml")
+    built = setup.run("--build")
+    assert built.returncode == 0, built.stderr
+    env = (setup.packaging / ".env").read_text().splitlines()
+    assert env[-1] == "COMPOSE_FILE='compose.yaml:compose.imports.yaml:compose.build.yaml'"
+    assert sum(line.startswith("COMPOSE_FILE") for line in env) == 1
+    assert image_steps(setup)[-1] == ["compose", "build"]
+
+
+def test_a_shell_compose_file_is_not_changed_by_build(setup: Setup) -> None:
+    assert setup.run(*setup.answers()).returncode == 0
+    stopped = setup.run("--build", more={"COMPOSE_FILE": "compose.yaml"})
+    assert stopped.returncode == 1
+    assert "COMPOSE_FILE is set in this shell" in stopped.stderr
+
+
+# --- the last lines: where apps connect ----------------------------------------------------
+
+
+def test_what_is_not_ready_yet_is_said_with_its_steps(setup: Setup) -> None:
+    """The last step is Shijhon's own readiness check: when apps cannot use the library yet,
+    its report says what and what to do, the setup still ends well, and says how to check
+    again."""
+    report = (
+        "Not ready: apps cannot use the library yet.\n\n"
+        "  Library    Preparing. Shijhon is reading the library for the first time.\n"
+        "             Next: Wait a few minutes. A large library takes longer.\n"
+    )
+    setup.set_state(check=[3, report])
+    done = setup.run(*setup.answers())
+    assert done.returncode == 0, done.stderr
+    assert "Shijhon is running.\n\n" + report + "\n" in done.stdout
+    assert done.stdout.endswith(
+        "Once the steps above are done, check again in packaging/:\n"
+        "  docker compose exec shijhon shijhon check\n"
+    )
+    checks = [c["args"] for c in setup.state["calls"] if c["args"][:4] == EXEC_SHIJHON]
+    assert len(checks) == 1  # (it waited itself: --wait)
+
+
+def test_a_check_that_cannot_run_is_said_at_once(setup: Setup) -> None:
+    """An image without ``shijhon check``, or a configuration error: its own message, not
+    two minutes of waiting and a blame on the connection (review should-fix 4)."""
+    setup.set_state(check=[2, "shijhon: argument command: invalid choice: 'check'\n"])
+    done = setup.run(*setup.answers())
+    assert done.returncode == 1
+    assert "Shijhon's check could not run: shijhon: argument command: invalid choice" in (
+        done.stderr
+    )
+    checks = [c["args"] for c in setup.state["calls"] if c["args"][:4] == EXEC_SHIJHON]
+    assert len(checks) == 1
+
+
+def test_a_ready_shijhon_gives_no_steps_to_check_again(setup: Setup) -> None:
+    done = setup.run(*setup.answers())
+    assert done.returncode == 0, done.stderr
+    assert "Shijhon is running.\n\nReady: apps can use the library.\n\n" in done.stdout
+    assert "check again" not in done.stdout
+
+
+@pytest.mark.parametrize("kernel", ["Linux", "Darwin"])
+def test_the_last_lines_give_the_address_on_the_network(setup: Setup, kernel: str) -> None:
+    """Apps on other devices and the dashboard use this machine's address on the network,
+    and one sentence says how to add the server in an app."""
+    setup.set_state(kernel=kernel, lan="192.168.1.20")
+    done = setup.run(*setup.answers())
+    assert done.returncode == 0, done.stderr
+    port = setup.port
+    assert (
+        "Shijhon is running.\n\n"
+        "Ready: apps can use the library.\n\n"
+        f"  Apps on your network    http://192.168.1.20:{port}\n"
+        f"  Apps on this machine    http://127.0.0.1:{port}\n"
+        f"  The dashboard           http://192.168.1.20:{port}/shijhon/\n\n"
+        f"{SUBSONIC}\n\n"
+    ) in done.stdout
+    assert "in place of 127.0.0.1" not in done.stdout
+
+
+@pytest.mark.parametrize(
+    ("system", "mode"), [("Docker Desktop", "nat"), ("Ubuntu 24.04 LTS", "mirrored")]
+)
+def test_under_wsl_the_address_is_windows(setup: Setup, system: str, mode: str) -> None:
+    """Docker Desktop, or WSL's mirrored networking, publishes the port on Windows: its
+    address is the one other devices use, not WSL's own."""
+    setup.set_state(
+        kernel="Linux", lan="172.22.100.5", windows_lan="192.168.1.30", system=system, wsl_mode=mode
+    )
+    done = setup.run(*setup.answers(), more={"WSL_DISTRO_NAME": "Ubuntu"})
+    assert done.returncode == 0, done.stderr
+    assert f"  Apps on your network    http://192.168.1.30:{setup.port}\n" in done.stdout
+    assert f"  The dashboard           http://192.168.1.30:{setup.port}/shijhon/\n" in done.stdout
+    assert "172.22.100.5" not in done.stdout
+
+
+@pytest.mark.parametrize(
+    ("kernel", "interface", "lan", "system", "hints"),
+    [
+        ("Linux", "tun0", "10.8.0.2", "Ubuntu 24.04 LTS", ["The command ip -4 addr shows it"]),
+        ("Linux", "eth0", "203.0.113.7", "Ubuntu 24.04 LTS", ["The command ip -4 addr shows it"]),
+        ("Linux", None, None, "Ubuntu 24.04 LTS", ["The command ip -4 addr shows it"]),
+        ("Darwin", "utun3", "10.8.0.2", "Docker Desktop", ["System Settings shows it"]),
+        ("Darwin", None, None, "Docker Desktop", ["System Settings shows it"]),
+        ("WSL", "eth0", "172.22.100.5", "Docker Desktop", ["Windows shows it in Settings"]),
+        (
+            "WSL",
+            "eth0",
+            "172.22.100.5",
+            "Ubuntu 24.04 LTS",
+            ["Windows shows it in Settings", "only with WSL's mirrored networking"],
+        ),
+    ],
+)
+def test_without_a_network_address_it_says_where_to_find_it(
+    setup: Setup,
+    kernel: str,
+    interface: str | None,
+    lan: str | None,
+    system: str,
+    hints: list[str],
+) -> None:
+    """A VPN's address, a public one, WSL's own or none at all is never printed as the one
+    apps use: the lines give this machine's own address and say where to find the other."""
+    more = {"WSL_DISTRO_NAME": "Ubuntu"} if kernel == "WSL" else {}
+    setup.set_state(
+        kernel="Linux" if kernel == "WSL" else kernel, interface=interface, lan=lan, system=system
+    )
+    done = setup.run(*setup.answers(), more=more)
+    assert done.returncode == 0, done.stderr
+    port = setup.port
+    assert (
+        f"  Apps on this machine    http://127.0.0.1:{port}\n"
+        f"  The dashboard           http://127.0.0.1:{port}/shijhon/\n\n"
+        f"{SUBSONIC}\n"
+        "From other devices, use this machine's address on your network in place of 127.0.0.1.\n"
+    ) in done.stdout
+    for hint in hints:
+        assert hint in done.stdout
+    if "only with WSL's mirrored networking" not in hints:
+        assert "mirrored" not in done.stdout
+    assert "your network    http" not in done.stdout
+    assert lan is None or lan not in done.stdout
 
 
 def test_at_a_terminal_it_asks_and_never_shows_the_password(setup: Setup) -> None:
@@ -898,7 +1306,6 @@ def test_at_a_terminal_it_asks_and_never_shows_the_password(setup: Setup) -> Non
         ("A password for it", OWN_PASSWORD),
         ("The password again", OWN_PASSWORD),
         ("The port your apps connect to", str(setup.port)),
-        ("Catalog adapters to install", ""),
         ("The address AI agents connect to", ""),
     ]
     master, slave = pty.openpty()
@@ -938,6 +1345,7 @@ def test_at_a_terminal_it_asks_and_never_shows_the_password(setup: Setup) -> Non
         process.kill()
         os.close(master)
     assert b"there is no folder" in seen and b"The two differ." in seen
+    assert b"adapter" not in seen.lower()  # the legacy catalog adapters: an option, never asked
     assert OWN_PASSWORD.encode() not in seen and b"something else" not in seen
     assert setup.state["users"]["yourname"] == OWN_PASSWORD
     assert f"SHIJHON_PORT={setup.port}" in (setup.packaging / ".env").read_text()
@@ -1007,7 +1415,7 @@ def test_the_agent_address_goes_into_the_new_configuration(setup: Setup, shell: 
     config = (setup.packaging / "config" / "shijhon.toml").read_text()
     example = (REPO / "packaging" / "shijhon.example.toml").read_text()
     assert config.startswith(example)  # the example, then the agent address
-    assert "AI agents (MCP)      https://music.example.com/shijhon/mcp" in done.stdout
+    assert "AI agents (MCP)         https://music.example.com/shijhon/mcp" in done.stdout
     assert "unencrypted on your network" not in done.stdout
 
 
@@ -1156,7 +1564,7 @@ def test_a_rerun_with_the_configured_agent_address_goes_on_quietly(setup: Setup)
     again = setup.run("--agent-url", url + "/")
     assert again.returncode == 0, again.stderr
     assert "kept as it is, with" not in again.stdout
-    assert f"AI agents (MCP)      {url}/shijhon/mcp" in again.stdout
+    assert f"AI agents (MCP)         {url}/shijhon/mcp" in again.stdout
     assert setup.written() == before
 
 
@@ -1232,7 +1640,6 @@ def test_at_a_terminal_a_home_network_address_is_asked_about_first(setup: Setup)
             ("A password for it", OWN_PASSWORD),
             ("The password again", OWN_PASSWORD),
             ("The port your apps connect to", str(setup.port)),
-            ("Catalog adapters to install", ""),
             ("The address AI agents connect to", "http://8.8.8.8:4533"),
             ("The address AI agents connect to", "http://192.168.1.20:4533"),
             ("Use it all the same?", "no"),
@@ -1517,10 +1924,13 @@ def test_a_network_just_made_has_no_navidrome_yet(setup: Setup) -> None:
     ("url", "message"),
     [
         ("navidrome:4533", "starts with http:// or https://"),
-        ("http://navidrome:4533/music", "no path"),
-        ("http://navi drome:4533", "no path"),
-        ("http://navidrome:99999", "no path"),
-        ('http://na"vidrome', "no path"),
+        ("http://navidrome:4533/mu sic", "its parts hold letters"),
+        ("http://navidrome:4533/music//x", "its parts hold letters"),
+        ("http://navidrome:4533/../x", "its parts hold letters"),
+        ("http://navidrome:4533/m%75sic", "its parts hold letters"),
+        ("http://navi drome:4533", "a host and a port"),
+        ("http://navidrome:99999", "a host and a port"),
+        ('http://na"vidrome', "a host and a port"),
         ("http://localhost:4533", "is the container itself"),
         ("http://127.0.0.1:4533", "is the container itself"),
         ("http://[::1]:4533", "IPv4 addresses only"),
@@ -1547,6 +1957,8 @@ def test_a_navidrome_address_that_cannot_work_is_refused_first(
         "https://192.168.1.20",
         "http://my_navidrome_1:4533",
         "http://NAVIDROME:4533",
+        "http://navidrome:4533/music",  # its BaseURL
+        "https://192.168.1.20/a/b-c_d",
     ],
 )
 def test_navidrome_addresses_that_are_taken(setup: Setup, url: str) -> None:
@@ -1666,7 +2078,6 @@ def test_at_a_terminal_the_running_navidrome_is_asked_for(setup: Setup) -> None:
         reply("Your Navidrome's data folder, or its Docker volume", "nowhere_volume")
         reply("Your Navidrome's data folder, or its Docker volume", "navidrome_data")
         reply("The port your apps connect to", str(setup.port))
-        reply("To install one anyway", "")  # (the adapter question follows the example)
         reply("The address AI agents connect to", "")
         read_until("Try again? (yes/no)")
         setup.set_state(running={**setup.state["running"], "reachable": True})
@@ -1782,7 +2193,6 @@ def test_at_a_terminal_a_new_network_waits_for_the_navidrome(setup: Setup) -> No
             ("Its password (not shown)", OWN_PASSWORD),
             ("Your Navidrome's data folder, or its Docker volume", ""),
             ("The port your apps connect to", str(setup.port)),
-            ("Catalog adapters to install", ""),
             ("The address AI agents connect to", ""),
             ("Press Enter once your Navidrome has joined shijhon-navidrome", ""),
         ],
@@ -1802,3 +2212,41 @@ def test_the_script_is_clean_under_shellcheck() -> None:
         [shellcheck, "-s", "sh", str(REPO / "setup.sh")], capture_output=True, text=True
     )
     assert checked.returncode == 0, checked.stdout
+
+
+def test_a_path_prefix_set_as_documented_is_used_by_a_second_run(setup: Setup) -> None:
+    """After the first run, the owner puts Shijhon and Compose's Navidrome under /music
+    (docs/deployment.md, "Under a path of your address"): a second run reaches Navidrome
+    under its BaseURL, keeps the accounts, checks Shijhon under its prefix and gives the
+    addresses with it."""
+    assert setup.run(*setup.answers()).returncode == 0
+    env = setup.packaging / ".env"
+    env.write_text(env.read_text() + "SHIJHON_PATH_PREFIX='/music'\n")
+    config = setup.packaging / "config" / "shijhon.toml"
+    text = config.read_text()
+    assert text.count("\n[server]\n") == 1
+    config.write_text(text.replace("\n[server]\n", '\n[server]\npath_prefix = "/music"\n'))
+    setup.set_state(nd_base="/music")
+    users = dict(setup.state["users"])
+    calls = len(setup.state["calls"])
+    again = setup.run()
+    assert again.returncode == 0, again.stderr
+    assert "Navidrome has its accounts: kept." in again.stdout
+    assert setup.state["users"] == users
+    asked = [c["stdin"] for c in setup.state["calls"][calls:] if "url = " in c["stdin"]]
+    assert asked and all('url = "http://127.0.0.1:4533/music/' in c for c in asked)
+    # The last step is shijhon check, which asks the health answer at the configuration's
+    # address - with its path prefix (health.probe_url, tests/unit/test_path_prefix.py).
+    checks = [c["args"] for c in setup.state["calls"][calls:] if "check" in c["args"]]
+    assert checks and all("/config/shijhon.toml" in c for c in checks)
+    assert f"Apps on this machine    http://127.0.0.1:{setup.port}/music\n" in again.stdout
+    assert f"The dashboard           http://127.0.0.1:{setup.port}/music/shijhon/\n" in again.stdout
+
+
+def test_an_unreadable_navidrome_path_is_said(setup: Setup) -> None:
+    assert setup.run(*setup.answers()).returncode == 0
+    env = setup.packaging / ".env"
+    env.write_text(env.read_text() + 'SHIJHON_PATH_PREFIX="/music"\n')
+    stopped = setup.run()
+    assert stopped.returncode == 1
+    assert "SHIJHON_PATH_PREFIX in packaging/.env cannot be read" in stopped.stderr

@@ -1,6 +1,6 @@
 """Refresh from the current catalog: the track list of a release in the library - one
 that filled an owned album, or a committed catalog album - read again and applied. The
-library pass does it for every added release from time to time (``fill.track_lists``),
+background check does it for every added release from time to time (``fill.track_lists``),
 in the service's narrow mode (``narrow``: tracks added and lengths corrected, nothing
 else); as an action on one album (``Services.refresh``) no page or command offers it yet.
 
@@ -17,8 +17,10 @@ The release is read again, without caches, and, under the release's lock:
 - ``narrow``: no song moves and no tag but the length changes - a silent placeholder
   whose length the catalog corrected gets silence of that length under its own tags
   (its title, credits, ISRC, explicit mark, disc and number stay, and so does the
-  recording that plays for it), a song the catalog lists differently in another way is
-  counted and left as it is, and a new track is added only where no song of the album is;
+  recording that plays for it) while it has no audio yet (checked again under the
+  song's lock: audio saved meanwhile keeps its length), a song the catalog lists
+  differently in another way is counted and left as it is, and a new track is added only
+  where no song of the album is;
 - a new track is left out when the album has a song the release does not know (a file
   the owner added since) with its title: it may be that track;
 - a new track is also left out when it is, or may be, a recording the release already
@@ -67,6 +69,10 @@ from shijhon.store import Store
 log = logging.getLogger(__name__)
 
 Position = tuple[int, int]
+# A narrow reading's refusal when a song of the album's own that the added songs were
+# matched with is gone from it - looked at again under the release's lock, after the
+# catalog answered (the caller lists the album under Needs a look).
+OWN_SONG_GONE = "a song of the album's own that the added songs were matched with is gone"
 
 
 @dataclass(frozen=True)
@@ -98,8 +104,8 @@ class Refreshed:
     skipped: list[str] = field(default_factory=list)  # what was left out, and why
     refused: str | None = None  # why nothing was done
     retry: bool = False  # refused for now only (the library may not be written, a stop's rest)
+    own_song_gone: bool = False  # refused: a linked song of the album's own is gone from it
     failed: int = 0  # writes that did not go through (of the skipped): tried again
-    planned: bool = False  # nothing written: ``added`` and ``updated`` are what would be
 
     def __str__(self) -> str:
         if self.refused:
@@ -168,29 +174,18 @@ class Refresh:
         fresh: CatalogRelease,
         *,
         narrow: bool = False,
-        write: bool = True,
         back_unchanged: bool = True,
     ) -> Refreshed:
         """Apply the release as it was just read (``fresh``) to its album. ``narrow``:
-        only tracks added and lengths corrected (module docstring). ``write`` off: nothing
-        is written, the result says what would be added and corrected (``planned``).
-        ``back_unchanged`` off: the owner's recordings on other albums are looked for (a
-        search of Navidrome a placeholder) only when a track was added or corrected."""
+        only tracks added and lengths corrected (module docstring). ``back_unchanged`` off:
+        the owner's recordings on other albums are looked for (a search of Navidrome a
+        placeholder) only when a track was added or corrected."""
         result = Refreshed(ref_text)
         async with self.engine.lock_for(ref_text):
-            if write:
-                try:  # placeholders a stop left half written go first: not its songs
-                    await self.engine.settle(ref_text)
-                except MaterializeError as exc:
-                    result.refused, result.retry = exc.reason, True
-                    return result
-            elif (
-                await self.store.fetchone(
-                    "SELECT 1 FROM pending_placeholders WHERE release_ref = ?", [ref_text]
-                )
-                is not None
-            ):
-                result.refused, result.retry = "an earlier write of it is not finished", True
+            try:  # placeholders a stop left half written go first: not its songs
+                await self.engine.settle(ref_text)
+            except MaterializeError as exc:
+                result.refused, result.retry = exc.reason, True
                 return result
             stored = await self.store.fetchone(
                 "SELECT data, removing_at FROM releases WHERE ref = ?", [ref_text]
@@ -201,16 +196,20 @@ class Refresh:
             if stored["removing_at"] is not None:
                 result.refused, result.retry = "it is being taken out of the library", True
                 return result
+            # ``narrow``: the album as it is now - after the catalog answered, under the
+            # release's lock -, for the plan too. A song of its own that the added songs
+            # were matched with is gone from it: nothing is written (the caller lists the
+            # album under Needs a look, under its own locks once this one is let go).
+            album = await self.navidrome.songs_of_album(album_id) if narrow else None
+            if album is not None and await self._own_song_gone(ref_text, album):
+                result.refused, result.own_song_gone = OWN_SONG_GONE, True
+                return result
             if (why := await self._unfit(album_id, ref_text, fresh, narrow)) is not None:
                 result.refused = why
                 return result
             new, retag, lengths = await self._plan(
-                album_id, ref_text, fresh, result, stored["data"], narrow
+                album_id, ref_text, fresh, result, stored["data"], narrow, album
             )
-            if not write:
-                result.added, result.planned = len(new), True
-                result.updated = len(lengths) if narrow else len(retag)
-                return result
             for song_id, title, duration_ms in lengths:  # (``narrow``: nothing else changes)
                 try:
                     if await self.engine.correct_length(song_id, duration_ms):
@@ -500,6 +499,16 @@ class Refresh:
                 )
         return None
 
+    async def _own_song_gone(self, ref_text: str, album: list[dict[str, Any]]) -> bool:
+        """Whether a song of the album's own that the release's songs were matched with
+        (its owned links) is not among the album's present songs (``album``)."""
+        rows = await self.store.fetchall(
+            "SELECT song_id FROM track_links WHERE release_ref = ? AND owned = 1", [ref_text]
+        )
+        linked = {str(r["song_id"]) for r in rows}
+        present = {str(s["id"]) for s in album if not s.get("missing")}
+        return not linked <= present
+
     async def _plan(
         self,
         album_id: str,
@@ -508,6 +517,7 @@ class Refresh:
         result: Refreshed,
         data: str = "",
         narrow: bool = False,
+        album: list[dict[str, Any]] | None = None,
     ) -> tuple[
         list[CatalogTrack],
         list[tuple[CatalogTrack, str, tuple[int, int]]],
@@ -516,7 +526,8 @@ class Refresh:
         """(Tracks to add, placeholders to rewrite with their current positions, lengths
         to correct as (song, title, length)): with every position planned at once and no
         lengths apart - or, ``narrow``, with every song where it is and nothing to rewrite
-        but the lengths. ``data``: the release as it was recorded."""
+        but the lengths. ``data``: the release as it was recorded. ``album``: the album's
+        songs as Navidrome listed them under the lock (else asked here)."""
         linked = await self.store.fetchall(
             "SELECT track_ref, song_id FROM track_links WHERE release_ref = ?", [ref_text]
         )
@@ -554,14 +565,16 @@ class Refresh:
                         f"{row['title']}: the catalog lists it differently now (its title,"
                         " artists, ISRC, explicit mark or number); left as it is"
                     )
-                if longer:
+                if longer:  # (no audio yet: checked again under the song's lock)
                     lengths.append((str(row["song_id"]), str(row["title"]), track.duration_ms))
                 movable[str(row["song_id"])] = (track, row)
             elif row["state"] == "placeholder":
                 movable[str(row["song_id"])] = (track, row)
             elif _changed(track, row, fresh):
                 result.skipped.append(f"{track.title}: delivered audio is kept as it is")
-        songs = [s for s in await self.navidrome.songs_of_album(album_id) if not s.get("missing")]
+        if album is None:
+            album = await self.navidrome.songs_of_album(album_id)
+        songs = [s for s in album if not s.get("missing")]
         # Songs of the album the release does not know (files the owner added since): a new
         # track with the title of one may be that song, and is not added beside it.
         own = [str(s.get("title") or "") for s in songs if str(s["id"]) not in known_songs]

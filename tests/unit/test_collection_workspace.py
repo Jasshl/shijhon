@@ -55,6 +55,10 @@ class Access:
         return self.image, self.mime
 
 
+async def signed_in(db):
+    """``Dashboard.still_signed_in``: these sessions are not stored, and stay signed in."""
+
+
 class Dashboard:
     def __init__(self, service, owner="one"):
         self.owner = owner
@@ -65,11 +69,15 @@ class Dashboard:
             undefined=StrictUndefined,
         )
         self.host = SimpleNamespace(try_spawn=lambda work: False)
+        self.path = "/shijhon"  # (at the root: no path prefix)
+
+    def public(self, path):
+        return path
 
     def _personal_page(self, handler, form_reader=None, cache_identity=False):
         async def wrapped(request):
             if request.method == "POST":
-                from shijhon.dashboard.app import Refused
+                from shijhon.dashboard.core import Refused
 
                 try:
                     request.state.form = (
@@ -89,6 +97,7 @@ class Dashboard:
         return HTMLResponse(
             self.env.get_template(name).render(
                 prefix="/shijhon",
+                root="",
                 accent="green",
                 csrf="csrf",
                 user="Listener",
@@ -106,6 +115,9 @@ class Dashboard:
 
     def _see(self, path):
         return RedirectResponse("/shijhon" + path, status_code=303)
+
+    def still_signed_in(self, session):
+        return signed_in
 
 
 @pytest.fixture
@@ -128,19 +140,18 @@ async def test_builtin_picker_grid_and_credential_free_artwork(workspace):
     response = await client.get("/shijhon/collection?view=all")
     assert response.status_code == 200
     text = response.text
-    # All first, marked as the library the apps use, then the other two built-in ones.
+    # One line says what the apps show; Change lists All first, marked as the library the
+    # apps use, then the other two built-in ones, each with Use in my apps.
+    assert "Your apps show <strong>All</strong>." in text
+    assert '<details class="collection-switch" data-smooth>' in text  # folded
     positions = [
-        text.index(label)
-        for label in (
-            ">All · in my apps</option>",
-            ">Original imported library</option>",
-            ">Shijhon library</option>",
-        )
+        text.index(f'<span class="collection-library-name">{label}</span>')
+        for label in ("All", "Original imported library", "Shijhon library")
     ]
     assert positions == sorted(positions)
-    assert "Used in my apps" in text
+    assert text.count("Used in my apps") == 1 and text.count(">Use in my apps</button>") == 2
     assert '<option value="__create">' not in text
-    assert 'class="btn collection-create"' in text
+    assert '<details id="collection-create" data-smooth><summary>Create custom library' in text
     assert "collection-grid" in text and "12 songs" in text
     assert "/collection/artwork/al-a1" in text
     assert all(secret not in text for secret in ("subsonicToken", "subsonicSalt", "Bearer"))
@@ -194,12 +205,9 @@ async def test_custom_creation_and_direct_whole_album_action_do_not_activate(wor
         data={"single_save": "a1", "request_key": "personal-before-custom", "show": "server"},
     )
     await service.tick()
-    browsing = await client.get("/shijhon/collection?scope=song&layout=list")
-    create_link = next(
-        row["href"] for row in links(browsing.text) if row.get("class") == "btn collection-create"
-    )
-    form = await client.get(create_link)
-    assert 'id="collection-custom" class="collection-custom" open' in form.text
+    form = await client.get("/shijhon/collection?scope=song&layout=list&create=1")
+    assert '<details class="collection-switch" data-smooth open>' in form.text
+    assert '<details id="collection-create" data-smooth open>' in form.text
     assert 'placeholder="e.g. Workout" required autofocus' in form.text
     assert 'name="layout" value="list"' in form.text
     assert await service.list_profiles("one") == []
@@ -237,7 +245,11 @@ async def test_custom_creation_and_direct_whole_album_action_do_not_activate(wor
     original = await client.get("/shijhon/collection?profile_id=original&scope=song")
     assert "collection-list" in original.text
     assert "Choose music for this library" in original.text
-    assert "Your apps use <strong>Workout</strong>" in original.text
+    assert "Your apps show <strong>Workout</strong>." in original.text
+    assert "You are looking at Original imported library." in original.text
+    # Looking at another library keeps Change open, with its Use in my apps.
+    assert '<details class="collection-switch" data-smooth open>' in original.text
+    assert 'aria-label="Use Original imported library in my apps"' in original.text
     assert (await service.profile("one"))["selection_id"] == custom
 
 
@@ -932,7 +944,9 @@ async def test_new_personal_default_brings_music_and_every_library_is_editable(
     empty = await client.get("/shijhon/collection")
     assert 'value="saved" selected' in empty.text
     assert "Bring your music" in empty.text
-    assert "Import music" in empty.text and "Browse everything on the server" in empty.text
+    # Music uploads are off by default: the empty library offers the server's music alone.
+    assert "Import music" not in empty.text and "Browse everything on the server" in empty.text
+    assert "Add music from everything on the server." in empty.text
     assert "Browse shared music" not in empty.text
     assert "data-row-select" not in empty.text
     track = await service.store.fetchone(
@@ -1171,12 +1185,16 @@ async def test_pool_survives_drilldown_filters_creation_and_whole_group_actions(
     back = next(row["href"] for row in links(songs.text) if "scope=album" in row.get("href", ""))
     assert dict(parse_qsl(urlsplit(back).query))["pool"] == pool
     assert f"collection-{layout}" in (await client.get(back)).text
-    create = next(
-        row["href"] for row in links(page.text) if row.get("class") == "btn collection-create"
+    creation = page.text[page.text.index("data-create-profile") :]
+    creation = creation[: creation.index("</form>")]
+    assert f'name="pool" value="{pool}"' in creation
+    assert f'value="{custom}" selected' in creation
+    # Each library's link keeps what is being browsed and starts at its first page.
+    library_link = next(
+        row["href"] for row in links(page.text) if "profile_id=shijhon" in row.get("href", "")
     )
-    creation = await client.get(create)
-    assert f'name="pool" value="{pool}"' in creation.text
-    assert f'value="{custom}" selected' in creation.text
+    opened = dict(parse_qsl(urlsplit(library_link).query))
+    assert (opened["pool"], opened["layout"], opened["offset"]) == (pool, layout, "0")
     changed = await client.post(
         "/shijhon/collection",
         data={
@@ -1528,3 +1546,118 @@ async def test_the_page_says_the_library_is_prepared_by_itself_or_what_is_wrong(
             assert "sign-in" not in refreshed.headers["location"]
     finally:
         await store.close()
+
+
+@pytest.mark.parametrize(
+    ("admin", "imports", "problem", "button", "quiet"),
+    [
+        (False, False, "", False, None),
+        (True, False, "", False, "/docs/deployment.md#music-imports"),
+        (True, False, "The folder is unavailable.", False, "/shijhon/collection/import"),
+        (False, True, "", True, None),
+        (True, True, "", True, None),
+    ],
+)
+async def test_import_music_is_offered_only_where_uploads_are_on_or_can_be_turned_on(
+    tmp_path, admin, imports, problem, button, quiet
+):
+    """Music uploads are off by default: the page offers Import music only when they are on,
+    and an administrator, who can turn them on, gets a quiet link to where that is done."""
+    from shijhon.access import Principal
+
+    store = await Store.open(tmp_path / "state.db")
+    service = Collection(store, Access())
+    await Origins(store).initialize_legacy("1")
+    await service.refresh("one", "1")
+    dashboard = Dashboard(service)
+    dashboard.services.music_imports = object() if imports else None
+    dashboard.services.music_imports_problem = problem
+    principal = Principal("one", "Listener", admin, frozenset({1}))
+    original = dashboard._personal_page
+
+    def with_principal(handler, form_reader=None, cache_identity=False):
+        async def handled(request, session):
+            return await handler(request, replace(session, principal=principal))
+
+        return original(handled, form_reader, cache_identity)
+
+    dashboard._personal_page = with_principal
+    app = Starlette(routes=[Mount("/shijhon", routes=Pages(dashboard).routes())])
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test"
+        ) as client:
+            text = (await client.get("/shijhon/collection")).text
+    finally:
+        await store.close()
+    offered = 'class="btn btn-primary" href="/shijhon/collection/import">Import music' in text
+    assert offered is button
+    assert ("bring in your own files" in text) is button
+    offers = [row["href"] for row in links(text) if "data-uploads-off" in row]
+    assert offers == ([] if quiet is None else [offers[0]])
+    assert quiet is None or offers[0].endswith(quiet)
+
+
+@pytest.mark.parametrize(
+    ("used", "limit", "shown"),
+    [
+        (0, 1, False),
+        (1, 1, True),
+        (1, 3, False),
+        (2, 3, True),
+        (3, 3, True),
+        (7, 10, False),
+        (8, 10, True),
+        (39, 50, False),
+        (40, 50, True),
+    ],
+)
+async def test_the_daily_cap_is_mentioned_only_near_or_at_it(used, limit, shown):
+    from shijhon.dashboard.collection import near_cap
+
+    assert near_cap(used, limit) is shown
+
+
+async def test_every_match_is_one_checkbox_that_works_without_javascript(workspace):
+    """Select every match is the only control for every match (no radios repeat it), and
+    without scripting it still sends the whole result set to review."""
+    service, _access, client = workspace
+    page = await client.get("/shijhon/collection?view=all")
+    assert 'type="radio"' not in page.text
+    assert (
+        '<input type="checkbox" name="selection" value="matching" data-select-matching>'
+        " Select every match (1)" in page.text
+    )
+    # Source and Sort sit under More filters, folded while unchanged; Apply is there for
+    # browsers without scripting.
+    folded = '<details class="collection-more-filters" data-smooth><summary>More filters'
+    assert folded in page.text
+    assert "data-apply-filters>Apply</button>" in page.text
+    sorted_page = await client.get("/shijhon/collection?view=all&sort=title")
+    assert '<details class="collection-more-filters" data-smooth open>' in sorted_page.text
+    review = await client.post(
+        "/shijhon/collection",
+        data={
+            "profile_id": "shijhon",
+            "view": "all",
+            "selection": "matching",
+            "action": "save",
+            "request_key": "every-match-without-script",
+        },
+    )
+    assert review.status_code == 303
+    await service.tick()
+    assert "12 matching songs" in (await client.get(review.headers["location"])).text
+
+
+async def test_the_server_note_says_what_playing_does(workspace):
+    _service, _access, client = workspace
+    text = (await client.get("/shijhon/collection?show=server")).text
+    assert "playing it leaves your libraries unchanged" not in text
+    assert "When you play a catalog song in your apps" not in text  # (a stream adds nothing)
+    assert (
+        "A catalog song's album joins your Shijhon library when your app reports the song"
+        " as playing, or when you favorite it or add it to a playlist. A favorite always"
+        " works, also in apps that report no plays. Playing music other accounts imported"
+        " changes nothing." in text
+    )

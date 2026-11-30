@@ -27,8 +27,8 @@ once, to create Shijhon's own admin account, `shijhon`, and its password is not 
 The script also makes a Docker network for Shijhon and your Navidrome. It is named
 `shijhon-navidrome`, or `<name>-navidrome` with another `COMPOSE_PROJECT_NAME`. Its range
 is one that nothing on the machine uses (`SHIJHON_NETWORK` in `packaging/.env`), and
-Shijhon's address on it always ends in `.10`, for example `172.30.99.10`. Once the image
-is built, the script prints the changes your Navidrome needs, with the network's name and
+Shijhon's address on it always ends in `.10`, for example `172.30.99.10`. Once Shijhon's
+image is there, the script prints the changes your Navidrome needs, with the network's name and
 Shijhon's address. At a terminal it waits until you press Enter once your Navidrome has
 joined; without one it stops there, and the next run goes on. If Shijhon still can't reach
 your Navidrome, the script says so and offers to try again.
@@ -48,7 +48,8 @@ it. Navidrome can keep the folder mounted read-only. Shijhon's container runs as
 from `packaging/.env`, your user, which has to be able to read the music and write
 `_shijhon`.
 
-If your Navidrome has more than one library, Shijhon uses the first one. For another, set
+If your Navidrome has more than one library, Shijhon adds music to the first one, and each
+account keeps access to the other libraries it may read. For another, set
 `library_id` under `[navidrome]` in `packaging/config/shijhon.toml` to its ID
 (`getMusicFolders` lists them) and restart Shijhon.
 
@@ -144,8 +145,8 @@ files of a Navidrome container that runs as root can be read by everyone, and so
 of one that runs as your user.
 
 Without it, Shijhon can't tell whether anyone used a catalog release it added: the cleanup
-doesn't run, and when an album is filled from another release, the earlier release's songs
-stay in the library. Everything else works. To add it later, add
+doesn't run, and the edition of an album whose songs were added cannot be changed, nor can
+such an album be left with only its own songs. Everything else works. To add it later, add
 `EXISTING_NAVIDROME_DATA='/path'` (a folder) or `EXISTING_NAVIDROME_VOLUME=name` (a volume)
 and `COMPOSE_PROFILES=usage-export` to
 `packaging/.env`, uncomment `usage_export_path` under `[navidrome]` in
@@ -181,16 +182,18 @@ The same, from `packaging/`:
    admin, with a long random password. Put that password in `config/navidrome-password`,
    readable only by you, as in the quick start's step 3.
 
-4. Start Shijhon:
+4. Start Shijhon, which pulls its image (with `compose.build.yaml` in `COMPOSE_FILE`,
+   [to build it](#shijhons-image), add `--build`):
 
    ```sh
-   docker compose up -d --build
+   docker compose up -d
    ```
 
 ### What Shijhon needs from Navidrome
 
-- **Version 0.64.2**, unmodified, **not reachable from outside**, at the root of its
-  address (no `BaseURL`).
+- **Version 0.64.2**, unmodified, **not reachable from outside**. If it has a `BaseURL`,
+  give it as the path of `[navidrome] url`
+  ([under a path of your address](#under-a-path-of-your-address)).
 - **A service account**, a Navidrome admin account used only by Shijhon, not a person's.
 - **The same library files** in Shijhon's container, at `/music` there whatever path
   Navidrome has them at. They are mounted read-only, with only the placeholder folder
@@ -216,10 +219,10 @@ set `MUSIC_IMPORTS_DIR` to it in `packaging/.env`, and add the
 COMPOSE_FILE=compose.yaml:compose.imports.yaml
 ```
 
-Then start from `packaging/`:
+Then start from `packaging/` (with `--build` when you [build the image](#shijhons-image)):
 
 ```sh
-docker compose up -d --build
+docker compose up -d
 ```
 
 With Shijhon [in front of a Navidrome you already run](#in-front-of-a-navidrome-you-already-run),
@@ -255,16 +258,84 @@ Steps 2 and 3 pass each app's address on to Navidrome, whose login limits count 
 For agents connecting from elsewhere, set the agent address on the dashboard
 ([agent access](agent-access.md#turn-on-agent-access)) and have the proxy keep the `Host`
 header and forward [the paths agents use](agent-access.md#with-a-reverse-proxy), two of
-them at the root of the address. Agent access does not work under a path prefix.
+them at the root of the address.
+
+### Under a path of your address
+
+Shijhon can share a host name with other applications, for example at
+`https://example.com/music/`.
+
+1. Set `[server] path_prefix = "/music"` in `shijhon.toml`. The path begins with a slash,
+   and its parts hold only letters, digits, `-`, `_`, `~` and `.`.
+2. Have the proxy send everything under `/music/` to Shijhon with the path unchanged. It
+   must not remove the prefix. Shijhon answers "not found" to any other path and never
+   sends one on to Navidrome.
+3. Give Navidrome the same path as its `BaseURL`, and name it in `[navidrome] url`, as in
+   `url = "http://navidrome:4533/music"`. With the Compose file, `SHIJHON_PATH_PREFIX=/music`
+   in `.env` sets Navidrome's part. On NixOS the module does both from
+   `services.shijhon.settings.server.path_prefix`.
+
+`./setup.sh` reads both settings when it runs again: it reaches Compose's Navidrome under
+its path, checks Shijhon under the prefix and prints the addresses with it. An address of
+your own Navidrome given to it may carry that Navidrome's `BaseURL` as its path.
+
+Apps then use `https://example.com/music` as the server address, and the dashboard is at
+`https://example.com/music/shijhon/`; Diagnostics shows the address for apps with the path.
+The dashboard's cookies are limited to its path, and Navidrome's player cookie to the
+music path, so the other applications on the host do not receive them. Shijhon reads the
+prefix from its configuration only, never from a header such as `X-Forwarded-Prefix`.
+
+A path is not a boundary for the browser's own security, though: applications on one host
+name are one origin, so a page of one of them can run scripts that act on another's pages.
+Share a host name only with applications you trust as you trust Shijhon, or give Shijhon a
+host name of its own.
+
+Navidrome may also stay at the root, or under another path: `[navidrome] url` always
+carries Navidrome's own `BaseURL`, and Shijhon maps the one path to the other. Two things
+then differ, and Shijhon says so in its log at startup. Navidrome's web interface does
+not work through Shijhon, because Navidrome tells the browser its own path. The image
+addresses and share links Navidrome writes into its answers carry its own path too,
+unless you set Navidrome's `ShareURL` to Shijhon's public address with the prefix, such
+as `https://example.com/music`.
+
+For [agent access](agent-access.md#with-a-reverse-proxy), the agent address stays the
+address without a path, and Shijhon adds the prefix itself.
+
+## Shijhon's image
+
+Each release of Shijhon is published as an image for Linux on x86-64 and ARM64,
+`ghcr.io/jasshl/shijhon:<version>`, built from the release's tag by the project's release
+workflow. The Compose file of a release names the image of that release, and
+`docker compose up -d` pulls it. The image lists the packages it holds in
+`/usr/share/doc/shijhon/`, and the release on GitHub has the same lists
+([NOTICE](../NOTICE) says why).
+
+The image is built from the checkout instead with a second Compose file,
+[`compose.build.yaml`](../packaging/compose.build.yaml). That is needed for catalog
+adapters, which are installed into the image as it is built, and in a checkout that is not
+a release at its tag, such as one of the default branch, whose code no published image
+holds. `./setup.sh` adds the file by itself in those cases, and with `--build`. When a
+later run finds that the image it would pull is not the checkout's, it stops and says to
+run `./setup.sh --build`. By hand, add the file to `COMPOSE_FILE` in `packaging/.env`,
+after any other file you use:
+
+```dotenv
+COMPOSE_FILE=compose.yaml:compose.build.yaml
+```
+
+Then build and start with `docker compose up -d --build` in `packaging/`. A built image is
+named for the Compose project, `shijhon:local` by default, so that each installation on a
+machine has its own.
 
 ## Catalog adapters
 
 Catalog adapters are the legacy way to get a catalog; an add-on's catalog needs nothing
 installed ([catalogs](catalogs.md)). An adapter is installed into the image when it is
-built. A published one takes a line in `packaging/.env` and a rebuild
+built, so an installation with adapters [builds its image](#shijhons-image). A published
+one takes a line in `packaging/.env` and a build
 ([installing an adapter](catalogs.md#installing-an-adapter)). One that is not published is
 installed from its wheel (`uv build --wheel` in the adapter's project): with Compose, add
-the folder of wheels to the `shijhon` service's build
+the folder of wheels to the `shijhon` service's build in `compose.build.yaml`
 ([as shown](reference/advanced-deployment.md#catalog-adapters-in-detail)) and run
 `docker compose up -d --build` in `packaging/`. Without Compose, build the image in the
 checkout with:
@@ -298,7 +369,7 @@ on the Cleanup page), then set `[cleanup] mode = "on"` in the file or on that pa
 The Compose file keeps the data in three Docker volumes, named with the Compose project's
 name in front (`docker volume ls`): `shijhon_navidrome-data` (Navidrome's database and
 cache), `shijhon_shijhon-data` (Shijhon's `state_dir`: its database, the snapshots taken
-before upgrades, backups made with `shijhon backup`, downloads under way, the cover cache
+before upgrades, backup sets made with `shijhon backup`, downloads under way, the cover cache
 and DASH songs) and `shijhon_usage-export`. `docker compose down` keeps them, and
 `docker compose down -v` deletes them.
 
@@ -309,49 +380,213 @@ in a folder can be corrupted
 
 ### Backups
 
-`shijhon backup` makes a backup of Shijhon's own state, while Shijhon runs or after it
-stopped. It writes a folder named `shijhon-backup-` and the date and time (in UTC) into
-`backups` in Shijhon's volume. The folder holds a checked copy of the database, the
-configuration file, the service account's password file and a `README.txt` that says what
-the backup holds, what it leaves out and with which version it was made. The command
-prints the same. When the configuration file or the password file cannot be read, it makes
-no backup and says which file.
+A backup set holds what has to agree for an installation to work: Shijhon's database,
+Navidrome's database (its song IDs, accounts, favorites, playlists and plays) and the
+placeholder folder's files, as they were at one moment, so that they can be restored
+together. It also holds Shijhon's configuration file, a `README.txt` and a `manifest.json`
+with the versions, counts and every file's size and checksum. It does not hold the service
+account's password file: you give that again when you restore.
 
-The database holds the settings saved on the dashboard, secrets included, so the folder
-and its files are readable by their owner only. Keep the backup private, outside the
-checkout. The command has to run as the user Shijhon runs as, which it does in the
-container ([in detail](reference/advanced-deployment.md#backups-in-detail)).
+The backup job makes the sets. It is a container of its own, `backup`, that reads Shijhon's
+data, Navidrome's data and the placeholder folder (read-only), writes only to its own
+`backups` volume, and has no network. Shijhon never sees that volume or Navidrome's
+database. It only pauses its library writes for the moment the job notes the three: about 30 ms
+measured with 300 placeholders (it looks at every file of the placeholder folder during
+the pause, after catching up with it beforehand, so a much larger folder pauses longer;
+30 s at most). Plays, searches and pages go on; an album being added, a song's audio being
+put in place or an import being published waits for that moment. It shows the job's last result
+in the **Backups** section of the Diagnostics page. A set counts only when all three parts are in it and checked: every file against the
+manifest, and Shijhon's records, the placeholder files and Navidrome's database against each
+other. Otherwise the job tries again, then says why it failed, and keeps the sets it had.
 
-From `packaging/`, make a backup and copy it out of the volume, with the folder name the
-command printed:
+The job is off until you turn it on. To have a set made every day and the newest seven kept,
+add to `.env` in `packaging/` (`BACKUP_EVERY_HOURS` and `BACKUP_KEEP` change the two numbers)
+and start it:
 
 ```sh
-docker compose exec shijhon shijhon --config /config/shijhon.toml backup
-mkdir -p ~/shijhon-backups && chmod 700 ~/shijhon-backups
-docker compose cp shijhon:/data/backups/shijhon-backup-20261112T153000Z ~/shijhon-backups/
-docker compose exec shijhon rm -r /data/backups/shijhon-backup-20261112T153000Z
+COMPOSE_PROFILES=backup
 ```
 
-Backups stay in the volume until you remove them, as the last line does once the copy is
-out. With Shijhon stopped, `docker compose run --rm --no-deps shijhon --config
-/config/shijhon.toml backup` makes one the same way.
+```sh
+docker compose up -d backup
+```
 
-The backup is not a copy of the whole installation. Back these up as well:
+To make one set now, from `packaging/`:
 
-- Navidrome's database. Navidrome makes its own backups, for example with
-  `ND_BACKUP_PATH=/backups`, `ND_BACKUP_SCHEDULE="30 0 * * *"` and `ND_BACKUP_COUNT=14`, on
-  backed-up storage.
-- Your music, as you already back it up, and the placeholder folder in it.
-- With music imports enabled, the whole imports folder, hidden files included. It holds
-  original music, also of removed imports. Restore it into the same folder, not a new one
-  ([storage and recovery](music-imports.md#storage-and-recovery)).
-- `.env`, and any other place where settings come from the environment.
+```sh
+docker compose run --rm backup --config /config/shijhon.toml backup \
+    --navidrome-db /navidrome-data/navidrome.db --to /backups
+```
 
-Shijhon's records must match the placeholder folder, Navidrome's database and, with **Also
-fix files in your music folder** on, the artist tags Shijhon changed in your music folder.
-For a set to restore together, stop Shijhon, make the backup with `docker compose run` as
-above, save those folders and Navidrome's database at the same time, and start Shijhon
-again ([restoring](reference/advanced-deployment.md#restoring-a-backup)).
+It prints where the set went, what it holds and how large it is. A set takes about the size
+of both databases and the placeholder folder (with saved audio, that can be gigabytes).
+Placeholder files that did not change since the set before are shared with it as hard links,
+after both copies were read and found equal, so seven sets of an unchanged library take
+little more than seven copies of the databases. Shared files also share damage: if one is
+damaged on the disk, every set that shares it is. The backups volume is on the same disk as
+everything else, so copy sets to another device; that part is yours. A backup that would not
+fit in the free space is not begun. To keep the sets in a folder instead of the volume, give
+its absolute path as `BACKUP_DATA` in `.env`. It must be outside Shijhon's and Navidrome's
+data and the music folder: the job refuses one it can see overlapping them, but inside a
+container it cannot see every path of the host, so check it yourself.
+
+To copy the newest set out, with the name the job printed:
+
+```sh
+mkdir -p ~/shijhon-backups && chmod 700 ~/shijhon-backups
+docker compose cp backup:/backups/shijhon-backup-20261127T030000Z ~/shijhon-backups/
+```
+
+(`docker compose cp` needs the `backup` container; with the schedule off, use
+`docker run --rm -v shijhon_backups:/backups:ro -v ~/shijhon-backups:/out alpine cp -a
+/backups/shijhon-backup-20261127T030000Z /out/`, the volume named for your Compose
+project.)
+
+A set is not the whole installation. Back these up as well:
+
+- Your music, as you already back it up.
+- With music imports enabled, the imports folder, at the same moment as a set
+  ([imports and backups](#imports-and-backups)).
+- `.env`, the service account's password file in `config/`, and any other place where
+  settings come from the environment.
+- With **Also fix files in your music folder** on, your music folder from the same time:
+  Shijhon's records say how to undo the artist tags it changed there.
+
+### Practicing a restore
+
+A practice restore follows the restore steps below with a set, into a throwaway scratch
+copy, without touching the installation. It checks every file of the set against the
+manifest and both databases' integrity, installs the parts in the scratch copy as a restore
+does, opens and migrates Shijhon's database there, and checks Shijhon's records, the
+placeholder files and Navidrome's database against each other. Then it starts a throwaway
+Navidrome on the copy - with no network, its scanner and external services off - and asks
+it as each account itself: a favorite as the account whose favorite it is, a playlist as
+its owner with its songs in order, and a catalog placeholder's audio, which must be the
+set's file byte for byte. In Docker, from `packaging/`:
+
+```sh
+./practice-restore.sh shijhon-backup-20261127T030000Z
+```
+
+It runs a one-off container of the same Navidrome image on a scratch volume alone (its
+libraries pointed into the scratch copy), and removes both at the end, or at the start of
+the next practice if this one was killed outright. When your installation sets
+`ND_PASSWORDENCRYPTIONKEY` for Navidrome, set it in the shell for the script too. It ends with "practice restore completed" (exit status 0), "checked
+the files only" when no Navidrome could be started (3), or with what failed (1).
+
+### Restoring
+
+A restore puts a set back with everything stopped. Practice it first. The steps below are
+separate on purpose: go on to the next only when the one before ended as it says. In them,
+`SET` is the set's folder name, the volume names start with your Compose project's name
+(`shijhon_` by default), and `/path/to/your/music` is your music folder (`MUSIC_DIR` in
+`.env`). Navidrome's data is the volume `shijhon_navidrome-data`; with your own Navidrome
+(`compose.existing-navidrome.yaml`), use its data folder or volume instead
+(`EXISTING_NAVIDROME_DATA` or `EXISTING_NAVIDROME_VOLUME`). With `SHIJHON_DATA` or
+`BACKUP_DATA` in `.env`, use those folders in place of the volumes.
+
+1. Stop everything, from `packaging/`: `docker compose stop` (Shijhon, the bundled
+   Navidrome, the usage export and the backup job). With your own Navidrome, stop it too.
+
+2. Keep a copy of what is there now, so that you can go back if something goes wrong:
+
+   ```sh
+   mkdir -p ~/shijhon-before-restore
+   docker run --rm --network none -v shijhon_shijhon-data:/data:ro \
+       -v shijhon_navidrome-data:/navidrome:ro -v /path/to/your/music/_shijhon:/placeholders:ro \
+       -v ~/shijhon-before-restore:/out alpine sh -ec \
+       'cp -a /data /out/data && cp -a /navidrome /out/navidrome && cp -a /placeholders /out/placeholders' \
+       && echo "kept in ~/shijhon-before-restore"
+   ```
+
+3. Put the set's three parts in place. Each database is copied beside its place under a
+   temporary name first, so a copy that fails leaves the working one as it is; only then
+   are its `-wal` and `-shm` files, which belong to the database being replaced, removed
+   and the copy renamed. The files keep their owners, and the placeholder files their
+   modification times (Navidrome compares them with those in its restored database) and
+   become readable again (a set keeps them private). At the end the installed parts are
+   compared with the set:
+
+   ```sh
+   SET=shijhon-backup-20261127T030000Z
+   docker run --rm --network none -e SET="$SET" -v shijhon_backups:/backups:ro \
+       -v shijhon_shijhon-data:/data -v shijhon_navidrome-data:/navidrome \
+       -v /path/to/your/music/_shijhon:/placeholders alpine sh -ec '
+     s=/backups/$SET; test -f "$s/manifest.json" && test -d "$s/placeholders"
+     shijhon=$(stat -c %u:%g /data); navidrome=$(stat -c %u:%g /navidrome)
+     cp "$s/shijhon.sqlite3" /data/restored.sqlite3 && cp "$s/navidrome.db" /navidrome/restored.db
+     chown "$shijhon" /data/restored.sqlite3 && chown "$navidrome" /navidrome/restored.db
+     rm -f /data/shijhon.sqlite3-wal /data/shijhon.sqlite3-shm
+     rm -f /navidrome/navidrome.db-wal /navidrome/navidrome.db-shm
+     mv /data/restored.sqlite3 /data/shijhon.sqlite3 && mv /navidrome/restored.db /navidrome/navidrome.db
+     find /placeholders -mindepth 1 -delete && cp -a "$s/placeholders/." /placeholders/
+     chown -R "$shijhon" /placeholders && chmod -R u=rwX,go=rX /placeholders
+     cmp "$s/shijhon.sqlite3" /data/shijhon.sqlite3 && cmp "$s/navidrome.db" /navidrome/navidrome.db
+     diff -r "$s/placeholders" /placeholders' && echo restored
+   ```
+
+   Go on only when it printed `restored`. If it stopped with an error, start nothing: run
+   it again, or put back what step 2 kept.
+
+4. Put back what is not in a set. If the configuration changed since, copy the set's
+   `shijhon.toml` into `config/`. Give the service account's password file again (in
+   `config/`, as `[navidrome] password_file` names it), with the password that account has
+   in the restored Navidrome. With music imports, restore the imports folder from the same
+   time ([imports](#imports-and-backups)).
+
+5. Start everything: `docker compose start` (and your own Navidrome first, if you have
+   one).
+
+The restore brings everything back to the set's moment: what was added, played, made a
+favorite or put in a playlist since is gone. Favorites are Navidrome's; Shijhon's note of
+who added a catalog song as a favorite is history, and may be a moment behind them. A set made by an earlier Shijhon version is
+restored with that version or a later one, which migrates it at its start
+([in detail](reference/advanced-deployment.md#backups-in-detail)).
+
+### Imports and backups
+
+Music imports are not in a backup set, although Shijhon's database holds their records:
+they are original music, and need a recovery point of their own. Make it at the same
+moment as a set: stop Shijhon (`docker compose stop shijhon`), copy the whole imports
+folder, hidden files included, with its hard links kept (for example
+`tar -C /path/to/imports -cpf imports.tar .`, or `cp -a` within one disk), make a set while
+Shijhon is stopped (`docker compose run --rm backup ...` as above: the job then holds
+Shijhon's lock), and start Shijhon again. To restore, put both back, the imports into the
+existing folder, never a new one: Shijhon recognizes the folder by its identity on the
+disk, and refuses one that was recreated ("The retained import root changed"). On a new
+disk the imports folder is a new folder: imports cannot be restored there; a restore then
+keeps your imported music only as files you can import again
+([storage and recovery](music-imports.md#storage-and-recovery)).
+
+### Health and readiness
+
+`shijhon check` says whether apps can use your library through Shijhon, and what is not
+ready yet with what to do about it. Apps can use it once Shijhon's service account signs in
+to Navidrome, the configured library is there and Shijhon has read it once. The check also
+says whether catalog albums can be added, whether a catalog is chosen and answering, and
+whether the add-ons that deliver audio are working. In `packaging/`:
+
+```sh
+docker compose exec shijhon shijhon check
+```
+
+Its exit status is 0 when apps can use the library, 3 when Shijhon answers but something is
+not ready yet (also while it starts), and 1 when Shijhon doesn't answer or something else
+answers in its place, such as a reverse proxy's error page. `--wait SECONDS` asks again until it is
+ready, and `--url` gives Shijhon's address when it isn't the configuration's. `setup.sh`
+ends with this check.
+
+`/health` at Shijhon's address answers the same for Docker's health check, uptime monitors
+and reverse proxies, without signing in: `200` when apps can use the library and `503`
+otherwise, with a short JSON body of states (`navidrome`, `library`, `writes`, `catalog`,
+`audio`) and no addresses, names or versions. Shijhon looks at Navidrome for it at most
+every ten seconds, however often it is asked. The Compose file's health check asks it at the configuration's address
+(`python -m shijhon.health --config /config/shijhon.toml`), so
+`docker compose ps` shows Shijhon as healthy once apps can use the library. A first start
+reads the whole library first, so failures only count after ten minutes. A monitor that
+should only tell whether Shijhon runs at all can accept `503` too, as long as the body is
+Shijhon's (it has `"serving": true`), so that a proxy's own error page doesn't pass: the
+dashboard and the check say why it isn't ready.
 
 ### Restarting
 
@@ -369,18 +604,21 @@ restart_by_supervisor = true` under a service manager that restarts Shijhon afte
 
 - Read [CHANGELOG.md](../CHANGELOG.md) first. Between beta versions the configuration can
   change.
-- Update the checkout to the new release: `git pull`, or `git fetch --tags` and
-  `git checkout` of the release's tag.
-- Build the new image and start it: `docker compose up -d --build` in `packaging/`. The
-  line in `.env` installs its adapters again; a folder of wheels has to be given again.
+- Update the checkout to the new release's tag: `git fetch --tags`, then
+  `git checkout v<version>`.
+- Pull the new release's image and start it, in `packaging/`:
+  `docker compose pull && docker compose up -d`. When the image is
+  [built here](#shijhons-image), build it again instead: `docker compose up -d --build`.
+  The line in `.env` installs its adapters again; a folder of wheels has to be given again.
 - Stay on the Navidrome version the Shijhon release is tested with.
 - With music imports enabled, back up the whole imports folder before upgrading.
 
 Shijhon's database migrates itself at startup, and an older Shijhon does not start on a
 database a newer one migrated. Before it migrates, the first start writes a checked
 snapshot of Shijhon's database into `snapshots` in Shijhon's volume. To be able to roll
-back completely, also back up Navidrome's data and the placeholder folder from the same
-time.
+back completely, make a backup set before you upgrade ([backups](#backups)): it holds
+Navidrome's database and the placeholder folder from the same moment, and the earlier
+version restores it.
 
 When the snapshot cannot be written (not enough free space, a folder it cannot write, or
 a damaged database), Shijhon upgrades and starts without it. Its log says why
@@ -394,7 +632,7 @@ the folder, so that the next upgrade can take its snapshot, and make a backup no
 a damaged database, and what each schema changed.
 
 To go back, stop Shijhon, restore the snapshot and what changed with it, and only then
-start the earlier version ([restoring](reference/advanced-deployment.md#restoring-a-backup)).
+start the earlier version ([restoring](reference/advanced-deployment.md#restoring-a-snapshot)).
 Work done after the upgrade is lost then. The snapshot holds only Shijhon's database:
 keep the earlier configuration if you change it for the new version.
 

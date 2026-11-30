@@ -1,15 +1,15 @@
-"""Suite I (continued) - owned albums waiting for their fill while the library pass is a dry
-run, against a real Navidrome with the demo catalog's
-records replayed.
+"""Suite I (continued) - owned albums shown complete and waiting for their first use, against
+a real Navidrome with the demo catalog's records replayed.
 
-During a dry run nothing is filled automatically, whatever the fill policy says (every
-album qualifies here): a view shows an album complete; a search or an artist page showing
-it, and a client syncing its albums, only match - each recorded as the dry run's plan
-(``shijhon matches`` lists them as it would fill them). The first use of the album or of
-one of its catalog songs fills it; a view in XML is a view like one in JSON.
+Nothing adds an album's missing songs ahead of its use: a view shows an album complete; a
+search or an artist page showing it, and a client syncing its albums, only match - each
+recorded as shown complete, with its plan (``shijhon matches`` lists them). The first use
+of the album or of one of its catalog songs fills it; a view in XML is a view like one in
+JSON.
 
-Lists - ``getAlbumList2``, ``search3``, ``getArtist``, ``getStarred2`` - carry such an
-album's complete song count and length, as its view does (clients file an album of two
+Lists - ``getAlbumList2``, ``search3``, ``getArtist``, ``getStarred2``, and their folder
+twins ``getAlbumList``, ``search2``, the artist's ``getMusicDirectory`` and ``getStarred`` -
+carry such an album's complete song count and length, as its view does (clients file an album of two
 songs under singles); its name, year and everything else stay as the list has them. The
 selected library still decides which albums the library lists show. An imported song
 joins the selected library after source refresh: the album keeps the list's own counts
@@ -29,7 +29,6 @@ from typing import Any
 
 import pytest
 
-from shijhon.fill.fills import FillPolicy
 from shijhon.views.bursts import Bursts
 from tests.conftest import NavidromeFactory
 from tests.harness import xsd
@@ -110,9 +109,7 @@ def world(
         "enabled": True,
         "open_budget_seconds": 15,
         "background_pause_seconds": 0,
-        "auto_min_songs": 1,  # without the dry run, every album would be filled
-        "library_pass": "dry_run",
-        "pass_start_seconds": 3600,  # the pass itself: test_I_library_pass.py
+        "pass_start_seconds": 3600,  # the background check itself: test_I_library_pass.py
     }
     with delivery_world(
         nd, tmp_path_factory.mktemp("pending"), catalog=replay.catalog(), fill=fill
@@ -136,7 +133,7 @@ def artist_id(world: DeliveryWorld, name: str) -> str:
 def row(world: DeliveryWorld, ident: str) -> dict[str, Any] | None:
     async def read() -> dict[str, Any] | None:
         found = await world.services.store.fetchone(
-            "SELECT outcome, reason, planned, owned_songs, release_tracks"
+            "SELECT outcome, reason, plan, owned_songs, release_tracks"
             " FROM album_matches WHERE album_id = ?",
             [ident],
         )
@@ -177,11 +174,20 @@ def listed(client: Any, ident: str, artist: str) -> list[dict[str, Any]]:
     found = client.ok("search3", {"query": "northern letters", "songCount": 0})
     page = client.ok("getArtist", {"id": artist})
     starred = client.ok("getStarred2")
+    # ... and their folder twins, whose albums are directory entries.
+    folder_albums = client.ok("getAlbumList", {"type": "alphabeticalByName", "size": 500})
+    folder_found = client.ok("search2", {"query": "northern letters", "songCount": 0})
+    directory = client.ok("getMusicDirectory", {"id": artist})
+    folder_starred = client.ok("getStarred")
     return [
         entry(albums["albumList2"]["album"], ident),
         entry(found["searchResult3"]["album"], ident),
         entry(page["artist"]["album"], ident),
         entry(starred["starred2"]["album"], ident),
+        entry(folder_albums["albumList"]["album"], ident),
+        entry(folder_found["searchResult2"]["album"], ident),
+        entry(directory["directory"]["child"], ident),
+        entry(folder_starred["starred"]["album"], ident),
     ]
 
 
@@ -196,8 +202,8 @@ def test_lists_carry_the_complete_counts_of_an_album_shown_complete(
     assert album["songCount"] == len(album["song"]) == 17  # shown complete
     assert viewer.ok("getAlbum", {"id": "sh.al.demo.900000021"})["album"]["songCount"] == 17
     settled(world)
-    assert wait_for(world, ident, "filled")["planned"] == 1  # the dry run's plan
-    assert songs(world, ident) == 2  # the dry run filled nothing, the policy aside
+    assert wait_for(world, ident, "deferred")["plan"]  # shown complete, with its plan
+    assert songs(world, ident) == 2  # nothing added ahead of use
     navidrome = world.nd.client()
     navidrome.ok("star", {"albumId": ident})  # starred before (e.g. in Navidrome's own UI)
     try:
@@ -211,8 +217,9 @@ def test_lists_carry_the_complete_counts_of_an_album_shown_complete(
     # library lists (album lists, search), whose selection holds both owned songs, the
     # artist page and favorites. Navidrome's own counts stay 2.
     complete = (17, album["duration"])
-    # getAlbumList2, search3, getArtist, getStarred2 (as ``listed`` and ``xml_listed``)
-    expected = [complete, complete, complete, complete]
+    # getAlbumList2, search3, getArtist, getStarred2 and their folder twins getAlbumList,
+    # search2, the artist's getMusicDirectory, getStarred (as ``listed`` and ``xml_listed``)
+    expected = [complete] * 8
     for index, (mine, own) in enumerate(zip(ours, theirs, strict=True)):
         count, duration = expected[index]
         assert (mine["songCount"], mine["duration"]) == (count, duration)
@@ -246,6 +253,10 @@ def xml_listed(client: Any, ident: str, artist: str) -> list[dict[str, str]]:
         ("search3", {"query": "northern letters", "songCount": 0}),
         ("getArtist", {"id": artist}),
         ("getStarred2", {}),
+        ("getAlbumList", {"type": "alphabeticalByName", "size": 500}),
+        ("search2", {"query": "northern letters", "songCount": 0}),
+        ("getMusicDirectory", {"id": artist}),
+        ("getStarred", {}),
     ):
         answer = client.request(method, params, fmt="xml")
         assert xsd.valid(answer.content)
@@ -290,6 +301,7 @@ def test_lists_answer_as_navidrome_does_to_head_and_wrong_credentials(
             # None shown complete: the selected list as it is; else read and counted. A
             # cached completion plan must not change the negotiated gzip framing.
             fills.any_shown = shown_now  # type: ignore[method-assign]
+            fills.any_shown_known = lambda: None  # type: ignore[method-assign]
             zipped = world.client().request(
                 "getAlbumList2", params, headers={"accept-encoding": "gzip"}
             )
@@ -301,16 +313,17 @@ def test_lists_answer_as_navidrome_does_to_head_and_wrong_credentials(
     finally:
         fills.__dict__.pop("shown", None)
         fills.__dict__.pop("any_shown", None)
+        fills.__dict__.pop("any_shown_known", None)
 
 
-def test_a_search_or_artist_page_showing_an_album_fills_nothing_during_a_dry_run(
+def test_a_search_or_artist_page_showing_an_album_fills_nothing(
     world: DeliveryWorld,
 ) -> None:
     ident = album_id(world, SHOWN.title)
     browser = world.client(client="browser")
     found = browser.ok("search3", {"query": "brokenmeadow"})["searchResult3"]
     assert any(str(a["id"]).startswith("sh.al.") for a in found["album"])  # additions kept
-    assert wait_for(world, ident, "filled")["planned"] == 1  # shown: matched, as a plan
+    assert wait_for(world, ident, "deferred")["plan"]  # shown: matched, with its plan
     browser.ok("getArtist", {"id": artist_id(world, SHOWN.artist)})
     settled(world)
     assert songs(world, ident) == 1
@@ -319,10 +332,10 @@ def test_a_search_or_artist_page_showing_an_album_fills_nothing_during_a_dry_run
         browser.ok("star", {"albumId": ident})
     assert songs(world, ident) == 13
     assert any(line.endswith("(first use: star)") for line in lines)
-    assert wait_for(world, ident, "filled")["planned"] == 0
+    assert wait_for(world, ident, "filled")["plan"] is None
 
 
-def test_a_sync_matches_albums_and_fills_nothing_during_a_dry_run(world: DeliveryWorld) -> None:
+def test_a_sync_matches_albums_and_fills_nothing(world: DeliveryWorld) -> None:
     fills = world.services.fills
     assert fills is not None
     previous = fills.syncs
@@ -334,7 +347,7 @@ def test_a_sync_matches_albums_and_fills_nothing_during_a_dry_run(world: Deliver
             for ident in idents:
                 syncer.ok("getAlbum", {"id": ident})
             for ident in idents:  # the first by its view, the others in the background
-                assert wait_for(world, ident, "filled")["planned"] == 1
+                assert wait_for(world, ident, "deferred")["plan"]
             settled(world)
     finally:
         fills.syncs = previous
@@ -345,8 +358,7 @@ def test_a_sync_matches_albums_and_fills_nothing_during_a_dry_run(world: Deliver
 
 
 def test_an_xml_view_shows_the_album_complete_and_writes_nothing(world: DeliveryWorld) -> None:
-    """Shown complete, the same data as in JSON, and
-    only the dry run's plan recorded."""
+    """Shown complete, the same data as in JSON, and only its plan recorded."""
     ident = album_id(world, IN_XML.title)
     viewer = world.client(client="xml-viewer")
     answer = viewer.request("getAlbum", {"id": ident}, fmt="xml")
@@ -358,7 +370,7 @@ def test_an_xml_view_shows_the_album_complete_and_writes_nothing(world: Delivery
     root = ET.fromstring(answer.content)  # noqa: S314 - test data
     assert xsd.same_data(as_json, root) == []
     settled(world)
-    assert wait_for(world, ident, "filled")["planned"] == 1  # the dry run's plan only
+    assert wait_for(world, ident, "deferred")["plan"]  # its plan only
     assert songs(world, ident) == 1
     # JSONP and HEAD: Navidrome's own answers, nothing looked at or written.
     jsonp = {"id": ident, "f": "jsonp", "callback": "cb"}
@@ -370,12 +382,11 @@ def test_an_xml_view_shows_the_album_complete_and_writes_nothing(world: Delivery
 
 
 def test_a_star_or_rating_goes_on_when_the_fill_it_starts_fails(world: DeliveryWorld) -> None:
-    """Whatever the mode: the album waits for its first use (a policy that fills nothing
-    automatically), which fails with an error the fill does not expect."""
+    """The album waits for its first use, which fails with an error the fill does not
+    expect."""
     ident = album_id(world, FAILING.title)
     fills = world.services.fills
     assert fills is not None
-    policy, fills.policy = fills.policy, FillPolicy(100, 1.0)
 
     async def locked(*args: Any, **kwargs: Any) -> None:
         raise sqlite3.OperationalError("database is locked")  # e.g. a busy timeout
@@ -391,7 +402,6 @@ def test_a_star_or_rating_goes_on_when_the_fill_it_starts_fails(world: DeliveryW
             rated = viewer.request("setRating", {"id": ident, "rating": "3"})
     finally:
         fills.__dict__.pop("fill", None)
-        fills.policy = policy
     for answer in (starred, rated):
         assert answer.status_code == 200
         assert answer.json()["subsonic-response"]["status"] == "ok"

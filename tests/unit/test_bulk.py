@@ -25,18 +25,13 @@ from shijhon.delivery.download_first import DownloadFirst
 from shijhon.delivery.intercept import Interceptor, _NoTurn
 from shijhon.delivery.limits import UserLimits
 from shijhon.delivery.netpolicy import Reach
+from shijhon.delivery.outcomes import _wrong_key
 from shijhon.delivery.pacing import OPENINGS, PLAY, Limits
-from shijhon.delivery.playback import (
-    Deliverer,
-    Departure,
-    NoSource,
-    Opened,
-    PlaybackSettings,
-    Track,
-    _Changed,
-    _wrong_key,
-)
+from shijhon.delivery.playback import Deliverer
+from shijhon.delivery.plays import Opened, PlaybackSettings, Track
+from shijhon.delivery.signals import NoSource, _Changed
 from shijhon.delivery.sources import Source, SourceRegistry, StoredSource
+from shijhon.delivery.traces import Departure
 from shijhon.proxy.params import RestCall
 from shijhon.store import Store
 from tests.harness.library import tone
@@ -741,21 +736,21 @@ async def test_a_preparation_waits_for_paused_add_ons_a_bounded_time_and_can_be_
         assert 0.5 < time.monotonic() - started < 2
         assert heard.count("waiting") >= 3 and not servers[0].calls
 
-        async def cancelled(stage: str) -> None:
+        async def canceled(stage: str) -> None:
             if stage == "waiting" and heard:
-                raise ValueError("the batch was cancelled")
+                raise ValueError("the batch was canceled")
             heard.append(stage)
 
         heard.clear()
         with anyio.fail_after(1), pytest.raises(ProgressError):
-            await bulk.open(track(1), "ann", cancelled, background=True)
+            await bulk.open(track(1), "ann", canceled, background=True)
         # While it waits for its turn too.
         pace._blocked_until = 0
         bulk.source_downloads = 1
         first = await bulk.open(track(2), "ann")
         heard.clear()
         with anyio.fail_after(1), pytest.raises(ProgressError):
-            await bulk.open(track(3), "ann", cancelled, background=True)
+            await bulk.open(track(3), "ann", canceled, background=True)
         await first.close()
         assert not bulk._active and not bulk._waiting
         assert not any(p.startswith("/stream/") and "003" in p for p in servers[0].paths())
@@ -855,7 +850,7 @@ async def test_a_preparation_s_wait_for_a_slot_is_not_its_transfer_s_time(tmp_pa
 
 
 @pytest.mark.anyio
-async def test_a_waiting_preparation_holds_up_no_client_request_and_stops_when_cancelled(
+async def test_a_waiting_preparation_holds_up_no_client_request_and_stops_when_canceled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(bulk_module, "HEARD_EVERY", 0.1)
@@ -864,12 +859,12 @@ async def test_a_waiting_preparation_holds_up_no_client_request_and_stops_when_c
         await sources[0].addon.manifest()
         assert sources[0].pace is not None
         sources[0].pace.limited(60)  # the only add-on is rate limited for a minute
-        cancelled = False
+        canceled = False
         heard: list[str] = []
 
         async def progress(stage: str) -> None:
             heard.append(stage)
-            if cancelled:
+            if canceled:
                 raise BatchStopped
 
         done = anyio.Event()
@@ -889,7 +884,7 @@ async def test_a_waiting_preparation_holds_up_no_client_request_and_stops_when_c
                 assert (await fetcher.ensure("2", "ann", bulk=True) or "").startswith("no source")
                 played = await fetcher.ensure("1", "bob", playing=True)
                 assert (played or "").startswith("no source")
-            cancelled = True  # heard while it waits for the pause: it stops
+            canceled = True  # heard while it waits for the pause: it stops
             with anyio.fail_after(1.5):
                 await done.wait()
         assert heard.count("waiting") >= 2

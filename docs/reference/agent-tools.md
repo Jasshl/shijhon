@@ -54,7 +54,7 @@ Configured server AI can still fail at runtime.
   `listening_similarity`, as `get_capabilities` reports. The songs are names: whether the
   library or the catalog has them is not looked up, so an agent finds them with
   `search_library` or `search_catalog`, or submits them as artist/title tracks to
-  `create_playlist`. Like the sound tools, this is a hint for the agent's own judgement.
+  `create_playlist`. Like the sound tools, this is a hint for the agent's own judgment.
 - `get_listening_history` returns bounded artist/title listen counts from the
   connected Last.fm history source, restricted to the configured `history_days` window.
   It needs that source configured and history permission; it does not substitute library membership for listening evidence.
@@ -206,22 +206,45 @@ Configured server AI can still fail at runtime.
   `added_releases_per_day`, where the account stands, as `get_capabilities` reports it.
 - `get_library_addition` reads one addition of this connection, with the `add` or the
   `status` permission.
-- `get_review_list` (the `admin` permission, a Navidrome administrator) lists the albums
-  in the Library's review list as the dashboard shows them, 25 a page: the album, how many
-  of its songs the library owns, why it needs a decision and the releases offered, with
-  the chosen one first. With `album_id` it says whether that album is still in the list
-  (`in_review_list`) and how its last action went (`last_action`: running, finished or
+- `get_album_completion` (the `admin` permission, a Navidrome administrator) reads one of
+  the Library page's lists of albums the library owns part of, as the dashboard shows
+  them, 25 a page: `list` is `needs_a_look` (the default), `completed` or
+  `not_completed`. Every album has its `album_id`, `title`, `artist`, `owned_songs` and
+  the `actions` it offers now. An album that needs a look has a `question`, a `detail` and
+  a `suggested_action`. A completed album has `release_tracks`, its `edition` (the
+  `release` and its description), how that edition was chosen (`edition_chosen`),
+  whether songs were added (`songs_added`) and whether Shijhon knows one of them was used
+  (`added_songs_used`), the `other_editions` it could change to, and the other albums of
+  yours whose songs play in it (`also_plays_songs_from`). It offers no action once an
+  added song was used: its edition is then fixed. An album that is not completed has `why` and `detail`; it has no
+  edition to choose and offers no Don't complete, only `check_again` (or `complete_again`
+  after Don't complete), and the `not_completed` list says so in its `note`. A completed
+  album whose own files changed after songs were added to it is listed as needing a look,
+  with `check_again` and `dont_complete`. An album
+  with an action under way says which (`action_running`), and the answer says whether the
+  catalog rests after errors (`catalog_resting`). With `album_id` it says which list holds
+  that album (`list`, null for none: a complete album, a part of another, or one Shijhon
+  has no match for) and how its last action went (`last_action`: running, finished or
   failed). The last action is remembered for about a quarter of an hour and until a
-  restart, and a keep leaves none.
-- `settle_review_album` (the `admin` permission, a Navidrome administrator, and the
-  user's decision) settles one album a call through the Library page's own action: `fill`
-  from one of the album's offered releases, `keep` as it is, or `rematch`. The page's
-  checks apply: only a listed release can fill, an album that is part of another album's
-  release is not filled on its own, one action runs for an album at a time and one fill
-  at a time, and nothing is matched while the catalog rests after errors. A fill and a
-  rematch run in the background; the answer waits a few seconds and says `running`,
-  `finished` or `failed` with the dashboard's message. Several albums are settled one
-  call after another.
+  restart, and a Don't complete done at once leaves none.
+- `change_album_completion` (the `admin` permission, a Navidrome administrator, and the
+  user's decision) carries out one album's action a call, through the Library page's own
+  action. `change_edition` completes a completed album from the named `release`, one of
+  its `other_editions`, instead. `dont_complete` leaves a completed album, or one that
+  needs a look, with only its own songs, and no catalog album of its name and artist is
+  then shown beside it, whatever its edition. `check_again` matches an album that is not
+  completed, or needs a look, again now. `complete_again` undoes Don't complete. None of
+  them adds songs, `change_edition` included: the chosen edition's songs are added when
+  someone uses one. The page's checks apply: once someone has used a song added to an
+  album, its edition stays and it cannot be left with its own songs; songs added but not
+  used are taken out first, by the cleanup's rule and only with Navidrome's usage records,
+  and their old IDs are answered "not found" from then on; an album that is part of
+  another album's release is acted on through
+  that album; one action runs for an album at a time and one library write at a time;
+  and nothing is checked again while the catalog rests after errors. Don't complete of an
+  album nothing was added to is done at once (`finished`). The other actions run in the
+  background; the answer waits a few seconds and says `running`, `finished` or `failed`
+  with the dashboard's message. Several albums are done one call after another.
   The call needs an `idempotency_key`, which stands for one action. The key is taken
   before the action starts, so of two calls with one key only one carries an action out:
   the same input joins the first call and gets that action's own result with
@@ -231,18 +254,18 @@ Configured server AI can still fail at runtime.
   newest 500 of them, and a restart forgets them all. After that the same call is a new
   action. An agent therefore does not rely on the key alone after an uncertain result
   (an error, a timeout, a `running` or `unknown` result): it reads the album with
-  `get_review_list` and its ID first. `last_action` says how the last action went, and
-  `in_review_list` whether the album still waits. A rematch can leave an album in the
-  list, so being in the list does not show that nothing happened. The agent sends the
-  action again only when no action is running and the person decides so. A result that
-  says nothing was started (`refused`, `busy`, `catalog_resting`, `not_started`,
-  `not_in_review_list`) stays that key's result, so a later attempt is a new action
-  with a new key.
+  `get_album_completion` and its ID first. `last_action` says how the last action went,
+  and `list` which list holds the album now. A check can leave an album in the same list,
+  so its being there does not show that nothing happened. The agent sends the action again
+  only when no action is running and the person decides so. A result that says nothing was
+  started (`refused`, `busy`, `catalog_resting`, `not_started`, `no_match`) stays that
+  key's result, so a later attempt is a new action with a new key.
 - `get_server_status` (the `admin` permission, a Navidrome administrator) returns a
   read-only summary of what **Diagnostics** shows: the versions of Shijhon, Navidrome and
   the database schema, whether Navidrome answers, the catalog's state, each add-on's
   name and state (`ok`, `off`, `needs_sign_in`, `manifest_unreachable`, `cooling_down`,
-  `failing` or `not_checked`), the review list's length, the cleanup's mode and last
+  `failing` or `not_checked`), how many albums need a look on the Library page
+  (`albums_needing_a_look`), the cleanup's mode and last
   check, whether saved settings wait for a restart, and `needs_attention` in sentences.
   An add-on that needs its operator to sign in names its sign-in page only when that
   address has no query string, no fragment and no user part. The summary holds no other
@@ -313,11 +336,10 @@ existing worker preflights, including after acquisition waits and before placeme
 An addition to the library is checked against its connection before every release and
 again where files are written: once the connection is revoked, loses `add`, or its OAuth
 client is no longer registered, the request stops, its remaining releases are not added,
-and its status says so. A review-list action started by an agent is checked the same way,
+and its status says so. An album action started by an agent is checked the same way,
 against the `admin` permission and the account's administrator role: before it starts,
-where a fill writes files, and after every wait immediately before a decision is
-forgotten or recorded, so a keep or a rematch that waited changes nothing once the
-agent's access has ended. A restart continues an unfinished addition where it stopped,
+where it writes files, and after every wait immediately before a decision is recorded,
+so an action that waited changes nothing once the agent's access has ended. A restart continues an unfinished addition where it stopped,
 while its connection still allows it; adding a release that is in the library writes
 nothing. A release that a stopped request had written before a restart, and that the
 restart may no longer add for the account, stays in the server's library and is reported
@@ -343,9 +365,9 @@ Personal OAuth access requires current identity and configured-library access. G
 requests and preparation jobs remain bound to the immutable owner and connection.
 The `add` permission adds to the connected account's own library only, counted for that
 account. The `admin` permission is the only one that reaches beyond the account, and
-only for the review list and the read-only status: whether the account is a Navidrome
-administrator is asked of Navidrome at every call and at each write of a fill it
-started, never taken from the sign-in. It gives no access to settings, add-on addresses,
+only for the Library page's albums and the read-only status: whether the account is a
+Navidrome administrator is asked of Navidrome at every call and at each write of an
+action it started, never taken from the sign-in. It gives no access to settings, add-on addresses,
 credentials or other accounts' data.
 The `settings` permission permits only the connected account's approved model choice.
 It grants no administrator rights or authority to change host endpoints, credentials,

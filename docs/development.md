@@ -34,7 +34,8 @@ slow without KVM). [NixOS](nixos.md) covers the service, and
 - `tests/acceptance/test_<letter>_*.py`: against a real, disposable Navidrome. A, requests
   passed on as they are; B, credentials and who the caller is; C, placeholder audio and
   adding releases; D, tags; E, IDs that survive; F, owned files left alone; G, catalog
-  views; I, fills and the library pass; J, search and catalog entries, in JSON and XML;
+  views; I, completing albums you own part of and the background check; J, search and
+  catalog entries, in JSON and XML;
   K, delivery from add-ons; L, owned recordings behind placeholders; M, the cleanup and
   the usage export; N, the network policy; Q, the dashboard; R, stops in the middle of
   library writes, and playlists (discovery, described, imports, music facts); S, the
@@ -42,7 +43,7 @@ slow without KVM). [NixOS](nixos.md) covers the service, and
   agent access and personal access have modules named for them.
 - `tests/harness/`: what the suites share: a Navidrome per test module, synthetic albums,
   a test client for every login style, a scriptable add-on, a fake AudioMuse-AI with the
-  answers of its source, the made-up catalog's records with injected failures.
+  answers of its source, and the made-up catalog's records with injected failures.
 - `tests/demo-catalog`: the made-up catalog the tests use (`kind = "demo"`), a
   development-only package that the wheel and the image do not contain.
 
@@ -65,7 +66,8 @@ starts (`SourceRefresh.run`).
 
 When matching or title normalization changes can turn a negative album match into a
 match, increment `MATCH_REVISION` in `matching/matcher.py`. This lets existing negative
-results be checked again without discarding saved fill plans or owner decisions.
+results be checked again without discarding the plans of albums shown complete or
+administrators' decisions.
 
 ### The setup script
 
@@ -73,7 +75,24 @@ results be checked again without discarding saved fill plans or owner decisions.
 `tests/unit/test_setup_script.py` runs it with a stand-in `docker` that records every
 call. `uvx --from shellcheck-py shellcheck -s sh setup.sh` must be clean. Rehearse a change
 with real Docker too, in a temporary checkout with a music folder and a Compose project
-name (`COMPOSE_PROJECT_NAME`) of its own, and remove its volumes afterwards.
+name (`COMPOSE_PROJECT_NAME`) of its own, and remove its volumes afterwards. A temporary
+checkout is a development checkout, so the script builds the image there.
+
+The continuous integration does the same on Linux in its `setup` job: `setup.sh` without
+questions, with invented music, then `tools/smoke.py` through Shijhon's address (`ping`, a
+scan, `search3` finding the song, and the song's stream at its full size). The script works
+against any installation: `python3 tools/smoke.py --url http://127.0.0.1:4533 --user NAME
+--password-file FILE --query TITLE`. Its `image` job builds the image natively on
+`linux/amd64` and `linux/arm64`. The workflows' actions are pinned to commits, with the
+release in a comment; `uvx --from actionlint-py actionlint` checks them.
+
+### The practice restore on a Mac
+
+`shijhon practice-restore` starts its throwaway Navidrome on Linux only, where Navidrome can
+trust a user header from its own socket alone. On a Mac, `SHIJHON_PRACTICE_LOOPBACK=1`
+lets it trust loopback instead for the practice's short life, so that the tests cover it;
+any local process could then ask that Navidrome about the copy meanwhile, so never set it
+for an installation.
 
 ### Tests with real add-ons and an audio player
 
@@ -108,10 +127,11 @@ schema:
     FLAC placeholder) plays.
 11. What Navidrome does alone stays as it is: lyrics, genres, random and starred lists,
     your own covers.
-12. A radio started from a catalog song and from a catalog artist, with Last.fm set up
-    on the Playlists page, and once by an account without Last.fm (ListenBrainz alone):
-    it has songs, they play, and one of them can be added to a playlist. Similar artists
-    on a catalog artist's page open.
+12. A radio started from a catalog song and from a catalog artist, and from a song and an
+    artist in your library, with Last.fm set up on the Playlists page, and once by an
+    account without Last.fm (ListenBrainz alone): it has catalog songs and your own, they
+    play, and one of them can be added to a playlist. Similar artists on a catalog
+    artist's page and on a library artist's page open.
 
 ## The development instance
 
@@ -138,12 +158,12 @@ Under `src/shijhon/`:
 | `proxy/` | The app-facing proxy: forwarding, credentials first, who the client is, Subsonic answers in JSON and XML |
 | `navidrome/` | Shijhon's own calls to Navidrome, startup checks, scans, usage and the usage export |
 | `catalog/` | The catalog interface, adapters as plugins, the contract kit, caching, edition de-duplication, covers, the catalog of an add-on |
-| `views/` | Catalog items as apps see them: IDs, entries shaped like Navidrome's, additions to searches and artist pages, albums shown complete, radio from catalog items (similar songs and artists), actions that add a release |
+| `views/` | Catalog items as apps see them: IDs, entries shaped like Navidrome's, additions to searches and artist pages, albums shown complete, radio (similar songs and artists), actions that add a release |
 | `placeholders/` | Writing releases into the library and recovering interrupted writes; the silent files and their tags |
-| `matching/`, `fill/` | Matching an owned album with a catalog release; fills, the library pass, and the track lists of added releases read again |
+| `matching/`, `fill/` | Matching an owned album with a catalog release; completing it when it is used, an administrator's edition changes, the background check, and the track lists of added releases read again |
 | `delivery/` | Add-ons: the protocol client, routing and streaming, DASH, download-first, limits, warm-ahead, the network policy |
 | `playlists/` | Discovery mixes, described playlists and playlist imports: frozen previews, listening-history and AI connections, Last.fm's similar songs and artists and ListenBrainz's listened together (`listenbrainz.py`), verified publication to Navidrome |
-| `agents/` | OAuth sign-in and the MCP tools for remote agents ([agent access](agent-access.md)): playlists, song facts, catalog releases added to an account's library (`library.py`), and an administrator's review list and server status (`admin.py`) |
+| `agents/` | OAuth sign-in and the MCP tools for remote agents ([agent access](agent-access.md)): playlists, song facts, catalog releases added to an account's library (`library.py`), and an administrator's album completion and server status (`admin.py`) |
 | `music_imports/` | Private reviewed imports of retained original music files: staging, header checks, publication, removal and restore ([music imports](music-imports.md)) |
 | `downloads/` | Account-scoped playlist audio preparation, saved jobs and progress; uses the ordinary verified download path |
 | `artist_lists/` | Each artist of files that name several in one text: the exact-names check, the catalogs' lists, the stop-safe write of library files, the background pass ([how it works](how-it-works.md#each-artist-of-a-joined-credit)) |
@@ -196,7 +216,7 @@ is a complete example.
 `aclose`, and optionally `check` (one small request for the dashboard's "Check now"),
 `album_of` (the album of a song that does not name it) and `remember` (for a catalog
 that cannot be asked for one song). It only fetches and translates: caching, request
-coalescing, edition de-duplication and the library pass's pacing are Shijhon's.
+coalescing, edition de-duplication and the background check's pacing are Shijhon's.
 
 - `key`: lower-case letters and digits, starting with a letter. It is in every ID and
   saved match (`sh.al.<key>.<id>`): never change it once a library holds its items.
@@ -205,8 +225,8 @@ coalescing, edition de-duplication and the library pass's pacing are Shijhon's.
 - Items are complete and typed as `model` says: lengths in milliseconds above 0, ISRCs in
   upper case, dates as `YYYY`, `YYYY-MM` or `YYYY-MM-DD`, tuples not lists, `explicit` and
   `clean` flags when the catalog has them.
-- A release whose tracks could not all be read says `incomplete`: it is never filled into
-  an album. One without disc and track numbers numbers them in its list's order and says
+- A release whose tracks could not all be read says `incomplete`: it never completes an
+  album. One without disc and track numbers numbers them in its list's order and says
   `numbered = False`.
 - An artwork template is an http(s) address with `{w}` and `{h}` where the size goes,
   nothing else left open. `artwork(url)` fetches only the catalog's own image addresses,
@@ -348,11 +368,44 @@ uv run python tools/scale.py --storage /path/on/the/storage --count 20000
 The storage folder must be outside every music library a Navidrome watches. Results go
 to `var/scale/<time>-<count>/`. `--help` lists the options.
 
+### A release and its image
+
+A release's version is in `pyproject.toml`, `src/shijhon/__init__.py`, the image
+`packaging/compose.yaml` pulls, the tag the quick starts check out (`README.md`,
+`docs/quick-start.md`) and the NixOS guides' flake references (`docs/nixos.md`,
+`docs/reference/nixos.md`). `tests/unit/test_release_version.py` checks that they agree.
+
+Pushing the tag `v<version>` to the public repository runs
+`.github/workflows/release.yml`. It checks that the tag, `pyproject.toml` and
+`packaging/compose.yaml` name the same version, builds the Dockerfile for `linux/amd64` and
+`linux/arm64`, and pushes the image to the GitHub container registry as
+`ghcr.io/jasshl/shijhon:<version>`, and as `latest` unless the version is a pre-release
+(anything other than digits and dots). The image carries the OCI labels and annotations
+(source, version, revision, license) and a software bill of materials. Then the workflow
+waits up to half an hour for the tag's GitHub release, made by hand, and attaches the
+package lists to it. Run it again by hand (`workflow_dispatch`, with the tag) to rebuild a
+release's image or to attach the lists later. The first push creates the package on the
+registry; check once that its visibility is public.
+
 ### Publishing an image
 
-This project publishes the Dockerfile, not an image. [NOTICE](../NOTICE) says what someone
-who publishes a built image passes on with it. The commands for that:
+[NOTICE](../NOTICE) says what is passed on with an image built from the Dockerfile,
+including the one the project publishes, and how its source obligations are met:
 
-- `uv export --no-dev` lists the Python packages in the image at their exact versions;
-  `pip download --no-binary :all: <name>==<version>` fetches one's source distribution.
-- `dpkg-query -W`, run in the image, lists the Debian packages and their versions.
+- Shijhon's Corresponding Source is the public repository at the release's tag, with the
+  Dockerfile and `uv.lock` the build follows. The license, NOTICE and the packages' license
+  texts are in the image.
+- The image lists what it holds in `/usr/share/doc/shijhon/`. `python-packages.txt` is
+  `uv export --frozen --no-dev --no-emit-project`: every Python package at its exact
+  version, with its files' hashes; `pip download --no-binary :all: --no-deps
+  <name>==<version>` fetches one's source distribution from PyPI. `debian-packages.txt` is
+  `dpkg-query -W` with each package's source package and version, whose sources are at
+  `snapshot.debian.org`. With catalog adapters, `adapter-packages.txt` lists what they
+  added.
+- For the published image, the release workflow attaches `python-packages.txt`,
+  `debian-packages-amd64.txt`, `debian-packages-arm64.txt` and `image-sources.txt` (the
+  image's digest, the commit, the base image and where the sources are) to the GitHub
+  release.
+
+To read the lists of any image: `docker run --rm --entrypoint cat <image>
+/usr/share/doc/shijhon/debian-packages.txt`.

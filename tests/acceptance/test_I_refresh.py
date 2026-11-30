@@ -6,12 +6,12 @@ favorites stay), nothing is removed - tracks the release no longer lists stay - 
 track that would take another song's position is left out. A release of another catalog
 is not refreshed.
 
-The library pass does less of this by itself for the releases in the library, each from
-time to time: tracks the catalog added become placeholders where no song is, and a silent
-placeholder gets a length the catalog corrected. Nothing else changes - titles, credits,
-ISRCs, track numbers, song IDs, owned files and delivered audio stay, and what the catalog
-lists differently is counted as left alone. Its dry run only counts; a catalog that fails
-leaves everything as it is.
+The background check does less of this by itself for the releases in the library, each
+from time to time: tracks the catalog added become placeholders where no song is, and a
+silent placeholder gets a length the catalog corrected. Nothing else changes - titles,
+credits, ISRCs, track numbers, song IDs, owned files and delivered audio stay, and what the
+catalog lists differently is counted as left alone. What it reads is applied (there is no
+dry run); a catalog that fails leaves everything as it is.
 """
 
 from __future__ import annotations
@@ -43,7 +43,8 @@ OWNED = Album(
 )
 RELEASE_PATH = "albums/900000021"  # the fixture release that fills it
 CATALOG_ONLY = "albums/900000296"  # a 13-track album nobody owns a song of
-# The library pass's readings: an owned album a 19-track release fills, and catalog albums.
+# The background check's readings: an owned album a 19-track release fills, and catalog
+# albums.
 SOUNDTRACK = Album(
     "Uma Okafor",
     "Bright Wolves 2 (Original Motion Picture Soundtrack)",
@@ -75,7 +76,7 @@ def world(
     write_album(nd.music, OWNED)
     write_album(nd.music, SOUNDTRACK)
     nd.scan(full=True)
-    fill = {"enabled": True, "auto_min_songs": 1, "library_pass": "off",
+    fill = {"enabled": True, "pass_start_seconds": 3600,  # (run by hand below)
             "background_pause_seconds": 0, "open_budget_seconds": 15,
             "pass_requests_per_second": 50}  # fmt: skip
     with delivery_world(
@@ -212,7 +213,7 @@ def test_a_catalog_album_s_renumbering_is_applied_as_a_whole(
     assert after[0]["id"] == before[first]["id"] and after[0]["title"] == first
 
 
-# --- the library pass reads added releases' track lists again ---------------------------
+# --- the background check reads added releases' track lists again ----------------------
 
 
 def track_lists(world: DeliveryWorld) -> TrackLists:
@@ -240,27 +241,23 @@ def only_due(world: DeliveryWorld, *refs: str, days: float = 31.0) -> None:
     world.server.call(settle)
 
 
-def read_again(
-    world: DeliveryWorld, *refs: str, dry_run: bool = False, days: float = 31.0
-) -> dict[str, int] | None:
+def read_again(world: DeliveryWorld, *refs: str, days: float = 31.0) -> dict[str, int] | None:
     """A run of the track lists ``days`` from now, with only ``refs`` due."""
     only_due(world, *refs, days=days)
     lists = track_lists(world)
-    return world.server.call(lambda: lists.run(dry_run=dry_run, run_seconds=6 * 3600))
+    return world.server.call(lambda: lists.run(run_seconds=6 * 3600))
 
 
-def run_pass(world: DeliveryWorld, mode: str) -> None:
+def run_check(world: DeliveryWorld) -> None:
+    """One run of the background check: its albums, then the track lists that are due."""
     library_pass = world.services.library_pass
     assert library_pass is not None
-    library_pass.mode = mode  # type: ignore[assignment]
 
     async def run() -> None:
+        assert library_pass is not None
         assert await library_pass.run_once() is not None
 
-    try:
-        world.server.call(run)
-    finally:
-        library_pass.mode = "off"
+    world.server.call(run)
 
 
 def commit(world: DeliveryWorld, replay: Replay, path: str) -> tuple[str, str]:
@@ -439,9 +436,9 @@ def test_a_filled_album_gains_tracks_and_its_owned_files_stay(
         assert (after[title]["id"], after[title]["track"]) == (song["id"], song["track"]), title
 
 
-def test_a_dry_run_counts_and_the_pass_switched_on_applies(
-    world: DeliveryWorld, replay: Replay
-) -> None:
+def test_the_background_check_applies_what_it_reads(world: DeliveryWorld, replay: Replay) -> None:
+    """There is no dry run: the check's reading adds the track the catalog added and
+    corrects the length at once, and a release read a moment ago is not asked again."""
     ref, album = commit(world, replay, DRY)
     before = songs(world, album)
     record = replay.by_path[DRY]
@@ -452,16 +449,10 @@ def test_a_dry_run_counts_and_the_pass_switched_on_applies(
     rows.append(gained(rows[-1], "900000997", "Bonus Stone", len(rows) + 1))
     try:
         only_due(world, ref)
-        run_pass(world, "dry_run")
-        assert songs(world, album) == before  # nothing written
-        assert reading(world, ref) == {
-            "outcome": "pending", "added": 1, "updated": 1, "left_out": 0, "reason": None
-        }  # fmt: skip
         asked = replay.log.count(DRY)
-        run_pass(world, "dry_run")  # read a moment ago: a dry run does not ask again
-        assert replay.log.count(DRY) == asked
-        only_due(world, ref)  # (the pass's own albums' releases aside)
-        run_pass(world, "on")  # ... and the pass switched on applies it at once
+        run_check(world)
+        assert replay.log.count(DRY) == asked + 1
+        run_check(world)  # read a moment ago: not asked again
         assert replay.log.count(DRY) == asked + 1
     finally:
         replay.by_path[DRY] = original

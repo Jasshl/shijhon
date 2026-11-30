@@ -247,7 +247,7 @@ def test_playlist_disconnect_clears_credentials_and_pauses_personal_preparation(
             assert after["state"] == "paused"
             assert (await prep.repo.owner("owner"))["authorization"] is None
             assert await prep._claim() is None and not fetcher.calls
-            with pytest.raises(PreparationError, match="Connect your Navidrome"):
+            with pytest.raises(PreparationError, match="Downloads are disconnected"):
                 await prep.action("owner", "owner", ident, "resume")
 
     anyio.run(run)
@@ -325,8 +325,10 @@ def test_permission_change_pauses_at_existing_worker_preflights(
                     await app.oauth.revoke_token(token)
 
             if stage == "queued":
+                # Taken up locally; the grant is checked before any native step.
                 await invalidate()
-                assert await prep._claim() is None
+                work = await prep._claim()
+                await prep._work(*work)
             elif stage == "preparing":
                 work = await prep._claim()
                 await invalidate()
@@ -442,7 +444,7 @@ def test_manage_retry_cancel_restart_and_native_reauthorization(tmp_path: Path) 
                 },
             )
             assert retried["ok"]
-            cancelled = await call(
+            canceled = await call(
                 http,
                 tokens["access_token"],
                 "manage_audio_preparation",
@@ -451,7 +453,7 @@ def test_manage_retry_cancel_restart_and_native_reauthorization(tmp_path: Path) 
                     "action": "cancel",
                 },
             )
-            assert cancelled["batch"]["state"] == "cancelled"
+            assert canceled["batch"]["state"] == "canceled"
             assert (tmp_path / "other").is_file()
             assert not (tmp_path / "new").exists()
             connection = await app.service.repo.connection("owner")

@@ -40,7 +40,6 @@ def world(
         response = browser.submit(
             "playlists",
             {
-                "password": ADMIN_PASSWORD,
                 "history_user": "",
                 "backend": "api",
                 "endpoint": "https://model.invalid/v1",

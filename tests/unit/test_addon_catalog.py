@@ -1128,3 +1128,110 @@ async def test_the_list_of_catalogs_notes_a_manifest_that_says_sign_in() -> None
     assert await catalogs.catalogs(unanswered, set()) == []
     assert unanswered == {NAME}
     assert w.registry.needed == [(1, "sign_in", page, 0)]
+
+
+@pytest.mark.anyio
+async def test_requests_at_once_is_the_add_on_s_request_burst() -> None:
+    """What a view may ask at once (the radio's lookups): as many requests as the add-on's
+    limit lets go without waiting - its own burst, else the installation's - also through
+    the cache; none known without its limits."""
+    w = world(limits=Limits(5.0, 7, 0))
+    assert await w.catalog.requests_at_once() == 7
+    cached = CachedCatalog(w.catalog, ttl=60.0)
+    assert await cached.requests_at_once() == 7
+    plain = world(limits=Limits())  # (the installation's defaults)
+    assert await plain.catalog.requests_at_once() == pacing.DEFAULTS.request_burst
+    unpaced = world()
+    assert await unpaced.catalog.requests_at_once() is None
+    for each in (w, plain, unpaced):
+        await each.catalog.aclose()
+
+
+def radio_urgency() -> pacing.Urgency:
+    return pacing.Urgency(pacing.RADIO, yields=True)
+
+
+def drain_to(pace: AddonPace, tokens: int) -> None:
+    """The add-on's requests left to be had: ``tokens`` (a radio's needs one more than half
+    the burst)."""
+    pace._refill()
+    while pace._tokens > tokens + 1e-9:
+        assert pace._take() is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("listener_limit", [20, 5])
+async def test_a_listener_joining_a_radio_s_search_never_waits_at_the_radio_s_rank(
+    listener_limit: int,
+) -> None:
+    """A radio's search waits at the add-on's limit (half the burst is the listeners'); a
+    listener asking for the same search joins it (one request, through both caches - with
+    another count too, which the add-on's answer serves) and makes it a listener's: it
+    goes at once."""
+    w = world(limits=Limits(1.0, 10, 0))
+    assert w.pace is not None
+    cached = CachedCatalog(w.catalog, ttl=60.0)
+    await w.catalog.search("venn", 20)  # (the manifest read)
+    drain_to(w.pace, 5)
+    searches = w.server.asked.count("search")
+    async with anyio.create_task_group() as tg:
+
+        async def radio() -> None:
+            with pacing.urgent(radio_urgency()):
+                await cached.search("a", 20)
+
+        tg.start_soon(radio)
+        await anyio.sleep(0.05)
+        assert len(w.pace._requests) == 1  # (the radio's search, waiting)
+        started = time.monotonic()
+        with pacing.urgent(pacing.QUEUED):
+            found = await cached.search("a", listener_limit)
+        took = time.monotonic() - started
+    assert took < 0.3 and found.songs  # (without joining: a second, for the radio's turn)
+    assert w.server.asked.count("search") == searches + 1
+    await w.catalog.aclose()
+
+
+@pytest.mark.anyio
+async def test_a_play_joining_a_radio_s_manifest_read_has_it_read_as_a_play_s() -> None:
+    w = world(limits=Limits(1.0, 10, 0))
+    assert w.pace is not None
+    drain_to(w.pace, 5)
+    addon = w.registry.sources[0].addon
+    async with anyio.create_task_group() as tg:
+
+        async def radio() -> None:
+            with pacing.urgent(radio_urgency()):
+                await w.catalog.search("a", 5)  # (its manifest read first)
+
+        tg.start_soon(radio)
+        await anyio.sleep(0.05)
+        assert len(w.pace._requests) == 1  # (the radio's manifest read, waiting)
+        started = time.monotonic()
+        with pacing.urgent(pacing.PLAY):
+            await addon.manifest()
+        took = time.monotonic() - started
+    assert took < 0.3
+    assert w.server.asked.count("manifest.json") == 1
+    await w.catalog.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("radio", [True, False])
+async def test_an_identity_refresh_is_background_work_leaving_a_radio_s_reserve(
+    radio: bool,
+) -> None:
+    w = world()
+    source = w.registry.sources[0]
+    seen: list[tuple[int, bool]] = []
+
+    async def refresh(age: float, *, force: bool = False) -> Any:
+        urgency = pacing.current()
+        assert urgency is not None
+        seen.append((urgency.level, urgency.yields))
+
+    source.addon.refresh_manifest = refresh  # type: ignore[method-assign]
+    with pacing.urgent(radio_urgency() if radio else pacing.Urgency(pacing.QUEUED)):
+        await w.catalog._refresh_identity(source)  # type: ignore[arg-type]
+    assert seen == [(pacing.WARM, radio)]
+    await w.catalog.aclose()

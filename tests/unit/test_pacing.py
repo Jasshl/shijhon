@@ -452,7 +452,7 @@ async def test_a_blocked_turn_ends_nested_wait_records(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("operation", ["request", "open", "turn"])
-async def test_a_cancelled_turn_keeps_its_wait_record(operation: str) -> None:
+async def test_a_canceled_turn_keeps_its_wait_record(operation: str) -> None:
     pace = AddonPace(Limits(0.01, 1, 1))
     turns = pacing.Turns(1, "work limit")
     await pace.request()
@@ -493,10 +493,10 @@ async def test_many_waiting_requests_cost_a_look_each_not_a_look_by_all() -> Non
     looks = 0
     take = pace._take
 
-    def counted() -> float | None:
+    def counted(urgency: pacing.Urgency | None = None) -> float | None:
         nonlocal looks
         looks += 1
-        return take()
+        return take(urgency)
 
     pace._take = counted  # type: ignore[method-assign]
     done = 0
@@ -660,3 +660,21 @@ async def test_a_join_s_background_work_has_the_clients_own_timeouts() -> None:
         await _background(work)()
         assert pacing._LEFT.get() is not None
     assert inside == [None]
+
+
+@pytest.mark.anyio
+async def test_a_request_that_yields_leaves_half_the_burst_to_the_others() -> None:
+    """A radio's request (``Urgency.yields``) takes a turn only while half the burst is left
+    after it: the others always find one; with a burst of one it waits for a full bucket."""
+    now = [0.0]
+    pace = AddonPace(Limits(1.0, 10, 0), clock=lambda: now[0])
+    radio = pacing.Urgency(pacing.RADIO, yields=True)
+    taken = 0
+    while pace._take(radio) is None:
+        taken += 1
+    assert taken == 5 and pace._take(radio) == pytest.approx(1.0)  # (one more needs 6)
+    for _ in range(5):  # what is left is the others'
+        assert pace._take(pacing.Urgency(pacing.QUEUED)) is None
+    assert pace._take(radio) == pytest.approx(6.0)
+    one = AddonPace(Limits(1.0, 1, 0), clock=lambda: now[0])
+    assert one._take(radio) is None and one._take(radio) == pytest.approx(1.0)

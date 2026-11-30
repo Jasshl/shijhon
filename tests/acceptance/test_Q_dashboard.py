@@ -6,6 +6,7 @@ log line."""
 from __future__ import annotations
 
 import calendar
+import functools
 import html
 import importlib.metadata
 import json
@@ -25,6 +26,7 @@ from pydantic import SecretStr
 from shijhon import __version__
 from shijhon.access import AccessService, AccessUnavailable
 from shijhon.config import AddonSettings
+from shijhon.dashboard.core import SERVER_PAGES
 from shijhon.dashboard.status import scan_time
 from shijhon.delivery.netpolicy import PROJECT_URL, USER_AGENT
 from shijhon.delivery.pacing import Limits
@@ -68,6 +70,8 @@ TIME = re.compile(r'<time datetime="\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ" data-time="
 
 
 TIME_SCRIPT = f'<script src="{PATH}/static/times.js" defer></script>'
+FIND_SCRIPT = f'<script src="{PATH}/static/settings_find.js" defer></script>'
+DIAGNOSTICS_SCRIPT = f'<script src="{PATH}/static/diagnostics.js" defer></script>'
 
 
 def shown(page: str) -> str:
@@ -165,25 +169,30 @@ def steps_of(page: str) -> list[list[str]]:
 
 
 class _Folds(HTMLParser):
-    """A page's field ids and names, under a "More settings" and outside it, and whether
-    each "More settings" is open."""
+    """A page's field ids and names, under an "Advanced settings" and outside it, and those
+    one level deeper, under its "Rarely changed"; and whether each of them is open."""
 
     def __init__(self) -> None:
         super().__init__()
         self.inside: set[str] = set()
         self.outside: set[str] = set()
+        self.rare: set[str] = set()
         self.open: list[bool] = []
-        self._details: list[bool] = []  # per <details> around: whether it is one
+        self.rare_open: list[bool] = []
+        self._details: list[str] = []  # per <details> around: "more", "rare" or ""
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         a = {k: v or "" for k, v in attrs}
         if tag == "details":
-            more = "more-settings" in a.get("class", "").split()
-            self._details.append(more)
-            if more:
-                self.open.append("open" in a)
+            classes = a.get("class", "").split()
+            kind = "more" if "more-settings" in classes else ""
+            kind = "rare" if "more-rare" in classes else kind
+            (self.rare_open if kind == "rare" else self.open if kind else []).append("open" in a)
+            self._details.append(kind)
         found = {a[k] for k in ("id", "name") if a.get(k)}
         (self.inside if any(self._details) else self.outside).update(found)
+        if "rare" in self._details:
+            self.rare.update(found)
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "details":
@@ -244,7 +253,7 @@ def test_personal_users_sign_in_and_wrong_passwords_are_refused(browser: Browser
 
 
 def test_refresh_reauthentication_explains_preserved_library_choices(browser: Browser) -> None:
-    notice = "Sign in again to refresh your music. Your library choices are kept."
+    notice = "Sign in again to continue. Your settings and library choices are kept."
     ordinary = browser.get("sign-in")
     assert ordinary.status_code == 200 and notice not in ordinary.text
     changed_access = browser.get("sign-in?reason=access")
@@ -329,7 +338,7 @@ def test_every_page_names_its_author_its_license_and_its_source(
         f' AGPL-3.0-or-later \u00b7 <a href="{PROJECT_URL}" rel="noreferrer">Source</a></p>'
     )
     assert PROJECT_URL == "https://github.com/Jasshl/shijhon" and PROJECT_URL in USER_AGENT
-    assert importlib.metadata.version("shijhon") == __version__ == "0.10.0"
+    assert importlib.metadata.version("shijhon") == __version__ == "0.11.0"
     for page in PAGES:
         assert admin.get(page).text.count(legal) == 1, page
 
@@ -366,16 +375,28 @@ def test_every_page_renders(admin: Browser) -> None:
         assert '<span class="visually-hidden">Signed in as </span>admin</span>' in html
         assert response.headers["cache-control"] == "no-store"
         assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
-        # (The one script: times in the browser's zone, the server's without it.)
-        assert "<script" not in html.replace(TIME_SCRIPT, "")
+        # (The scripts: times in the browser's zone, the server's without it; and on the
+        # Server pages the sidebar's settings search, whose field opens a page of results
+        # without it.)
+        assert f'action="{PATH}/settings/find"' in html
+        assert (FIND_SCRIPT in html) == (page in SERVER_PAGES), page
+        # (Diagnostics has its Copy report button's.)
+        scripts = (TIME_SCRIPT, FIND_SCRIPT) + (
+            (DIAGNOSTICS_SCRIPT,) if page == "diagnostics" else ()
+        )
+        assert "<script" not in functools.reduce(lambda text, s: text.replace(s, ""), scripts, html)
         assert "built-in method" not in html and "bound method" not in html  # no Python objects
         # Every form that changes something carries the session's token.
         for action, fields in forms(html).items():
+            if action == f"{PATH}/settings/find":  # (a search: it changes nothing)
+                continue
             assert fields.get("csrf"), (page, action)
         assert not units_said_twice(html), page
-    library = admin.get("library").text  # this world matches no albums (fill is off)
-    assert "Albums are not matched now" in library and 'id="review"' not in library
-    assert 'name="auto_min_songs"' in library and 'name="library_pass"' in library
+    library = admin.get("library").text  # this world completes no albums (fill is off)
+    assert "Albums are not completed now: they show only your songs." in library
+    assert 'id="look"' not in library and 'id="completed"' not in library
+    assert 'name="enabled"' in library and 'name="refresh_track_lists"' in library
+    assert 'name="auto_min_songs"' not in library and 'name="library_pass"' not in library
 
 
 def test_the_playback_page_is_generated_from_the_settings(admin: Browser) -> None:
@@ -400,8 +421,17 @@ def test_the_playback_page_is_generated_from_the_settings(admin: Browser) -> Non
     assert 'value="2.5"' in budget and "Default 2.5 s, from the configuration" in budget
     assert 'inputmode="decimal"' in budget and 'type="text"' in budget
     assert 'type="number"' not in html
-    timeouts = row_of(html, "delivery-cooldown-timeouts")
-    assert 'inputmode="numeric"' in timeouts and "Default 2" in timeouts
+    # Two settings of one thing share a row: the errors and the timeouts before a cooldown.
+    cooldown = row_of(html, "delivery-cooldown-timeouts")
+    assert 'id="delivery-cooldown-errors"' in cooldown and 'inputmode="numeric"' in cooldown
+    assert ">Failures before cooldown</label>" in cooldown
+    assert "Default 3 errors or 2 timeouts" in cooldown
+    assert (
+        '<label class="visually-hidden" for="delivery-cooldown-timeouts">'
+        "Timeouts before cooldown</label>" in cooldown
+    )
+    length = row_of(html, "delivery-length-tolerance-percent")
+    assert 'id="delivery-length-tolerance-seconds"' in length and ">or</span>" in length
     start = row_of(html, "delivery-dash-start")
     assert '<option value="complete">When joined</option>' in start
     assert "tag-restart" not in row_of(html, "delivery-ahead-window-seconds")  # live
@@ -419,7 +449,7 @@ def test_the_settings_most_people_change_come_first(world: DeliveryWorld, admin:
     under one collapsed "More settings" (their group's ``more``), and none is left out. It
     opens for a row that has to be seen: a failed save's, or one saved just now."""
     from shijhon.dashboard import sections
-    from shijhon.dashboard.app import DOWNLOAD_LIMITS, PLAN_SETTINGS
+    from shijhon.dashboard.core import DOWNLOAD_LIMITS, PLAN_SETTINGS
     from shijhon.dashboard.fields import GROUPS
 
     on_cleanup = folds(admin.get("cleanup").text)
@@ -427,6 +457,7 @@ def test_the_settings_most_people_change_come_first(world: DeliveryWorld, admin:
     for page, section in {**pages, "cleanup": "cleanup"}.items():
         found = folds(admin.get(page).text)
         assert found.open == ([False] if page in pages else []), page  # one, collapsed
+        assert found.rare_open == ([False] if page in pages else []), page  # and one inside
         groups = {group.key: group for group in GROUPS[section]}
         for f in sections.fields_of(section, "sample" if section == "catalog" else "none"):
             here = {f.id, f.key}
@@ -436,9 +467,11 @@ def test_the_settings_most_people_change_come_first(world: DeliveryWorld, admin:
             if page == "playback" and f.key in PLAN_SETTINGS:  # the plan's: Add-ons
                 assert not here & (found.outside | found.inside), f.key
                 continue
-            more = groups.get(f.meta.group, GROUPS[section][-1]).more
+            group = groups.get(f.meta.group, GROUPS[section][-1])
+            more = group.more
             shown, hidden = (found.inside, found.outside) if more else (found.outside, found.inside)
             assert here & shown and not here & hidden, (page, f.key, more)
+            assert bool(here & found.rare) == group.rare, (page, f.key, group.rare)
     assert "search-budget-seconds" in folds(admin.get("catalog").text).inside  # the wait
     # An add-on's settings: its own first, then where it runs and its address; its time and
     # limits under its "More settings".
@@ -473,7 +506,69 @@ def test_the_settings_most_people_change_come_first(world: DeliveryWorld, admin:
         assert folds(again).open == [False] and ">1 changed</span>" in again
     finally:
         assert admin.submit("playback", {"warm_ahead_depth": "2"}).status_code == 303
-    assert "changed</span>" not in admin.get("playback").text
+    assert 'class="more-changed"' not in admin.get("playback").text
+
+
+def test_rarely_changed_settings_open_when_they_need_to_be_seen(admin: Browser) -> None:
+    """ "Rarely changed" inside "Advanced settings" opens, with it, for a failed save of one
+    of its rows and for a search result that leads to one; a row under "Advanced settings"
+    alone opens that one only."""
+    assert (lambda f: (f.open, f.rare_open))(
+        folds(admin.submit("playback", {"pin_ttl_seconds": "abc"}).text)
+    ) == ([True], [True])
+    assert (lambda f: (f.open, f.rare_open))(
+        folds(admin.submit("playback", {"seek_timeout_seconds": "abc"}).text)
+    ) == ([True], [False])
+    for page, show, levels in (
+        ("playback", "delivery-pin-ttl-seconds", ([True], [True])),
+        ("playback", "delivery-cooldown-timeouts", ([True], [False])),  # a pair's second
+        ("playback", "delivery-budget-seconds", ([False], [False])),  # shown first
+        ("playback", "nothing-here", ([False], [False])),
+        ("library", "fill-pass-start-seconds", ([True], [True])),
+        ("catalog", "search-budget-seconds", ([True], [False])),  # the wait: its own form
+    ):
+        found = folds(admin.get(f"{page}?show={show}").text)
+        assert (found.open, found.rare_open) == levels, (page, show)
+
+
+def test_a_setting_is_found_by_its_words(world: DeliveryWorld, admin: Browser) -> None:
+    """The sidebar's field finds a setting by its label, its key or its description: as a
+    page of results without JavaScript, and as one list for the browser's script. A result
+    links to its page, opening the folds it is in."""
+    page = admin.get("settings/find?q=cooldown")
+    assert page.status_code == 200 and "<h1>Find a setting</h1>" in page.text
+    results = re.findall(r'<li><a href="([^"]+)">([^<]+)</a>', page.text)
+    assert results[0] == (
+        f"{PATH}/playback?show=delivery-cooldown-seconds#delivery-cooldown-seconds",
+        "Cooldown",
+    )
+    assert "Playback \u203a Advanced settings \u203a Add-ons that fail" in page.text
+    # By key; the second of a row's two settings links to its own control.
+    key = admin.get("settings/find?q=length_tolerance_percent").text
+    assert f"{PATH}/playback?show=delivery-length-tolerance-percent#" in key
+    # By a word of the description only, and across pages; a page shown first: no "show".
+    words = admin.get("settings/find?q=placeholder").text
+    assert f'href="{PATH}/cleanup#delivery-delivered-days"' in words
+    assert "Rarely changed" in admin.get("settings/find?q=link reuse").text
+    assert f'href="{PATH}/addons#plan"' in admin.get("settings/find?q=ready add-on").text
+    none = admin.get("settings/find?q=zzzz nothing").text
+    assert "No setting matches" in none and "<ol" not in none
+    # The browser's list: asked once, then unchanged.
+    listed = admin.get("settings/find.json")
+    assert listed.status_code == 200 and listed.headers["content-type"] == "application/json"
+    items = listed.json()
+    keys = {item["k"] for item in items}
+    assert {"delivery.cooldown_seconds", "search.budget_seconds", "notifications.urls"} <= keys
+    assert "delivery.ready_checks" in keys and "search.min_query_length" not in keys  # file only
+    assert "playlists.allow_private_api" not in keys
+    again = admin.get("settings/find.json", headers={"if-none-match": listed.headers["etag"]})
+    assert again.status_code == 304
+    # Only for administrators.
+    stranger = Browser(world.server.base_url)
+    try:
+        assert stranger.get("settings/find?q=cooldown").status_code in (303, 401, 403)
+    finally:
+        stranger.close()
 
 
 def test_number_fields_take_a_comma_or_a_dot(world: DeliveryWorld, admin: Browser) -> None:
@@ -526,13 +621,17 @@ def test_a_new_plan_takes_effect_at_once(world: DeliveryWorld, admin: Browser) -
     one, two = world.add_source(first), world.add_source(second)
     song, _, audio = world.placeholder_track("dash-route", [first, second])
     try:
-        assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+        assert world.client().request("stream", {"id": song}).content == world.final_form(
+            song, audio
+        )
         assert first.requests("audio") and not second.requests("audio")
         saved = post_plan(admin, plan([two], [one]))
         assert saved.status_code == 200 and saved.json() == {"saved": True}
         world.services.deliverer.forget(song)
         first.clear()
-        assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+        assert world.client().request("stream", {"id": song}).content == world.final_form(
+            song, audio
+        )
         assert second.requests("audio") and not first.requests("audio")
     finally:
         world.clear_sources()
@@ -736,7 +835,7 @@ def test_choosing_another_catalog_shows_its_settings_and_what_it_says(
     page = admin.get("catalog").text
     assert 'name="shown-kind" value="sample"' in page
     assert "Sample catalog, region <code>xx</code>" in admin.get("diagnostics").text
-    assert ">Demo (invented data)</option>" in page and "are invented" not in page
+    assert ">Demo (invented data) (legacy)</option>" in page and "are invented" not in page
     try:
         assert admin.submit("catalog", {"kind": "demo"}).status_code == 303
         assert saved_rows(world, "catalog") == {"kind": '"demo"'}
@@ -754,53 +853,45 @@ def test_choosing_another_catalog_shows_its_settings_and_what_it_says(
     assert 'id="catalog-token"' in admin.get("catalog").text
 
 
-def test_an_add_on_s_catalog_is_a_kind_with_the_add_ons_to_choose_from(
-    world: DeliveryWorld, admin: Browser
-) -> None:
-    """The kind is built in, and its one setting names one of the list's add-ons. Choosing
-    the kind is the first of two steps: the page then has its setting to enter, with
-    nothing refused and nothing saved; the save with the add-on stores both."""
+def test_the_catalog_is_one_choice_saved_once(world: DeliveryWorld, admin: Browser) -> None:
+    """The Catalog page's one select lists None, each add-on that supplies a catalog and
+    the installed adapters as legacy; choosing an add-on is one save, which stores the kind
+    with the add-on. An add-on without a catalog is neither listed nor accepted."""
     world.clear_sources()
     world.add_source(world.addon("Holder", catalog=FakeCatalog()))
-    assert ">An add-on's catalog</option>" in html.unescape(admin.get("catalog").text)
+    world.add_source(world.addon("Plain"))
+    page = html.unescape(admin.get("catalog").text)
+    choice = row_of(page, "catalog-kind")
+    assert '<option value="addon:Holder">Holder</option>' in choice
+    assert "Plain" not in choice and "An add-on's catalog" not in choice
+    assert ">Sample catalog (legacy)</option>" in choice
+    assert 'id="catalog-addon"' not in page  # (the add-on is chosen in the one select)
     before = saved_rows(world, "catalog")
     try:
-        first = admin.submit("catalog", {"kind": "addon"})
-        assert first.status_code == 200
-        page = html.unescape(first.text)
-        assert "Nothing is saved yet. Enter this catalog's settings, then save." in page
-        assert "Not saved" not in page and "Nothing saved" not in page
-        assert "is-invalid" not in page and "field-error" not in page
-        assert "aria-invalid" not in page and "Enter the name of the add-on" not in page
-        assert 'name="shown-kind" value="addon"' in page
-        row = row_of(first.text, "catalog-addon")
-        assert "<select" in row and '<option value="Holder">Holder</option>' in row
-        assert "It needs a catalog of its own" in row
+        plain = admin.submit("catalog", {"kind": "addon:Plain"})
+        assert plain.status_code == 400 and "Not saved" in plain.text
+        assert "Choose one of the listed add-ons." in row_of(plain.text, "catalog-kind")
+        assert 'href="#catalog-kind"' in plain.text  # (the notice links to the choice)
         assert saved_rows(world, "catalog") == before == {}
-        assert "Nothing is saved yet" not in admin.get("catalog").text  # (that answer only)
-        # The second step, with the kind's setting on the form: without the add-on, or
-        # with one that is not in the list, it is refused and the setting marked.
-        chosen = {"kind": "addon", "shown-kind": "addon"}
-        empty = admin.submit("catalog", {**chosen, "addon": ""})
-        assert empty.status_code == 400 and "Not saved" in empty.text
-        assert "Nothing is saved yet" not in empty.text
-        row = row_of(empty.text, "catalog-addon")
-        assert (
-            "is-invalid" in row and "Enter the name of the add-on to take the catalog from." in row
-        )
-        unknown = admin.submit("catalog", {**chosen, "addon": "Nobody"})
-        assert unknown.status_code == 400 and "Choose one of the listed add-ons." in unknown.text
-        assert saved_rows(world, "catalog") == {}
-        assert admin.submit("catalog", {**chosen, "addon": "Holder"}).status_code == 303
+        saved = admin.submit("catalog", {"kind": "addon:Holder"})
+        assert saved.status_code == 303
         # (With the kind its settings are for, as every adapter's saved settings.)
         assert saved_rows(world, "catalog") == {
             "kind": '"addon"',
             "addon": '"Holder"',
             "(adapter)": '"addon"',
         }
-        page = admin.get("catalog").text
-        assert '<option value="Holder" selected>Holder</option>' in page
-        assert "Restart needed" in admin.get("addons").text  # the catalog starts then
+        page = html.unescape(admin.get("catalog").text)
+        assert '<option value="addon:Holder" selected>Holder</option>' in page
+        waiting = html.unescape(admin.get("addons").text)
+        assert "Restart needed" in waiting  # the catalog starts then
+        # (One choice on the page, so one waiting setting: not also the add-on's row.)
+        assert "1 saved setting applies after Shijhon restarts: Catalog (Catalog)." in waiting
+        # An add-on chosen that no longer has a catalog stays chosen, and says why.
+        world.clear_sources()
+        world.add_source(world.addon("Holder"))
+        choice = row_of(html.unescape(admin.get("catalog").text), "catalog-kind")
+        assert '<option value="addon:Holder" selected>Holder (no catalog)</option>' in choice
     finally:
         assert admin.submit("catalog", {"kind": "sample"}).status_code == 303
     assert saved_rows(world, "catalog") == {}
@@ -836,6 +927,44 @@ def test_the_wait_for_the_catalog_is_set_on_the_catalog_page(
         back = admin.submit("catalog", {"budget_seconds": "8"}, "catalog/wait")
         assert back.status_code == 303
     assert saved_rows(world, "search") == {} and additions.budget == 8.0
+
+
+def test_the_radio_s_refresh_and_varied_picks_are_set_on_the_catalog_page(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    """With the wait for the catalog: how old a saved radio may get before it is made again
+    (a day), and whether a few of its songs are picked at random from its top (on); both
+    applied at once."""
+    additions, radio = world.services.additions, world.services.radio
+    assert additions is not None and additions.discographies is not None and radio is not None
+    discographies = additions.discographies
+    assert discographies.radio_max_age == 86400 and discographies.max_age == 7 * 86400
+    page = admin.get("catalog").text
+    assert "Searches, artist pages and radio" in page
+    age = row_of(page, "search-radio-max-age-days")
+    assert "Refresh radios after" in age and 'value="1"' in age and "Applies after" not in age
+    varied = row_of(page, "search-radio-varied-picks")
+    assert "Vary the songs of a radio" in varied and "checked" in varied
+    was = radio.varied
+    try:
+        saved = admin.submit(
+            "catalog",
+            {"radio_max_age_days": "2", "radio_varied_picks": "false"},
+            "catalog/wait",
+        )
+        assert saved.status_code == 303
+        rows = saved_rows(world, "search")
+        assert set(rows) == {"radio_max_age_days", "radio_varied_picks"}
+        assert float(rows["radio_max_age_days"]) == 2 and rows["radio_varied_picks"] == "false"
+        assert discographies.radio_max_age == 2 * 86400 and radio.varied is False
+        assert discographies.max_age == 7 * 86400  # (discographies keep theirs)
+    finally:
+        back = admin.submit(
+            "catalog", {"radio_max_age_days": "1", "radio_varied_picks": "true"}, "catalog/wait"
+        )
+        assert back.status_code == 303
+        radio.varied = was
+    assert saved_rows(world, "search") == {} and discographies.radio_max_age == 86400
 
 
 # --- restart --------------------------------------------------------------------------------
@@ -914,7 +1043,7 @@ def test_restart_is_offered_where_a_restart_is_asked_for(
     and nowhere where nothing would start Shijhon again after it stopped."""
     world.clear_sources()
     world.add_source(world.addon("Holder", catalog=FakeCatalog()))
-    chosen = {"kind": "addon", "shown-kind": "addon", "addon": "Holder"}
+    chosen = {"kind": "addon:Holder"}
     try:
         assert admin.submit("catalog", chosen).status_code == 303
         page = admin.get("catalog").text
@@ -989,10 +1118,7 @@ def test_a_catalog_chosen_on_the_dashboard_starts_with_one_press(
         try:
             assert admin.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
             assert "Restart Shijhon" not in admin.get("catalog").text
-            # (The first step: the page with the kind's setting; nothing saved yet.)
-            assert admin.submit("catalog", {"kind": "addon"}).status_code == 200
-            chosen = {"kind": "addon", "shown-kind": "addon", "addon": "Holder"}
-            assert admin.submit("catalog", chosen).status_code == 303
+            assert admin.submit("catalog", {"kind": "addon:Holder"}).status_code == 303
             page = admin.get("catalog").text
             status = page[page.index('id="status-title"') :]
             status = status[: status.index("</section>")]
@@ -1002,6 +1128,64 @@ def test_a_catalog_chosen_on_the_dashboard_starts_with_one_press(
             assert pressed.status_code == 303 and pressed.headers["location"].endswith("catalog")
             time.sleep(0.8)
             assert asked == ["restart"]
+        finally:
+            admin.close()
+
+
+def test_the_add_ons_page_offers_an_add_on_s_catalog_while_none_is_chosen(
+    world: DeliveryWorld, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """No catalog chosen: the Add-ons page says that apps show only the library, marks the
+    add-ons that supply a catalog, and "Use its catalog" saves that choice and restarts
+    Shijhon. A new add-on with a catalog points to that button."""
+    with delivery_world(world.nd, tmp_path_factory.mktemp("offered-catalog")) as fresh:
+        asked: list[str] = []
+        holder = fresh.add_source(fresh.addon("Holder", catalog=FakeCatalog()))
+        plain = fresh.add_source(fresh.addon("Plain"))
+        admin = Browser(fresh.server.base_url)
+        try:
+            assert admin.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
+            page = html.unescape(admin.get("addons").text)
+            assert "No catalog chosen" in page
+            assert "Apps show only your library until a catalog is chosen." in page
+            mine, others = page.split(f'id="addon-{holder}"', 1)[1].split(f'id="addon-{plain}"', 1)
+            assert "Has a catalog" in mine and "Has a catalog" not in others
+            assert f'action="{PATH}/addons/{holder}/catalog"' in mine
+            assert f"addons/{plain}/catalog" not in page
+            # Where nothing starts Shijhon again, the button says the catalog waits for it.
+            assert "Apps show it after Shijhon restarts." in mine
+            fresh.app.restarter = lambda: asked.append("restart")
+            mine = html.unescape(admin.get("addons").text).split(f'id="addon-{holder}"', 1)[1]
+            assert "Shijhon restarts to connect it; songs playing may stop." in mine
+            # A new add-on with a catalog: the confirmation points to the button.
+            shelf = fresh.addon("Shelf", catalog=FakeCatalog(), resources=("search", "catalog"))
+            added = admin.submit("addons", {"manifest": shelf.base_url, "reach": "loopback"})
+            assert added.status_code == 303 and "#addon-" in added.headers["location"]
+            assert (
+                "Shelf added under Catalog only. It supplies a catalog: press Use its catalog"
+                " on its row to show it in apps."
+            ) in html.unescape(admin.get("addons").text)
+            # One press: the choice is saved, and Shijhon restarts, then shows the catalog.
+            pressed = admin.submit("addons", {}, f"addons/{holder}/catalog")
+            assert pressed.status_code == 303
+            where = pressed.headers["location"]
+            assert "/restarting?" in where and where.endswith("catalog")
+            time.sleep(0.8)
+            assert asked == ["restart"]
+            assert saved_rows(fresh, "catalog") == {
+                "kind": '"addon"',
+                "addon": '"Holder"',
+                "(adapter)": '"addon"',
+            }
+            fresh.app.restarting = False
+            page = html.unescape(admin.get("addons").text)
+            assert "No catalog chosen" not in page and "Use its catalog<" not in page
+            assert "Catalog after a restart" in page.split(f'id="addon-{holder}"', 1)[1]
+            # A press from a page loaded before changes nothing.
+            stale = admin.post(f"addons/{plain}/catalog", {"csrf": admin.csrf()})
+            assert stale.status_code == 303
+            assert "a catalog is chosen already" in admin.get("addons").text
+            assert saved_rows(fresh, "catalog")["addon"] == '"Holder"'
         finally:
             admin.close()
 
@@ -1327,11 +1511,11 @@ def test_catalog_only_addons_are_listed_on_their_own(world: DeliveryWorld, admin
         refused = post_plan(admin, plan([unread], [second, first], [shelf]))
         assert refused.status_code == 409
         assert order() == [unread, shelf, second, first]
-        # The catalog still offers it.
-        catalog = row_of(
-            html.unescape(admin.submit("catalog", {"kind": "addon"}).text), "catalog-addon"
-        )
-        assert '<option value="Shelf">Shelf</option>' in catalog
+        # The catalog still offers it; the add-ons without a catalog it does not, nor the
+        # one whose manifest can't be read.
+        catalog = row_of(html.unescape(admin.get("catalog").text), "catalog-kind")
+        assert '<option value="addon:Shelf">Shelf</option>' in catalog
+        assert "Audio One" not in catalog and "Unread" not in catalog
     finally:
         world.clear_sources()
 
@@ -1736,7 +1920,9 @@ def test_turning_an_addon_off_changes_who_serves(world: DeliveryWorld, admin: Br
     song, _, audio = world.placeholder_track("dash-serve", [first, second])
     try:
         assert admin.post(f"addons/{a}/enabled", {"enabled": "false", "csrf": admin.csrf()})
-        assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+        assert world.client().request("stream", {"id": song}).content == world.final_form(
+            song, audio
+        )
         assert second.requests("audio") and not first.requests("audio")
     finally:
         world.clear_sources()
@@ -1802,6 +1988,30 @@ def test_the_addon_chain_shows_health(world: DeliveryWorld, admin: Browser) -> N
         world.clear_sources()
 
 
+def test_diagnostics_gives_the_address_apps_connect_to(admin: Browser) -> None:
+    """The address this page was reached at, which apps use too (a reverse proxy's, when
+    there is one); this computer's own comes with what other devices use instead."""
+
+    def address(page: str) -> str:
+        found = re.search(r"<dt>Address</dt><dd><code>([^<]+)</code>", page)
+        assert found, page
+        return found.group(1)
+
+    local = admin.get("diagnostics").text
+    assert address(local) == str(admin.http.base_url).rstrip("/")
+    assert "On other devices, use this computer's address on your network" in local
+    assert "If the app asks for the server type, choose Subsonic or OpenSubsonic" in local
+
+    network = admin.get("diagnostics", headers={"Host": "192.168.1.20:4533"}).text
+    assert address(network) == "http://192.168.1.20:4533"
+    assert "On other devices" not in network
+
+    proxied = admin.get(
+        "diagnostics", headers={"Host": "music.example.com", "X-Forwarded-Proto": "https"}
+    ).text
+    assert address(proxied) == "https://music.example.com"
+
+
 def test_diagnostics_shows_the_last_scan_as_a_time(world: DeliveryWorld, admin: Browser) -> None:
     raw = world.nd.scan_status().last_scan
     at = scan_time(raw)  # Navidrome's own format is read
@@ -1836,7 +2046,8 @@ def test_times_carry_their_instant_for_the_browsers_zone(admin: Browser) -> None
 def test_diagnostics_shows_recent_starts(world: DeliveryWorld, admin: Browser) -> None:
     """Each start of a song: when, the song, what it was for, the add-on that sent audio
     and after how long - or that none did, and why; and each add-on's recent starts."""
-    from shijhon.delivery.playback import Routing
+    from shijhon.delivery.traces import Later, PlayTrace, Routing
+    from shijhon.proxy.upstream import CLIENT_LEFT, SENT_WHOLE
 
     world.clear_sources()
     starter = world.addon("Starter")
@@ -1854,7 +2065,9 @@ def test_diagnostics_shows_recent_starts(world: DeliveryWorld, admin: Browser) -
     try:
         empty = starts(admin.get("diagnostics").text)
         assert "No song has started since Shijhon started." in empty
-        assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+        assert world.client().request("stream", {"id": song}).content == world.final_form(
+            song, audio
+        )
         recent.append(
             Routing(
                 time.time(), "Lost Song", "Nobody", "warm", "", 2.5,
@@ -1869,6 +2082,21 @@ def test_diagnostics_shows_recent_starts(world: DeliveryWorld, admin: Browser) -
                 file=True,
             )
         )  # fmt: skip
+        # A play followed past its first byte: what came later in it, as Shijhon sent it.
+        followed = PlayTrace("0badcafe", final=True, sent=4_200_000, ending=CLIENT_LEFT)
+        followed.add(
+            Later(time.time(), "bytes", 1000, None, "seek", "renewed", "Starter", 206, 0.4)
+        )
+        followed.later[-1].sent, followed.later[-1].ending = 3_000, SENT_WHOLE
+        followed.add(Later(time.time(), "bytes", 4000, 4999, "resume", "held", "", 206, 0.012))
+        followed.later[-1].sent = 2_000
+        followed.later[-1].ending = "delivery failed (RemoteProtocolError)"
+        followed.add(Later(time.time(), "bytes", None, 500, "seek", "", failed="no new link"))
+        followed.add(Later(time.time(), "none", None, None, "seek", "navidrome", status=412))
+        followed.later[-1].sent, followed.later[-1].ending = 0, SENT_WHOLE
+        recent.append(
+            Routing(time.time(), "Traced Song", "Tracer", "play", "Starter", 1.0, (), play=followed)
+        )
         page = admin.get("diagnostics").text
         shown = starts(page)
         begin = shown.rindex('<li class="start', 0, shown.index("Own Song"))
@@ -1890,6 +2118,28 @@ def test_diagnostics_shows_recent_starts(world: DeliveryWorld, admin: Browser) -
         assert '<span class="start-purpose muted">Play</span>' in shown
         assert "Artist dash-starts" in shown
         assert re.search(r"Played 1 of its last 1 starts, usually after [\d.]+ s", page)
+        assert "This is what Shijhon sent, not what the player decoded" in shown
+        begin = shown.rindex('<li class="start', 0, shown.index("Traced Song"))
+        traced = shown[begin : shown.index('<li class="start', begin + 1)]
+        assert "Later in this play" in traced and "<code>0badcafe</code>" in traced
+        assert "Its first answer, in final form: 4.2 MB, then the client disconnected." in traced
+        assert (
+            "Seek (from byte 1,000): from a new link of Starter, first audio after 0.4 s;"
+            " 3 KB, sent to its end."
+        ) in traced
+        assert re.search(
+            r'<li class="status-error"><span class="start-later-time">.*</span> Resume \(bytes'
+            r" 4,000 to 4,999\): from the copy Shijhon holds, first audio after 0.012 s; 2 KB,"
+            r" delivery failed \(RemoteProtocolError\)\.</li>",
+            traced,
+        )
+        assert "Seek (its last 500 bytes): no audio, no new link." in traced
+        assert (
+            "Seek (no range): forwarded to Navidrome, the library's copy, HTTP 412, no audio"
+            " sent; 0 bytes, sent to its end."
+        ) in traced
+        # A start without a play followed shows no such part.
+        assert "Later in this play" not in own
     finally:
         recent.clear()
         recent.extend(kept)
@@ -2103,7 +2353,11 @@ def _state(world: DeliveryWorld) -> tuple[object, ...]:
             "SELECT id, name, base_url, settings, enabled, position, reach, budget_seconds,"
             " step FROM sources ORDER BY id"
         )
-        saved = await store.fetchall("SELECT section, key, value FROM saved_settings")
+        # (Not the sign-in epochs: a sign-in records its account's Navidrome token epoch -
+        # the first one in the module is this test's own when it runs first.)
+        saved = await store.fetchall(
+            "SELECT section, key, value FROM saved_settings WHERE section != 'sign-in-epochs'"
+        )
         return tuple(tuple(r) for r in sources), tuple(sorted(tuple(r) for r in saved))
 
     return world.server.call(read)
@@ -2350,18 +2604,26 @@ def test_an_addon_list_from_the_environment_is_read_only(
         world.clear_sources()
 
 
-def test_a_pass_mode_without_a_pass_waits_for_a_restart(
+def test_completing_albums_switched_on_waits_for_a_restart(
     world: DeliveryWorld, admin: Browser
 ) -> None:
-    """This world matches no albums: a mode saved now applies when a pass exists."""
+    """This world completes no albums: switched on, it does once Shijhon restarts; switched
+    back before that, nothing waits and no value stays saved."""
     try:
-        saved = admin.submit("library", {"library_pass": "on"}, action="library/pass")
+        saved = admin.post(
+            "library/settings", {"csrf": admin.csrf(), "form": "main", "enabled": "true"}
+        )
         assert saved.status_code == 303
-        page = admin.get("library").text
-        assert "The library pass becomes on when Shijhon restarts." in page
+        page = html.unescape(admin.get("library").text)
+        assert "Albums are completed once Shijhon restarts." in page
+        assert "after Shijhon restarts: Complete partly owned albums (Library)." in page
+        assert saved_rows(world, "fill") == {"enabled": "true"}
+        # Until then nothing is matched, and the page says what is off now.
+        assert world.services.fills is None and 'id="completed"' not in page
     finally:
-        admin.submit("library", {"library_pass": "dry_run"}, action="library/pass")
-    assert "library_pass" not in saved_rows(world, "fill")
+        admin.post("library/settings", {"csrf": admin.csrf(), "form": "main", "enabled": "false"})
+    assert "enabled" not in saved_rows(world, "fill")
+    assert "Complete partly owned albums (Library)" not in admin.get("library").text
 
 
 def test_native_login_refreshes_salt_without_revoking_prior_credentials(
@@ -2509,3 +2771,77 @@ def test_a_manifest_that_says_its_operator_must_sign_in_is_shown_so(
         checks.every = every
         addon.manifest_status = addon.manifest_body = None
         world.clear_sources()
+
+
+def test_health_answers_without_signing_in_and_says_little(world: DeliveryWorld) -> None:
+    """``/health``: coarse states for health checks and monitors, no sign-in; 200 once apps
+    can use the library."""
+    url = world.server.base_url + "/health"
+    deadline = time.monotonic() + 60
+    while (answer := httpx.get(url)).status_code != 200 and time.monotonic() < deadline:
+        time.sleep(0.5)
+    assert answer.status_code == 200, answer.text
+    assert answer.headers["content-type"] == "application/json"
+    assert answer.headers["cache-control"] == "no-store"
+    found = answer.json()
+    assert found == {
+        "status": "ready",
+        "serving": True,
+        "navidrome": "answering",
+        "library": "ready",
+        "writes": "allowed",
+        "catalog": found["catalog"],
+        "audio": found["audio"],
+    }
+    assert found["catalog"] in ("on", "unchecked", "failing") and found["audio"] in (
+        "ok",
+        "none",
+        "attention",
+        "not checked",
+        "cooling down",
+        "unchecked",
+    )
+    assert world.nd.base_url.split("//", 1)[1] not in answer.text
+    head = httpx.head(url)
+    assert head.status_code == 200 and head.content == b""
+    refused = httpx.post(url)
+    assert refused.status_code == 405 and refused.headers["allow"] == "GET, HEAD"
+
+
+def test_diagnostics_shows_connected_apps_and_a_report(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    client = world.client(client="Acceptance Player")
+    client.request("getAlbumList2", {"type": "newest"})
+    client.request("search3", {"query": "night"})
+    page = admin.get("diagnostics").text
+    apps = page[page.index('id="apps-title"') : page.index('id="navidrome-title"')]
+    row = apps[apps.index('<td data-label="App">Acceptance Player</td>') :].split("</tr>")[0]
+    assert "Artists and albums (ID3)" in row and "Its views can show them" in row
+    assert "Searches the server" in row
+    report = html.unescape(page[page.index('id="report-text"') :].split("</textarea>")[0])
+    assert "Shijhon diagnostics report" in report and f"Shijhon: {__version__}" in report
+    assert "Ready: apps can use the library." in report
+    for private in (world.nd.base_url.split("//", 1)[1], ADMIN_PASSWORD, "Acceptance Player"):
+        assert private not in report, private
+    script = admin.get("static/diagnostics.js")
+    assert script.status_code == 200 and "data-copy-report" in script.text
+
+
+def test_connected_apps_count_no_unsigned_preflight(world: DeliveryWorld) -> None:
+    """With the real Navidrome: a credential-free read of its own API (401) and a browser's
+    CORS preflight (200 without a token) make no Connected apps row."""
+    from shijhon.proxy.apps import ConnectedApps
+
+    kept, world.app.proxy.apps = world.app.proxy.apps, ConnectedApps()
+    try:
+        url = world.server.base_url + "/api/album?_start=0&_end=1"
+        assert httpx.get(url).status_code == 401
+        preflight = httpx.options(
+            url,
+            headers={"origin": "https://elsewhere.example", "access-control-request-method": "GET"},
+        )
+        assert preflight.status_code in (200, 204)
+        assert world.app.proxy.apps.seen() == []
+    finally:
+        world.app.proxy.apps = kept

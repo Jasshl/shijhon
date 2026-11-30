@@ -28,21 +28,26 @@ from shijhon.proxy.params import (
     header,
     unreadable,
 )
+from shijhon.proxy.prefix import cookie_moved, relocated
+from shijhon.proxy.prefix import mounted as under_mount
 from shijhon.proxy.responses import music_send
 from shijhon.proxy.timing import RequestTiming
 from shijhon.proxy.upstream import (
     Receive,
+    Report,
     Scope,
     Send,
     Upstream,
     read_body,
     relay,
     request_headers,
+    response_headers,
     send_bytes,
     stream_request_body,
 )
 
 if TYPE_CHECKING:
+    from shijhon.proxy.apps import ConnectedApps
     from shijhon.views.answers import LibraryAnswer
 
 access_log = logging.getLogger("shijhon.access")
@@ -51,6 +56,7 @@ log = logging.getLogger(__name__)
 CLOSE_SECONDS = 10.0  # the longest a request's kept resources take to close
 _PARSED_INLINE = 256 * 1024  # a longer body's parameters are parsed in a worker thread
 _LABEL_CLIENT = 64  # characters of a client's name in the access log
+_LABEL_RANGE = 48  # ... and of the byte range a request asked for
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 # A ready response: called with the ASGI receive/send pair.
 Reply = Callable[[Receive, Send], Awaitable[None]]
@@ -92,6 +98,9 @@ class RequestContext:
         # is answered with it, never forwarded to fail again.
         self.refusal: Refusal | None = None
         self._failed: CheckFailed | None = None
+        # Set by a handler that leaves the request to Navidrome: what its answer is
+        # reported to once Navidrome's status and headers are known (``send_stream``).
+        self.reported: Callable[[int, list[tuple[bytes, bytes]]], Report | None] | None = None
 
     @property
     def head(self) -> bool:
@@ -160,9 +169,16 @@ class ProxyApp:
         mounts: dict[str, ASGIApp] | None = None,
         path_interceptors: dict[str, PathInterceptor] | None = None,
         forwarding: Forwarding | None = None,
+        prefix: str = "",
+        navidrome_prefix: str = "",
     ) -> None:
         self.upstream = upstream
         self.checker = checker
+        # The path this proxy is reached under at its public address ([server]
+        # path_prefix; already taken off the requests it gets): where Navidrome's own
+        # redirects, which it writes under its BaseURL, lead for the client.
+        # ``navidrome_prefix``: Navidrome's BaseURL (the path of ``[navidrome] url``).
+        self.prefix, self.navidrome_prefix = prefix, navidrome_prefix
         # Who the client is, for Navidrome: the headers every request takes there.
         self.forwarding = forwarding or Forwarding()
         self.max_parsed_body = max_parsed_body
@@ -179,6 +195,8 @@ class ProxyApp:
         # proof and refusal. Upstream.library_answer remains available to view captures.
         self.final_library_answer: FinalLibraryAnswer | None = None
         self.path_gate: PathGate | None = None
+        # The apps seen in requests (Diagnostics): told of each request, it only informs.
+        self.apps: ConnectedApps | None = None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -192,6 +210,7 @@ class ProxyApp:
         path: str = scope["path"]
         raw_path: bytes = scope.get("raw_path") or path.encode()
         label = ""
+        native = False  # Navidrome's own API, answered (Connected apps)
         try:
             # httpx removes literal dot segments when it constructs the upstream URL.
             # Refuse them before any dispatch (also percent-encoded dots or separators
@@ -211,7 +230,8 @@ class ProxyApp:
             for prefix, mounted in self.mounts.items():
                 if path == prefix or path.startswith(prefix + "/"):
                     label = f"mount {prefix}"
-                    await mounted(scope, receive, tracking_send)
+                    scoped = under_mount(scope, self.forwarding.from_proxy)
+                    await mounted(scoped, receive, tracking_send)
                     return
             # Everything below may reach Navidrome: with the client's address, and without
             # what an untrusted client claims about itself.
@@ -227,6 +247,7 @@ class ProxyApp:
                 )
                 return
             scope = self.forwarding.scope(scope)
+            tracking_send = self._relocated(tracking_send)
             # The method as Navidrome gets it: the upstream client sends it in capitals, so
             # a "post" is a POST for Shijhon too (its form read, its audio intercepted).
             scope["method"] = str(scope["method"]).upper()
@@ -236,6 +257,7 @@ class ProxyApp:
                 label = await self._rest(scope, receive, tracking_send)
                 return
             label = "http /" + path.lstrip("/").split("/", 1)[0]
+            native = _native_operation(scope, raw_path)
             if self.path_gate is not None and not await self.path_gate(scope):
                 await self._forward_raw(scope, receive, tracking_send)
                 return
@@ -252,7 +274,48 @@ class ProxyApp:
             # or left), and when its start and first body bytes were sent and its client's
             # disconnect was seen (``proxy/timing.py``).
             status, elapsed, waited = timing.line()
+            if native and self.apps is not None and 200 <= status < 300:
+                # Navidrome's own API answers a refused token with 401: a success is a
+                # signed-in caller.
+                self.apps.native()
+            # The byte range asked for (audio: a play's start, or a later range of it), and
+            # whether the request named the file it holds (a condition on its entity tag).
+            asked = header(list(scope["headers"]), b"range")
+            if asked:
+                shown = "".join(c for c in asked[:_LABEL_RANGE] if c.isprintable())
+                named = [
+                    name.decode()
+                    for name in (b"if-range", b"if-none-match", b"if-match")
+                    if header(list(scope["headers"]), name)
+                ]
+                waited += f", asked {shown}" + (f" ({', '.join(named)})" if named else "")
             access_log.info("%s %s %s %.0fms, %s", label, scope["method"], status, elapsed, waited)
+
+    def _relocated(self, send: Send) -> Send:
+        """``send`` with what Navidrome says of its own mount under the public one:
+        Navidrome answers ``Location: <its BaseURL>/app/`` and sets its player cookie for
+        ``Path=<its BaseURL>``, and the client is at ``<path_prefix>``
+        (``prefix.relocated``, ``prefix.cookie_moved``). The same prefix on both sides:
+        nothing to do."""
+        public, own = self.prefix.encode(), self.navidrome_prefix.encode()
+        if public == own:
+            return send
+
+        def said(key: bytes, value: bytes) -> bytes:
+            name = key.lower()
+            if name == b"location":
+                return relocated(value, own, public)
+            if name == b"set-cookie":
+                return cookie_moved(value, own, public)
+            return value
+
+        async def sending(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = [(key, said(key, value)) for key, value in message.get("headers") or []]
+                message = {**message, "headers": headers}
+            await send(message)
+
+        return sending
 
     async def _rest(self, scope: Scope, receive: Receive, send: Send) -> str:
         raw_path: bytes = scope.get("raw_path") or scope["path"].encode()
@@ -355,6 +418,8 @@ class ProxyApp:
                         result = None
             finally:
                 await ctx.close()
+                if self.apps is not None and not refused and ctx.refusal is None:
+                    self._seen(call, ctx)
         except CheckFailed as exc:
             # No verdict on the credentials, and a handler that cannot go on without one (a
             # placeholder's audio): an error, never a forward as if they were refused -
@@ -378,8 +443,21 @@ class ProxyApp:
         elif result is not None:
             await result(receive, music_send(method, headers, send))
             return label
-        await self.forward_call(call, receive, send, streamed=streamed)
+        await self.forward_call(call, receive, send, streamed=streamed, reported=ctx.reported)
         return label
+
+    def _seen(self, call: RestCall, ctx: RequestContext) -> None:
+        """Connected apps learn of a request whose credentials Navidrome accepted: checked
+        for it, or moments ago (the checker's cache). A request no one checked is not
+        counted (a Subsonic answer of 200 can be a refusal)."""
+        assert self.apps is not None
+        if ctx._caller is None and (
+            # (The cache is looked up for the browsing methods alone, which decide how an
+            # app is described: covers and the like stay as quick as before.)
+            not self.apps.browsing(call.name) or self.checker.known(call) is None
+        ):
+            return
+        self.apps.rest(call.name, call.client, call.get("query"))
 
     async def forward_call(
         self,
@@ -388,12 +466,14 @@ class ProxyApp:
         send: Send,
         *,
         streamed: AsyncIterator[bytes] | None = None,
+        reported: Callable[[int, list[tuple[bytes, bytes]]], Report | None] | None = None,
     ) -> None:
         body: bytes | AsyncIterator[bytes] | None = streamed if streamed is not None else call.body
         headers = request_headers(call.headers, keep_length=streamed is not None)
         await self._send_upstream(
-            call.http_method, call.raw_path, call.query, headers, body, receive, send
-        )
+            call.http_method, call.raw_path, call.query, headers, body, receive, send,
+            reported=reported,
+        )  # fmt: skip
 
     async def _forward_raw(self, scope: Scope, receive: Receive, send: Send) -> None:
         method: str = scope["method"]
@@ -423,6 +503,8 @@ class ProxyApp:
         body: bytes | AsyncIterator[bytes] | None,
         receive: Receive,
         send: Send,
+        *,
+        reported: Callable[[int, list[tuple[bytes, bytes]]], Report | None] | None = None,
     ) -> None:
         try:
             response = await self.upstream.send(method, raw_path, query, headers, body)
@@ -435,7 +517,32 @@ class ProxyApp:
                 [(b"content-type", b"text/plain")],
             )
             return
-        await relay(response, receive, send, head=method == "HEAD")
+        if reported is None:
+            await relay(response, receive, send, head=method == "HEAD")
+            return
+        answered = response_headers(response)
+        try:
+            report = reported(response.status_code, answered)
+        except Exception as exc:  # (no report then: Navidrome's answer goes out all the same)
+            log.warning("a forwarded answer's report failed: %s", type(exc).__name__)
+            report = None
+        await relay(response, receive, send, head=method == "HEAD", headers=answered, report=report)
+
+
+def _native_operation(scope: Scope, raw_path: bytes) -> bool:
+    """A signed read of Navidrome's own API (Connected apps): a GET or HEAD under
+    ``/api/`` with a token (the header its clients send, or ``jwt``). Not a CORS
+    preflight, which Navidrome answers 200 without any."""
+    if not raw_path.startswith(b"/api/") or scope["method"] not in ("GET", "HEAD"):
+        return False
+    headers = list(scope["headers"])
+    query: bytes = scope.get("query_string", b"")
+    return bool(
+        header(headers, b"x-nd-authorization")
+        or header(headers, b"authorization")
+        or query.startswith(b"jwt=")
+        or b"&jwt=" in query
+    )
 
 
 async def _send_refusal(refusal: Refusal, send: Send, *, head: bool) -> None:

@@ -30,8 +30,9 @@ def test_mcp_native_only_preparation_replays_and_reads_verified_availability(
 
     async def create() -> tuple[str, str]:
         login = await prep.client.login(ADMIN_USER, ADMIN_PASSWORD, "127.0.0.1")
-        # OAuth's native/library connection is sufficient; no Downloads-page setup.
-        auth = await prep.connection(login["id"], ADMIN_USER)
+        # OAuth's native/library connection is sufficient; no Downloads-page setup (a
+        # page load reads with the agent's sign-in and saves nothing).
+        auth = await prep.connection(login["id"], ADMIN_USER, adopt=True)
         reply = await prep.client.call(
             auth,
             "createPlaylist",
@@ -134,7 +135,7 @@ def test_account_disconnect_removes_agent_audio_and_revokes_credentials(
         saved = await prep.repo.owner(token.subject)
         if saved and not saved["authorization"]:
             # A previous disconnect deliberately leaves a reconnect tombstone.
-            await prep.connect(token.subject, ADMIN_USER, ADMIN_PASSWORD, "127.0.0.1")
+            await prep.connect(token.subject, ADMIN_USER)
         async with (
             httpx2.AsyncClient(
                 headers={"authorization": "Bearer " + tokens["access_token"]}

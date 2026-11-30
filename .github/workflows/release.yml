@@ -1,0 +1,192 @@
+name: release
+
+# A version tag (v1.2.3) builds Shijhon's image from the Dockerfile for linux/amd64 and
+# linux/arm64, pushes it to the GitHub container registry as ghcr.io/<owner>/shijhon:<version>
+# (and :latest, unless the version is a pre-release such as 1.2.3rc1 or 1.2.3-beta.1), and
+# attaches what its licenses ask to be passed on with it to the tag's GitHub release: the
+# Python and Debian packages it holds and where their sources are (NOTICE,
+# docs/development.md, "Publishing an image"). The same lists are in the image, in
+# /usr/share/doc/shijhon/. Run it by hand to build a release's image again.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release's tag, such as v1.2.3
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+# Actions are pinned to full commit hashes, with the release in a comment (as in ci.yml).
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      # The tag, pyproject.toml and the image packaging/compose.yaml pulls name one version.
+      - name: Version
+        id: version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -eu
+          case $TAG in
+            v[0-9]*) version=${TAG#v} ;;
+            *) echo "::error::$TAG is not a version tag (v1.2.3)"; exit 1 ;;
+          esac
+          project=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -n 1)
+          if [ "$project" != "$version" ]; then
+            echo "::error::the tag is $TAG, and pyproject.toml has version $project"
+            exit 1
+          fi
+          image=ghcr.io/$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          pulled=$(sed -n 's|^[[:space:]]*image:.*\(ghcr\.io/[^[:space:]]*\).*|\1|p' packaging/compose.yaml)
+          if [ "$pulled" != "$image:$version" ]; then
+            echo "::error::packaging/compose.yaml pulls ${pulled:-no image}, not $image:$version"
+            exit 1
+          fi
+          tags=$image:$version
+          case $version in
+            *[!0-9.]*) ;;               # a pre-release: not latest
+            *) tags="$tags,$image:latest" ;;
+          esac
+          {
+            echo "version=$version"
+            echo "image=$image"
+            echo "tags=$tags"
+            echo "revision=$(git rev-parse HEAD)"
+            echo "created=$(git log -1 --format=%cI)"
+          } >>"$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.version.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=Shijhon
+            org.opencontainers.image.description=Blend your own music library with a music catalog, for Subsonic clients
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.version.outputs.revision }}
+            org.opencontainers.image.created=${{ steps.version.outputs.created }}
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+          annotations: |
+            index:org.opencontainers.image.title=Shijhon
+            index:org.opencontainers.image.description=Blend your own music library with a music catalog, for Subsonic clients
+            index:org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            index:org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            index:org.opencontainers.image.revision=${{ steps.version.outputs.revision }}
+            index:org.opencontainers.image.licenses=AGPL-3.0-or-later
+          # A software bill of materials of every package in the image, attached to it.
+          sbom: true
+
+      # The lists the image holds, per platform, and where the sources are.
+      - name: Package lists
+        env:
+          IMAGE: ${{ steps.version.outputs.image }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REVISION: ${{ steps.version.outputs.revision }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -eu
+          mkdir dist
+          for arch in amd64 arm64; do
+            id=$(docker create --platform "linux/$arch" "$IMAGE:$VERSION@$DIGEST")
+            docker cp "$id:/usr/share/doc/shijhon/debian-packages.txt" "dist/debian-packages-$arch.txt"
+            docker cp "$id:/usr/share/doc/shijhon/python-packages.txt" "dist/python-packages-$arch.txt"
+            docker rm "$id" >/dev/null
+          done
+          # The Python list is the lock file's, the same on both platforms.
+          cmp dist/python-packages-amd64.txt dist/python-packages-arm64.txt
+          mv dist/python-packages-amd64.txt dist/python-packages.txt
+          rm dist/python-packages-arm64.txt
+          base=$(sed -n 's/^FROM \(python:[^ ]*\).*/\1/p' Dockerfile | head -n 1)
+          cat >dist/image-sources.txt <<EOF
+          Shijhon $VERSION: the image $IMAGE:$VERSION ($DIGEST),
+          for linux/amd64 and linux/arm64.
+
+          It was built from https://github.com/$REPOSITORY at v$VERSION (commit $REVISION), with
+          the Dockerfile there. That commit is Shijhon's Corresponding Source; NOTICE in it says
+          what the image holds and under which licenses.
+
+          The base image is $base. Shijhon's license, NOTICE and the
+          packages' license texts are in the image: Shijhon's in
+          /app/.venv/lib/python3.12/site-packages/shijhon-$VERSION.dist-info/licenses/, the
+          Python packages' in their own .dist-info folders there, and each Debian package's in
+          /usr/share/doc/<package>/copyright.
+
+          python-packages.txt lists the Python packages in the image at their exact versions,
+          with the hashes of their files (uv export --no-dev). Each is on PyPI as a source
+          distribution: pip download --no-binary :all: --no-deps <name>==<version>.
+
+          debian-packages-<arch>.txt lists the Debian packages in the image for each platform:
+          the package, its version, its source package and the source package's version. The
+          source packages at those versions are at https://snapshot.debian.org/ and
+          https://sources.debian.org/ (apt-get source <source package>=<version> with a
+          snapshot of Debian 12 as a deb-src line).
+          EOF
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-lists
+          path: dist/
+          if-no-files-found: error
+
+  # The release is made by hand, right after the tag is pushed: the lists are attached to it
+  # once it is there (or a draft of it), within half an hour.
+  attach:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-lists
+          path: dist
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          for _ in $(seq 60); do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" dist/* --clobber
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::no GitHub release for $TAG after 30 minutes. The lists are this run's package-lists artifact; once the release exists, run this workflow again for $TAG, or attach them by hand."
+          exit 1

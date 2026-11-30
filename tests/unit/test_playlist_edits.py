@@ -376,25 +376,23 @@ def test_edits_belong_to_one_playlist_and_one_owner(tmp_path: Path) -> None:
     async def run() -> None:
         async with refreshing(tmp_path / "db") as (service, native):
             await service.repo.connect(
-                connected(
-                    "neighbour", backend="api", endpoint="https://model.invalid/v1", model="m"
-                )
+                connected("neighbor", backend="api", endpoint="https://model.invalid/v1", model="m")
             )
             model = Model(["Paper Kites", "Northern Wires", "Copper Rain", "Open Windows"])
             service.curator.api = model
             await publish(service, native, "walk", PUBLISHED)
             await publish(service, native, "other", PUBLISHED)
-            await publish(service, native, "theirs", PUBLISHED, owner="neighbour")
+            await publish(service, native, "theirs", PUBLISHED, owner="neighbor")
             native.edit("pl-walk", songs=["s-amber", "s-cedar"])
             assert (await refresh(service, "walk"))["edits"]["remembered"]["removed"] == 1
-            for mix, owner in (("other", "owner"), ("theirs", "neighbour")):
+            for mix, owner in (("other", "owner"), ("theirs", "neighbor")):
                 model.seen.clear()
                 data = await refresh(service, mix, owner)
                 assert data["edits"]["remembered"] == {"removed": 0, "added": 0}
                 assert "Paper Kites" in titles(data)
                 assert model.shown(Proposals) == [{}]
             # A disconnect forgets the owner's playlists and their edits.
-            await service.repo.disconnect("owner")
+            await service.repo.disconnect("owner", "owner")
             row = await service.repo.store.fetchone("SELECT count(*) AS n FROM playlist_edits")
             assert row["n"] == 0
 

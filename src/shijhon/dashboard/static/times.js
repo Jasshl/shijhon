@@ -31,6 +31,8 @@
     }
   }
 
-  // (Loaded with defer: the page is parsed.)
+  // (Loaded with defer: the page is parsed.) A part of the page read again
+  // (``progress.js``) says so with an event.
   local(document);
+  document.addEventListener('shijhon:updated', event => local(event.target));
 })();

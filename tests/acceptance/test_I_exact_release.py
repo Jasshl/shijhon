@@ -18,9 +18,9 @@ from pydantic import SecretStr
 
 from shijhon.catalog.base import CatalogError, SearchResults
 from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack, ReleaseKind
-from shijhon.fill.fills import JOINED, Decision, Fills
+from shijhon.fill.fills import JOINED, ChoiceRefused, Decision, Fills
 from shijhon.matching.matcher import confirm, owned_fingerprint
-from shijhon.placeholders.daily_cap import MESSAGE, DailyLimitReached, adding_for
+from shijhon.placeholders.daily_cap import MESSAGE
 from shijhon.placeholders.engine import MaterializeError
 from shijhon.playlists.model import Connection, Definition, PlaylistError, Track
 from shijhon.playlists.service import release_fingerprint
@@ -262,7 +262,7 @@ def setup(
             nd,
             tmp_path,
             catalog=catalog,
-            fill={"library_pass": "dry_run", "auto_min_songs": 99999, "auto_min_share": 1.0},
+            fill={"pass_start_seconds": 3600},
         ) as world:
             fills = world.services.fills
             assert fills
@@ -276,11 +276,11 @@ def setup(
                     await fills._record(album_id, Decision("none", "old negative"), owned)
                     await world.services.store.execute(
                         "UPDATE album_matches SET match_revision=0, owned_fingerprint=NULL,"
-                        " plan=NULL, planned=0 WHERE album_id=?",
+                        " plan=NULL WHERE album_id=?",
                         [album_id],
                     )
                 if case in ("kept", "keptjoin"):
-                    await fills.keep(album_id)
+                    await fills.dont_complete(album_id, None)
                 if case == "review":
                     await fills._record(album_id, Decision("review", "owner review"), owned)
                 if case == "settled":
@@ -325,13 +325,27 @@ def hashes(paths: list[Path]) -> dict[Path, str]:
     return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
 
 
-def test_a_first_use_is_added_for_its_account_and_refused_at_its_daily_cap(
+async def shown_complete(world: DeliveryWorld, album_id: str, release: CatalogRelease) -> None:
+    """The album shown complete with ``release``, as a view's match leaves it."""
+    fills = world.services.fills
+    assert fills is not None
+    owned = await fills._owned(album_id)
+    assert owned
+    links = confirm(owned, release)
+    assert links
+    decision = Decision("deferred", "", release, links, [str(release.ref)], str(release.ref))
+    await fills._record(album_id, decision, owned)
+
+
+def test_a_first_use_that_completes_an_owned_album_counts_for_nobody(
     setup: tuple[DeliveryWorld, CatalogRelease, str, list[Path]],
 ) -> None:
     """A catalog song of a release that an owned album takes: its first use fills that
-    album for the account that uses it. At the account's daily cap on adding the use is
-    answered with the cap's error, nothing is written, and the album's fill has not
-    failed (no record of a failure, no wait); with room it is filled and counted."""
+    album as the installation's own addition, never counted against the daily cap of the
+    account that uses it (owner's decision 2026-11-26) - also at the cap, and also while
+    the album is not shown complete yet (no plan: here an old negative): where the cap has
+    no room, the request is first asked whether its release completes an owned album,
+    so the order of the background check and the use does not matter."""
     world, release, album_id, _ = setup
     cap, fills, store = world.services.daily_cap, world.services.fills, world.services.store
     assert cap is not None and fills is not None
@@ -360,26 +374,16 @@ def test_a_first_use_is_added_for_its_account_and_refused_at_its_daily_cap(
             [account, "demo:earlier", time.time() - 3600],
         )
 
-    async def claim() -> None:  # the claim itself, behind the commit's own look
-        with adding_for(account, admin=False):
-            await fills.first_use(release, "a test")
-
     before = world.server.call(state)
     assert before[1:] == (False, [])
     world.server.call(earlier)
     cap.limit = 1
     try:
-        refused = lena.request("star", {"id": missing}).json()["subsonic-response"]
-        assert refused["error"] == {"code": 0, "message": MESSAGE}
-        with pytest.raises(DailyLimitReached):
-            world.server.call(claim)
-        assert world.server.call(state) == (before[0], False, ["demo:earlier"])
-        assert not world.placeholder_files() and not world.services.engine.writing()
-        cap.limit = 2
-        lena.ok("star", {"id": missing})
+        assert before[0] != "deferred"  # (not shown complete yet)
+        lena.ok("star", {"id": missing})  # at the cap: completed, and not counted
         outcome, filled, counted = world.server.call(state)
         assert outcome == "filled" and filled
-        assert counted == ["demo:earlier", str(release.ref)]
+        assert counted == ["demo:earlier"]
     finally:
         cap.limit = 0
         lena.close()
@@ -388,10 +392,11 @@ def test_a_first_use_is_added_for_its_account_and_refused_at_its_daily_cap(
 def test_a_request_with_a_first_use_fill_and_a_catalog_release_fits_whole_or_not_at_all(
     setup: tuple[DeliveryWorld, CatalogRelease, str, list[Path]],
 ) -> None:
-    """One request names a song of a release an owned album takes (its first use fills
-    that album) and a song of a release that becomes a catalog album: two places. With
-    one, nothing is written - no fill, no album - and the request is answered with the
-    cap's error; with two, the owned album is filled and the catalog album added."""
+    """One request names a song of a release an owned album shown complete takes (its
+    first use fills that album, for nobody) and a song of a release that becomes a catalog
+    album: one place. With none, nothing is written - no fill, no album - and the request is
+    answered with the cap's error; with one, the owned album is filled and the catalog
+    album added, and only the catalog album is counted."""
     world, release, album_id, _ = setup
     cap, fills, store = world.services.daily_cap, world.services.fills, world.services.store
     assert cap is not None and fills is not None
@@ -442,20 +447,21 @@ def test_a_request_with_a_first_use_fill_and_a_catalog_release_fits_whole_or_not
             [account, "demo:earlier", time.time() - 3600],
         )
 
+    world.server.call(lambda: shown_complete(world, album_id, release))
     before = world.server.call(state)
     world.server.call(earlier)
-    cap.limit = 2  # one place left
+    cap.limit = 1  # no place left
     try:
         refused = lena.request("createPlaylist", request).json()["subsonic-response"]
         assert refused["error"] == {"code": 0, "message": MESSAGE}
         assert world.server.call(state) == (before[0], ["demo:earlier"], before[2])
         assert not world.placeholder_files() and not cap._held
-        cap.limit = 3
+        cap.limit = 2  # one place left: enough
         made = lena.ok("createPlaylist", request)["playlist"]
         assert len(made["entry"]) == 2
         releases, counted, outcome = world.server.call(state)
         assert {str(release.ref), str(other.ref)} <= set(releases) and outcome == "filled"
-        assert counted == sorted(["demo:earlier", str(release.ref), str(other.ref)])
+        assert counted == sorted(["demo:earlier", str(other.ref)])
         owned = world.nd.client().ok("getAlbum", {"id": album_id})["album"]
         assert owned["songCount"] == len(release.tracks)  # filled, not a second album
     finally:
@@ -577,9 +583,10 @@ def test_unsafe_exact_release_never_falls_back_or_changes_owned_decisions(
         message = str(caught.value)
         assert release.title in message and any(t.artist in message for t in selected(release))
         assert any(t.title in message for t in selected(release))
-        assert "Generate again" in message or "generate again" in message or "Library" in message
+        assert "generate" in message.lower() or "administrator can look" in message
+        assert "Library" not in message  # (nobody is sent to a page they may not open)
         if release.ref.id == "exactcollisioncover":
-            assert "conflicts with an existing library album" in message
+            assert "conflicts with an album already in the library" in message
         if release.ref.id in ("exactambiguous", "exacttwocompat"):
             assert "linked to one owned album" in message
 
@@ -961,20 +968,20 @@ def test_native_metadata_retag_refreshes_negative_but_not_fresh_catalog_misses(
     async def cache() -> None:
         owned = await fills._owned(album_id)
         assert owned
-        await fills._record(album_id, Decision("none", "fresh miss"), owned, planned=True)
+        await fills._record(album_id, Decision("none", "fresh miss"), owned)
         calls.clear()
         assert await fills.viewable(album_id)
         assert calls == []  # before auth, no native work
         assert await fills.view(album_id, ("owner", "client")) == (None, None)
         assert calls == ["album", "songs"]  # exactly one owned-metadata snapshot
-        assert not await fills.due(album_id, dry_run=True)
+        assert not await fills.due(album_id)
 
     world.server.call(cache)
     tags = FLAC(paths[0])
     tags["artist"] = [release.artist + " feat. Invented Guest"]
     tags.save()
     world.nd.scan(full=True)
-    assert world.server.call(lambda: fills.due(album_id, dry_run=True))
+    assert world.server.call(lambda: fills.due(album_id))
 
 
 def test_changed_approval_never_writes_or_substitutes_another_release(
@@ -1021,7 +1028,7 @@ def test_frozen_release_cannot_be_replaced_by_another_saved_edition(
             owned,
         )
         connection = await connected(world)
-        with pytest.raises(PlaylistError, match="saved match"):
+        with pytest.raises(PlaylistError, match="completed from another edition"):
             await service.check_tracks(
                 connection, selected(release), {str(release.ref): release_fingerprint(release)}
             )
@@ -1066,7 +1073,7 @@ def test_saved_plan_with_changed_artwork_still_uses_the_exact_recordings(
     assert hashes(paths) == original_files
 
 
-def test_negative_recheck_builds_a_plan_without_filling_or_scheduling(
+def test_check_again_builds_a_plan_without_filling_or_scheduling(
     setup: tuple[DeliveryWorld, CatalogRelease, str, list[Path]],
 ) -> None:
     world, release, album_id, paths = setup
@@ -1079,12 +1086,13 @@ def test_negative_recheck_builds_a_plan_without_filling_or_scheduling(
 
     async def check() -> None:
         fills.matcher.catalog.search = matchable  # type: ignore[method-assign]
-        decision = await fills.recheck(album_id)
+        decision = await fills.check_again(album_id)
         assert decision and decision.outcome == "deferred" and decision.release == release
         assert len(decision.links) == 2
         assert fills._queue == [] and fills._running == {}
         assert (await fills._row(album_id))["outcome"] == "deferred"
-        assert await fills.recheck(album_id) is None  # cannot erase the positive plan
+        with pytest.raises(ChoiceRefused):  # cannot erase the positive plan
+            await fills.check_again(album_id)
 
     world.server.call(check)
     assert not world.placeholder_rows()
@@ -1128,7 +1136,6 @@ def test_saved_owned_plan_first_use_survives_catalog_outage_with_its_guards(
             fills.engine,
             fills.matcher,
             scope=fills.scope,
-            auto_fill=False,
         )
         commits.owned = restarted
 

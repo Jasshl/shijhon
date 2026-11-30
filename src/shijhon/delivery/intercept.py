@@ -3,9 +3,11 @@
 For a placeholder song (and only then) Shijhon does work, so it checks credentials first:
 
 - ``stream`` (GET, POST, HEAD, with or without ``.view``): streamed from add-ons; requests
-  for another format or a lower bitrate that the delivered audio needs converting for go
-  download-first, then Navidrome transcodes the real file (one the audio already meets, or
-  an offset alone, is a plain stream, as Navidrome serves such a file as it is);
+  for another format or a lower bitrate that the delivered audio needs converting for are
+  converted as the audio arrives where Navidrome's built-in conversion allows it
+  (``delivery/converting.py``), else go download-first, then Navidrome transcodes the real
+  file (one the audio already meets, or an offset alone, is a plain stream, as Navidrome
+  serves such a file as it is);
 - ``download``, ``getTranscodeDecision``, ``getTranscodeStream``, ``jukeboxControl``
   (``set``/``add``) and share links (``/share/s/…``, ``/share/d/…``): download-first,
   then forwarded - except a transcode decision at original quality that Navidrome answers
@@ -38,10 +40,11 @@ import contextlib
 import itertools
 import json
 import logging
+import math
 import re
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlencode
 
@@ -49,8 +52,20 @@ import anyio
 import httpx
 
 from shijhon.catalog.model import CatalogTrack
-from shijhon.delivery import pacing
+from shijhon.delivery import conditions, conversion_source, formed, pacing
 from shijhon.delivery.ahead import AheadGate, Arrival
+from shijhon.delivery.converting import (
+    Conversions,
+    Run,
+    Wanted,
+    content_length,
+    converts,
+    duration_of,
+    plan,
+)
+from shijhon.delivery.converting import (
+    headers as conversion_headers,
+)
 from shijhon.delivery.download_first import (
     DownloadFirst,
     Turn,
@@ -59,31 +74,27 @@ from shijhon.delivery.download_first import (
     track_of,
     whole,
 )
+from shijhon.delivery.length import PEEK_BYTES
 from shijhon.delivery.limits import Limited, UserLimits
 from shijhon.delivery.listening import Listener
-from shijhon.delivery.playback import (
-    Accept,
-    ByteRange,
-    Deliverer,
-    Departure,
-    NoSource,
-    Opened,
-    PinBroken,
-    PlayFile,
-    Track,
-    _Changed,
-    file_plays,
-)
+from shijhon.delivery.playback import Deliverer
+from shijhon.delivery.plays import Accept, Coming, Opened, Pin, PlayFile, Track
 from shijhon.delivery.quality_gate import LibrarySong, QualityGate, refusal
+from shijhon.delivery.ranges import _TYPES, ByteRange
+from shijhon.delivery.signals import NoSource, PinBroken, _Changed
+from shijhon.delivery.traces import Departure, Later, PlayTrace, file_plays
 from shijhon.delivery.warm import WarmAhead
 from shijhon.navidrome.client import NavidromeError, NavidromeService
 from shijhon.placeholders.backing import OwnedRecordings
 from shijhon.proxy.app import Forward, HandlerResult, Reply, RequestContext
 from shijhon.proxy.auth import Caller, CheckFailed
+from shijhon.proxy.forwarding import request_address
 from shijhon.proxy.params import RestCall, header
 from shijhon.proxy.responses import music_send, not_implemented, subsonic_error
 from shijhon.proxy.upstream import (
+    SENT_WHOLE,
     Receive,
+    Report,
     Scope,
     Send,
     Upstream,
@@ -112,8 +123,18 @@ _CONDITIONAL = {
 MAX_SHARE_TRACKS = 20
 MAX_SHARE_COLLECTIONS = 20
 # Listeners' latest plays of songs remembered (past it: the least recently asked for go) -
-# more than the songs' links kept (``playback.MAX_PINS``), which a play's file needs too.
+# more than the songs' links kept (``play_state.MAX_PINS``), which a play's file needs too.
 MAX_PLAYS = 20000
+# Plays followed past their first byte for Diagnostics' Recent starts (``_follow``): more
+# than the starts it keeps (``play_state.RECENT_ROUTINGS``).
+MAX_TRACES = 400
+# Plays from the add-ons whose format is known for "now playing" (``now_playing``), and
+# how long one is kept after its first audio.
+MAX_HEARD = 2000
+HEARD_SECONDS = 6 * 3600.0
+# A report by another client name of the account, from the same address, this close to a
+# play's start links the two (``Interceptor._link``).
+LINK_SECONDS = 60.0
 # Direct-play decisions of songs below their listener's minimum remembered (``_direct``).
 MAX_DECISIONS = 4096
 # How long a request for a new placeholder being written waits for its row.
@@ -184,6 +205,22 @@ class _AsIs:
     at: float | None = None
     resume: bool = False
     served: bool = False
+    converted: bool = False  # ``reply`` is a conversion streamed as the audio arrives
+
+
+@dataclass
+class _Converted:
+    """A catalog song's conversion streamed as its audio arrives, decided before its commit:
+    the request commits first (a stream that needs converting is a use), then answers
+    with it (``taken``); a request that ends otherwise closes its answer."""
+
+    run: Run
+    at: float | None
+    taken: bool = False
+
+    async def close(self) -> None:
+        if not self.taken:
+            await self.run.discard()
 
 
 @dataclass
@@ -197,6 +234,8 @@ class _Kept:
 
 
 _KEPT = "download-first:"  # a request's kept fetch of a song (by its track key)
+_AS_IT_IS = object()  # a stream Navidrome serves as it is after all (``_streamed``)
+_CONVERTED = "converted:"  # a request's conversion of a song decided before its commit
 _ARRIVING = "ahead:arriving"  # a request's place among its client's starts not noted yet
 # A listener's play of a song: (listener, the song's key, the format and bitrate asked for
 # - a transcode stream's: ``_TRANSCODE``), and its start: that, and its number.
@@ -205,6 +244,56 @@ _Start = tuple[_PlayKey, int]
 # A transcode stream's play (``getTranscodeStream``): one of its own, which goes on only
 # with the decision it was accepted with (``Interceptor._decided``).
 _TRANSCODE = ("transcode", -1)
+
+
+def named_files(call: RestCall) -> frozenset[str]:
+    """The files a request names by their strong entity tags: what the app holds of the
+    song (a browser's cache asks for the rest of a file so, with the tag its first answer
+    gave). An add-on's file has the tag Shijhon passed on with it; Navidrome's has none of
+    them. (Read as the conditions are evaluated: ``conditions.named_strong``.)"""
+    return conditions.named_strong(call.headers)
+
+
+_SERVE, _UNCHANGED = "serve", "unchanged"
+
+
+def _held_conditions(
+    headers: list[tuple[bytes, bytes]], tag: str | None, method: str = "GET"
+) -> str | None:
+    """How a request is answered from an earlier file Shijhon holds of a song whose audio
+    is in the library (its strong entity tag ``tag``; None: it has none), by the request's
+    conditions as every answer's are evaluated (``delivery/conditions.py``): ``_SERVE``
+    (its bytes), ``_UNCHANGED`` (304: the app has that file), or None - not that file's to
+    answer, but the library's: a condition that names another file (a failed ``If-Match``,
+    an ``If-Range`` that asks for the whole file - which is the library's now), or a date
+    that applies, which only Navidrome's answers carry."""
+    if conditions.dated(headers):
+        return None
+    verdict = conditions.evaluate(headers, tag, ranged=True, method=method)
+    return {conditions.PROCEED: _SERVE, conditions.NOT_MODIFIED: _UNCHANGED}.get(verdict)
+
+
+async def _no_body() -> None:
+    return None
+
+
+def _length_of(file: PlayFile) -> int | None:
+    """The size of the file a play is of, as its apps are served it."""
+    if file.representation is None and file.dash is not None:
+        return int(file.dash.size)
+    return file.known.length
+
+
+def _tag_of(file: PlayFile) -> str | None:
+    """The strong entity tag of the file a play is of: the DASH file's, else what its link
+    (or the file found again) told."""
+    if file.representation is None and file.dash is not None:
+        return str(file.dash.etag)
+    return file.known.tag
+
+
+def _entity_tag(headers: list[tuple[bytes, bytes]]) -> str | None:
+    return header(headers, b"etag") or None
 
 
 def _ago(call: RestCall) -> float:
@@ -232,6 +321,151 @@ class _Opening:
     at: float
 
 
+@dataclass
+class _Heard:
+    """What a listener's play from the add-ons sent first (``Interceptor.now_playing``):
+    the play and its number, its link (what it learns of the file later), the format and
+    bitrate its first bytes told, the type it was sent as, the file's size and length as
+    far as known, and when (monotonic). Also when the play began, the client's address,
+    and who reported the song as playing for it: ``reported`` - its own client did;
+    ``players`` - the other client names of the same account that reported it from the
+    same address as the play began (an app that streams under one client name and
+    reports under another: Navidrome names its "now playing" entry after the report's)."""
+
+    play: _PlayKey
+    number: int
+    pin: Pin | None
+    kind: str | None
+    kbps: int | None
+    content_type: str
+    size: int | None = None
+    length: float | None = None
+    at: float = 0.0
+    started: float = 0.0
+    address: str = ""
+    reported: bool = False
+    players: set[str] = field(default_factory=set)
+
+
+def _media(status: int, headers: list[tuple[bytes, bytes]]) -> bool:
+    """Whether an answer is audio: a success, of a type that is no document (a Subsonic
+    error is sent with status 200)."""
+    if status not in (200, 206):
+        return False
+    kind = header(headers, b"content-type").split(";")[0].strip().lower()
+    return not (kind.startswith("text/") or kind.endswith(("json", "xml", "javascript")))
+
+
+def _total_of(headers: list[tuple[bytes, bytes]]) -> int | None:
+    """The whole file's size an answer tells (its Content-Range, else its length)."""
+    told = header(headers, b"content-range").rpartition("/")[2].strip()
+    if not told:
+        told = header(headers, b"content-length").strip()
+    return int(told) if told.isascii() and told.isdigit() else None
+
+
+class _Followed:
+    """Notes an answer of a play for Recent starts (``Interceptor._follow``), as
+    ``send_stream`` tells it: once its first bytes of audio went out - when, and where
+    they came from -, and how it ended; an answer that sent none is noted when it ended.
+    Made with references only; ``result`` None: Navidrome's answer. ``starts``: the
+    client's request began the play (an internal open of the whole file for a later
+    request is that request's)."""
+
+    __slots__ = (
+        "_by", "_call", "_headers", "_later", "_noted", "_result", "_start", "_starts",
+        "_status", "_trace",
+    )  # fmt: skip
+
+    def __init__(
+        self,
+        by: Interceptor,
+        call: RestCall,
+        start: _Start,
+        status: int,
+        headers: list[tuple[bytes, bytes]],
+        result: Opened | None,
+        starts: bool = False,
+    ) -> None:
+        self._by, self._call, self._start, self._starts = by, call, start, starts
+        self._status, self._headers, self._result = status, headers, result
+        self._trace: PlayTrace | None = None
+        self._later: Later | None = None
+        self._noted = False
+
+    def _renewed(self) -> bool:
+        """Whether this answer came by a link renewed for its request (or for another
+        request of the song it waited for): a link that came after the request did, or one
+        renewed in place that its own reads used (final form)."""
+        result = self._result
+        pin = result.pin if result is not None else None
+        if pin is None:
+            return False
+        if result is not None and result.relinked is not None and result.relinked[1]:
+            return True
+        clock = self._by.deliverer.clock
+        return pin.created >= clock() - (time.monotonic() - self._call.arrived)
+
+    def _note(self, audio: bool) -> None:
+        """What the answer is, noted once (``audio``: its first bytes just went out - and
+        they are audio, not a document such as a refusal)."""
+        if self._noted:
+            return
+        self._noted = True
+        audio = audio and _media(self._status, self._headers)
+        by, start, result = self._by, self._start, self._result
+        routing = result.routing if result is not None else None
+        if routing is not None and self._starts:  # the play's first answer
+            found = by._plays.get(start[0])
+            if found is None or found[0] != start[1]:
+                return  # (the listener began another play of the song meanwhile)
+            trace = self._trace = routing.play = PlayTrace.new()
+            by._traces.pop(start[0], None)
+            by._traces[start[0]] = (start[1], trace)
+            while len(by._traces) > MAX_TRACES:
+                del by._traces[next(iter(by._traces))]
+            trace.final = result is not None and result.final is not None
+            if result is not None and audio:  # (bytes of it reached the client)
+                by._heard_first(start, result, self._headers, self._call)
+            return
+        followed = self._trace = by._trace_of(start)
+        if followed is None:
+            return
+        if result is None:
+            answered = "navidrome"
+        elif result.pin is not None:
+            answered = "renewed" if self._renewed() else "link"
+        else:
+            answered = "held"  # (the copy Shijhon holds, or what it knows of that file)
+        later = self._later = by._note(followed, self._call, answered, self._status, audio)
+        if result is not None and result.pin is not None:
+            later.source = result.source
+        later.final = result is not None and result.final is not None and self._status in (200, 206)
+
+    def first(self) -> None:
+        self._note(True)
+
+    def ended(self, sent: int, ending: str) -> None:
+        self._note(False)
+        trace, later, result = self._trace, self._later, self._result
+        if trace is None:
+            return
+        broke = result.capture.broke if result is not None and result.capture else None
+        if ending == SENT_WHOLE and broke is not None:
+            ending = f"delivery failed ({broke})"  # (the add-on's answer read on broke off)
+        if later is None:  # (the play's first answer)
+            trace.sent, trace.ending = sent, ending
+        else:
+            later.sent, later.ending = sent, ending
+            if later.answered == "link" and self._renewed():
+                later.answered = "renewed"  # (final form renews a link in place, also later)
+            if self._status not in (200, 206):
+                return
+        if sent:
+            span = _span(self._status, self._headers)
+            trace.next = None if span is None else span[0] + sent
+
+
 class Interceptor:
     def __init__(
         self,
@@ -246,8 +480,12 @@ class Interceptor:
         recordings: OwnedRecordings | None = None,
         limits: UserLimits | None = None,
         quality: QualityGate | None = None,
+        conversions: Conversions | None = None,
     ) -> None:
         self.store = store
+        # A stream that needs converting, converted as the add-on's answer arrives
+        # (``delivery/converting.py``); None: every one goes download-first.
+        self.conversions = conversions
         # Each listener's minimum quality: a file below it plays from the add-ons
         # (``delivery/quality_gate.py``).
         self.quality = quality
@@ -269,7 +507,8 @@ class Interceptor:
         self.use_old_id: Callable[[RestCall, RequestContext, str], Awaitable[bool]] | None = None
         self._share_preparing: set[str] = set()
         self._jukebox: tuple[float, bool] | None = None  # (valid until, enabled)
-        self._downsampled: tuple[float, bool] | None = None  # (valid until, it converts)
+        # (valid until, Navidrome's DefaultDownsamplingFormat; None: not known)
+        self._downsampled: tuple[float, str | None] | None = None
         # Each listener's latest play of a song (its key), as a plain stream or for a
         # format and bitrate (``requested_processing``): when it began (a number) and
         # whether at the add-ons. Once the song's audio is in the library, a play that
@@ -294,6 +533,23 @@ class Interceptor:
         # The file each play from the add-ons is of (its number, and that file): its later
         # ranges are held to it, whatever file another listener's play of the song is of.
         self._files: dict[_PlayKey, tuple[int, PlayFile]] = {}
+        # A play from the add-ons that a new start of the song (a GET at byte zero)
+        # followed: that play's number, and the start's. A start that is never answered
+        # leaves the app with the audio it has, and the play goes on (``_unanswered``).
+        self._earlier: dict[_PlayKey, tuple[int, int]] = {}
+        # The file a play goes on with because the app named it (its number, and the
+        # entity tags named): each of its answers is held to that file (``_continued``).
+        self._named: dict[_PlayKey, tuple[int, frozenset[str]]] = {}
+        # What happens later in each play from the add-ons whose start is in Recent starts
+        # (its number, and its trace): the newest last, at most ``MAX_TRACES``.
+        self._traces: dict[_PlayKey, tuple[int, PlayTrace]] = {}
+        # What each listener's latest play of a song from the add-ons sent first, by their
+        # account, client and the song's key: for "now playing" (``now_playing``). The
+        # oldest first.
+        self._heard: dict[tuple[str, str, str], _Heard] = {}
+        # The latest "now playing" reports of each account's songs (``note_report``): by
+        # the account and the song's key, each reporting client and address with when.
+        self._reports: dict[tuple[str, str], dict[tuple[str, str], float]] = {}
 
     def handlers(self) -> dict[str, Any]:
         return {
@@ -410,11 +666,12 @@ class Interceptor:
         who, track = (caller.username, call.client), track_of(row)
         start = self._starting(call, ctx, who, track.key)
         delivered = row["state"] == "delivered"
-        if delivered and self._on_its_file(call, ctx, who, track):
-            # A play that began at the add-ons, its audio put in the library meanwhile: its
-            # later ranges stay on the file it plays, never at the same offsets of
-            # Navidrome's copy (another file).
-            return self._serve(call, track, ctx.head, who, start=start)
+        if not delivered:
+            self.deliverer.revived(track)  # (a placeholder: no file of it is the library's)
+        elif reply := self._earlier_file(
+            call, ctx, who, track, start, await self._representation(call)
+        ):
+            return reply
         backing = None if delivered else await self._backing(row)
         if self.quality is not None and (delivered or backing):
             minimum = await self.quality.minimum(caller.username)
@@ -432,15 +689,18 @@ class Interceptor:
             # Played from a file: its start still tells fetches ahead apart.
             await self._note_start(call, ctx, track.key)
             if delivered:
+                if start is not None:
+                    self._resolved(start)  # (a new play, the library's)
+                    self._handed(call, ctx, start)
                 return None
             assert backing is not None
             return self._swap(call, "id", {row["song_id"]: backing})
         wanted = requested_processing(call)
         if wanted is not None:
             if as_is is None:
-                as_is = await self._as_is(call, ctx, track, who, wanted, start)
+                as_is = await self._as_is(call, ctx, track, who, wanted, start, convert=True)
             if as_is.reply is not None:
-                return as_is.reply  # the delivered audio already meets it
+                return as_is.reply  # the delivered audio meets it, or it is streamed converted
             kept: _Kept | None = ctx.kept.pop(_KEPT + track.key, None)
             failure = await self.download_first.ensure(
                 row["song_id"], caller.username,
@@ -495,13 +755,20 @@ class Interceptor:
         return self._serve(call, track_of(row), ctx.head, who, start=start)
 
     async def catalog_play(
-        self, call: RestCall, ctx: RequestContext, track: CatalogTrack
+        self,
+        call: RestCall,
+        ctx: RequestContext,
+        track: CatalogTrack,
+        *,
+        tags: Callable[[], Awaitable[str | None]] | None = None,
     ) -> HandlerResult:
         """A catalog song that is not in the library, played (credentials checked): served
         from the add-ons, committing nothing - or, when the owner has its recording
         on another album, that file through Navidrome. None when the request needs the
         placeholder - another format or a lower bitrate its audio needs converting
-        for: the caller commits first."""
+        for: the caller commits first. ``tags``: how the tags its placeholder will have
+        are computed - begun now, beside its routing: its audio is served in the form its
+        library file will have from the start (``Coming``)."""
         caller = await ctx.caller()
         if caller is None:
             return None
@@ -526,14 +793,37 @@ class Interceptor:
                 return self._swap(call, "id", {ident: owned})
         wanted = requested_processing(call)
         if wanted is not None:  # needs converting: None (committed first, download-first)
-            as_is = await self._as_is(call, ctx, catalog_track(track), who, wanted, start)
+            # (Streamed converted: from its audio in final form, as a plain play's - its
+            # tags looked up only for a request that could be.)
+            convert = False
+            if self.conversions is not None:
+                downsampling = await self._downsampling_format() if not wanted[0] else None
+                convert = self.conversions.could(call, wanted, downsampling) is None
+            heard = catalog_track(track)
+            if convert and tags is not None:
+                coming = Coming(tags)
+                coming.start(self.deliverer.background)
+                heard = replace(heard, coming=coming)
+            as_is = await self._as_is(call, ctx, heard, who, wanted, start, convert=convert)
+            if as_is.converted and isinstance(as_is.reply, Run):
+                # A use all the same: committed first, then streamed converted from the
+                # answer opened (its file in the form the library's will have).
+                kept = _Converted(as_is.reply, as_is.at)
+                ctx.kept[_CONVERTED + heard.key] = kept
+                ctx.closing.push_async_callback(kept.close)
+                return None
             if as_is.reply is None and as_is.resume:
                 # No audio to tell by: the source-format stream continues that
                 # routing, committing nothing.
                 played = catalog_track(track)
                 return self._serve(call, played, ctx.head, who, resume=True, start=start)
             return as_is.reply
-        return self._serve(call, catalog_track(track), ctx.head, who, start=start)
+        played = catalog_track(track)
+        if tags is not None:
+            coming = Coming(tags)
+            coming.start(self.deliverer.background)
+            played = replace(played, coming=coming)
+        return self._serve(call, played, ctx.head, who, start=start)
 
     # --- each listener's minimum quality (delivery/quality_gate.py) -------------------
 
@@ -794,14 +1084,24 @@ class Interceptor:
         """The listener's play of the song (as a plain stream, or for its format and
         bitrate) that a GET belongs to, for ``_began`` (None: a HEAD). A GET at byte zero
         begins the next one, wherever it is served from: the earlier play's file no longer
-        counts. A later range belongs to the play under way (one that began elsewhere, or
-        before a restart, is new)."""
+        counts - unless that start goes on with it (``_unanswered``, ``_again``). A start
+        that comes while the one before it is still undecided (``_earlier``: two requests
+        of the app at once) follows the same play from the add-ons. A later range belongs to
+        the play under way (one that began elsewhere, or before a restart, is new)."""
         if ctx.head:
             return None
         play = (who, key, _processing(call))
         found = self._plays.get(play)
         if found is None or self._starts(call, ctx.head):
-            found = (next(self._play_numbers), False)
+            number = next(self._play_numbers)
+            before = self._earlier.pop(play, None)
+            if found is not None and found[1]:
+                self._earlier[play] = (found[0], number)  # (until this start is answered)
+            elif found is not None and before is not None and before[1] == found[0]:
+                self._earlier[play] = (before[0], number)  # (the start before is undecided)
+            found = (number, False)
+            if self._heard:  # (another play of the song began, in any form: not shown)
+                self._heard.pop((who[0], who[1], key), None)
         self._set_play(play, found)
         while len(self._plays) > MAX_PLAYS:
             self._drop_play(next(iter(self._plays)))
@@ -822,6 +1122,10 @@ class Interceptor:
         if decided:  # (a play set again keeps its decisions and its file)
             self._decided.pop(play, None)
             self._files.pop(play, None)
+            self._earlier.pop(play, None)
+            self._named.pop(play, None)
+            self._traces.pop(play, None)
+            self._not_heard(play)
         if found is not None and found[1]:
             left = self._at_addons.get(play[1], 0) - 1
             if left > 0:
@@ -859,6 +1163,394 @@ class Interceptor:
         if found is not None and found[0] == number and not found[1]:
             self._plays[play] = (number, True)  # (in its place)
             self._at_addons[play[1]] = self._at_addons.get(play[1], 0) + 1
+            self._earlier.pop(play, None)  # (the app has this play's audio now)
+
+    def _unanswered(self, start: _Start) -> None:
+        """The start ``start`` got no audio from the add-ons (the app left before its
+        first byte, or none came): the play from the add-ons it followed goes on - the app
+        has that play's audio and nothing else, and its later ranges stay on that file.
+        Unless the listener began the song once more meanwhile."""
+        play, number = start
+        earlier = self._earlier.get(play)
+        if earlier is None or earlier[1] != number:
+            return
+        del self._earlier[play]
+        if self._plays.get(play) == (number, False):
+            self._set_play(play, (earlier[0], True))
+
+    def _resolved(self, start: _Start) -> None:
+        """The start ``start`` is decided as a new play elsewhere (the library's file): the
+        play from the add-ons before it no longer goes on."""
+        play, number = start
+        earlier = self._earlier.get(play)
+        if earlier is not None and earlier[1] == number:
+            del self._earlier[play]
+
+    def _again(self, call: RestCall, track: Track, who: Listener, start: _Start) -> Reply | None:
+        """A range from byte zero of a song whose audio is in the library, after the
+        listener's play of it from the add-ons with the same app, format and bitrate (a
+        plain stream: none), while Shijhon holds that play's file over the range (what an
+        answer filled, or the DASH file it was read from): that play goes on, from that
+        file (None: a new play, as before).
+
+        A byte-zero request is no sign that the app holds nothing of the song: a web
+        player's media cache asks for a song's start again - after it loaded the song ahead
+        and set it aside, say - and joins the answer to the rest of the file it kept, asking
+        with no condition that names the file. Navidrome's copy is another file (tagged,
+        other offsets): its start before the add-ons' bytes is a decode error, and the song
+        sticks. Not this rule's: a request with no range (a whole file afresh: a new play),
+        several ranges, and conditions that name another file or a date
+        (``_held_conditions``) - Navidrome answers those as before.
+
+        The file is leased when the answer begins, and the play goes on only then: a file
+        let go of in the moment since leaves the request a new play, the library's."""
+        asked = header(call.headers, b"range")
+        if not asked or "," in asked or not self._starts(call, False):
+            return None
+        play, number = start
+        earlier = self._earlier.get(play)
+        if earlier is None or earlier[1] != number:
+            return None
+        found = self._files.get(play)
+        if found is None or found[0] != earlier[0]:
+            return None
+        file = found[1]
+        named = named_files(call)
+        if named and _tag_of(file) not in named:
+            return None  # (it names another file: ``_named_start`` looks for that one)
+
+        def goes_on() -> _Start | None:
+            if self._earlier.get(play) != earlier or self._plays.get(play) != (number, False):
+                return None  # (the listener began the song once more meanwhile)
+            del self._earlier[play]
+            self._set_play(play, (earlier[0], True))
+            log.info(
+                "%r: the app asks for its start again after a play from the add-ons: that"
+                " play's file, which Shijhon holds",
+                track.title,
+            )
+            return play, earlier[0]
+
+        return self._held_start(call, track, who, start, file, _tag_of(file), goes_on)
+
+    def _earlier_file(
+        self,
+        call: RestCall,
+        ctx: RequestContext,
+        who: Listener,
+        track: Track,
+        start: _Start | None,
+        representation: tuple[tuple[str, int] | None, bool] = (None, True),
+    ) -> Reply | None:
+        """A request for a song whose audio is in the library, answered from an earlier
+        file of it - one the add-ons served, which is another file than the library's -
+        or None: the library's. The file is chosen for this request first, and nothing is
+        waited for between choosing it and answering by it:
+
+        1. a file the request names that Shijhon holds, whoever plays what - chosen by
+           its name alone, for a GET and for a HEAD (``start`` None: it is no play, and
+           begins or moves none), whatever range is asked for: its conditions are
+           evaluated against that file, and then its range against that file's size;
+        2. else the file the listener's play is of: for a later range of a play that began
+           at the add-ons, and for its start asked again.
+
+        A file that went into the library exactly as it was served is no earlier file: it
+        is the library's for good (``Deliverer.retired``), and Navidrome answers - also for
+        a request that names the tag Shijhon gave it. Never an earlier file for a request
+        without a range (the whole file asked for afresh), nor for a tag of Shijhon's own
+        that names no file it holds: no add-on is asked for that and nothing is made
+        again.
+
+        ``representation``: the format and bitrate the request asks for
+        (``requested_processing``) and whether Navidrome has a downsampling format. An
+        earlier file answers it only when that file meets it as it is: another
+        representation (a conversion) is never chosen by a condition that names the
+        original, nor served its bytes - Navidrome converts the library's file then, as a
+        fresh conversion, its conditions its own."""
+        deliverer = self.deliverer
+        wanted, downsampling = representation
+
+        def as_it_is(file: PlayFile | None) -> bool:
+            if wanted is None:
+                return True
+            kind = file.known.kind if file is not None else None
+            if kind is None or file is None:
+                return False
+            kbps = file.known.kbps
+            if wanted[1]:  # a limit: against the held file's bitrate as Navidrome reads it
+                kbps = self._held_bitrate(track, file) or kbps
+            return not converted(wanted, kind, kbps, downsampling)
+
+        tags = named_files(call)
+        starts = self._starts(call, False)  # (where its range begins, a HEAD's too)
+        play = (who, track.key, _processing(call))
+        found = self._files.get(play)
+        mine = found[1] if found is not None else None
+
+        def librarys() -> None:
+            # (The play's own file is the library's now: its play is the library's.)
+            if mine is None or not deliverer.retired(track, mine):
+                return
+            current = self._plays.get(play)
+            if current is not None and current[1]:
+                self._set_play(play, (current[0], False))
+            self._earlier.pop(play, None)
+            self._named.pop(play, None)
+
+        named = deliverer.held_named(track, tags) if tags else None
+        if named is not None and not as_it_is(named):
+            named = None  # (a file of another representation than the one asked for)
+        if named is not None:
+            if deliverer.retired(track, named):
+                librarys()
+                return None
+            reply = self._named_start(call, track, who, start, later=not starts, file=named)
+            if reply is not None:
+                return reply  # (a file Shijhon holds, named by the app: by that file)
+        if start is None:
+            return None  # (a HEAD: of no play)
+        if wanted is not None and not as_it_is(mine):
+            return None  # (a conversion of the library's file: Navidrome's)
+        if mine is not None and deliverer.retired(track, mine):
+            librarys()
+            return None
+        if self._on_its_file(call, ctx, who, track):
+            # A play that began at the add-ons, its audio put in the library meanwhile: its
+            # later ranges stay on the file it plays, never at the same offsets of
+            # Navidrome's copy (another file).
+            return self._serve(call, track, ctx.head, who, start=start, fallback=True)
+        if again := self._again(call, track, who, start):
+            # The same app asks for the song's start again after such a play, while
+            # Shijhon holds that play's file: that file - a web player joins that start
+            # to what it kept of the file.
+            return again
+        mentioned = conditions.mentioned(call.headers)
+        if (
+            tags
+            and wanted is None
+            and not starts
+            and not any(tag.startswith(conditions.OWN) for tag in mentioned)
+        ):
+            # A later range of a play Shijhon does not know as one from the add-ons (a
+            # restart since, or the app began the song anew meanwhile and still holds the
+            # earlier audio), from an app that names the file it holds - one an add-on has
+            # as it is, under the add-on's own tag: that file's bytes, never Navidrome's
+            # copy at its offsets while it is to be had. (Not when a tag of Shijhon's own
+            # is among those its conditions list, a weak one too: such a file is one
+            # Shijhon made, and holds or does not - the request is Navidrome's then, with
+            # all its conditions, and no add-on is asked for it.)
+            return self._named_file(call, track, who, start, tags)
+        return None
+
+    def _named_start(
+        self,
+        call: RestCall,
+        track: Track,
+        who: Listener,
+        start: _Start | None,
+        *,
+        later: bool = False,
+        file: PlayFile | None = None,
+    ) -> Reply | None:
+        """A range from byte zero of a song whose audio is in the library, naming a file
+        Shijhon holds of the song (by its strong entity tag: what an answer filled, or a
+        DASH file it keeps) when it knows no play of the app's from it - after a restart of
+        the play's record, a request for the whole file in between, or another device under
+        the same name: that file, and the play goes on with it (None: as before).
+
+        A browser's cache that kept part of the file asks for its start again so
+        (``If-None-Match``, then the rest with ``If-Range``): answered from the file it
+        names - unchanged (304) when it has it - its later ranges stay there. ``later``: a
+        later range that names such a file, the same way. Never a request without a range:
+        the whole file asked for afresh is the library's. ``start`` None: a HEAD, answered
+        by the same file as a GET would be, of no play."""
+        asked = header(call.headers, b"range")
+        if not asked or "," in asked or self._starts(call, False) == later:
+            return None
+        if file is None:
+            named = named_files(call)
+            file = self.deliverer.held_named(track, named) if named else None
+        if file is None:
+            return None
+        if start is None:
+            return self._held_start(
+                call, track, who, None, file, _tag_of(file), lambda: None, named=True
+            )
+        play, number = start
+
+        def goes_on() -> _Start | None:
+            if later and self._plays.get(play) == (number, True):
+                self._files[play] = (number, file)  # (a play at the add-ons: by this file)
+                return start
+            if self._plays.get(play) != (number, False):
+                return None  # (the listener began the song once more meanwhile)
+            self._set_play(play, (number, True))
+            self._files[play] = (number, file)
+            self._resolved(start)
+            log.info(
+                "%r: a start names a file Shijhon holds of the song: its play goes on with it",
+                track.title,
+            )
+            return start
+
+        return self._held_start(call, track, who, start, file, _tag_of(file), goes_on, named=True)
+
+    def _held_start(
+        self,
+        call: RestCall,
+        track: Track,
+        who: Listener,
+        start: _Start | None,
+        file: PlayFile,
+        tag: str | None,
+        goes_on: Callable[[], _Start | None],
+        *,
+        named: bool = False,
+    ) -> Reply | None:
+        """A range served from a file Shijhon holds of the song (``_again``,
+        ``_named_start``), as the request's conditions have it (``_held_conditions``; None:
+        not that file's to answer). The file is leased when the answer begins, and only then
+        does the play go on with it (``goes_on``: the play the answer belongs to, or None);
+        a file let go of in the moment since leaves the request a new play, the library's.
+
+        ``named``: the request names the file, which is held whole - it is that file's
+        to answer whatever range is asked for. Its conditions come first ("not modified"
+        needs none of its bytes); then the range, against that file's size: one past its
+        end is refused as that file's (416, with its size and tag), never read off the
+        library's copy. ``start`` None: a HEAD - the same answer's headers, of no play."""
+        asked = header(call.headers, b"range")
+        verdict = _held_conditions(call.headers, tag, call.http_method)
+        if verdict is None:
+            return None
+        head = start is None
+        length = _length_of(file) if named else None
+        wanted = ByteRange.parse(asked or None) if named else None
+        past = wanted is not None and bool(length) and wanted.resolve(length or 0) is None
+        told = named and (past or verdict == _UNCHANGED)  # (answered by what it is alone)
+        if not self.deliverer.holds_file(track, file, "bytes=0-0" if told else asked):
+            return None
+        own = [(b"etag", conditions.wire(tag))] if tag else []
+
+        async def reply(receive: Receive, send: Send) -> None:
+            if told and past and verdict != _UNCHANGED:
+                if start is not None:
+                    self._resolved(start)
+                beyond = [(b"content-range", f"bytes */{length}".encode()), *own]
+                opened: Opened | None = Opened(
+                    416, [*beyond, (b"content-length", b"0")], None, _no_body
+                )
+                going = None
+            elif told:
+                opened, going = Opened(304, own, None, _no_body), goes_on()
+            else:
+                opened = await self.deliverer.held_answer(track, asked, file)
+                if opened is None:
+                    if start is not None:
+                        self._resolved(start)
+                    await self._library(call, start)(receive, send)
+                    return
+                if verdict == _UNCHANGED or head:
+                    # (The app has that file, still held - or asks for no bytes of it:
+                    # nothing to send.)
+                    await opened.close()
+                    if verdict == _UNCHANGED:
+                        opened = Opened(304, own, None, _no_body)
+                    else:
+                        opened = Opened(opened.status, opened.headers, None, _no_body)
+                going = goes_on()
+            await self._serve(call, track, head, who, opened=opened, start=going)(receive, send)
+
+        return reply
+
+    def _library(self, call: RestCall, start: _Start | None = None) -> Reply:
+        """The request as Navidrome answers it, with all its conditions: the library's
+        copy (a failed ``If-Range`` the whole of it, ``If-Match`` its refusal). ``start``:
+        the play it belongs to - a play followed notes it."""
+
+        async def reply(receive: Receive, send: Send) -> None:
+            response = await self._ask(
+                call.http_method, call.raw_path, call.query, request_headers(call.headers),
+                call.body,
+            )  # fmt: skip
+            if response is None:
+                await _unreachable()(receive, send)
+                self._missed(call, start, "Navidrome could not be reached")
+                return
+            headers, report = response_headers(response), None
+            if start is not None and start[0] in self._traces:
+                try:
+                    report = _Followed(self, call, start, response.status_code, headers, None)
+                except Exception as exc:  # (no trace then: the answer goes out all the same)
+                    log.warning("a play's trace failed: %s", type(exc).__name__)
+            await relay(response, receive, send, headers=headers, report=report)
+
+        return reply
+
+    def _continued(self, start: _Start, named: frozenset[str]) -> None:
+        """The play ``start`` goes on with the add-ons' file the app named (``named``: its
+        entity tags), though Shijhon did not know it as a play from the add-ons: its later
+        ranges stay there (``_on_its_file``), each answer held to that file (``_serve``) -
+        until the listener begins the song anew."""
+        play, number = start
+        found = self._plays.get(play)
+        if found is None or found[0] != number:
+            return  # (the listener began another play of the song meanwhile)
+        if not found[1]:
+            self._set_play(play, (number, True))
+        self._named[play] = (number, named)
+
+    def _held_to(self, call: RestCall, head: bool, start: _Start | None) -> frozenset[str]:
+        """The file a later range's answer from the add-ons must be of, by its entity
+        tags: the one its play went on with because the app named it (``_continued``).
+        Empty: whatever file the play is held to otherwise. (What the request itself names
+        is its conditions' matter: ``delivery/conditions.py``.)"""
+        if head or start is None or self._starts(call, head):
+            return frozenset()
+        found = self._named.get(start[0])
+        return found[1] if found is not None and found[0] == start[1] else frozenset()
+
+    def _named_file(
+        self, call: RestCall, track: Track, who: Listener, start: _Start, named: frozenset[str]
+    ) -> Reply:
+        """A later range of a song whose audio is in the library, from an app that names
+        the file it holds, when Shijhon does not know the play as one from the add-ons.
+        The library's file only when Navidrome's answer has one of those tags (it gives
+        its audio none in 0.64.2) or is no audio at all; else the add-ons' file, as a play
+        from there goes on (what Shijhon holds of it, its link, or a new link) - each
+        answer held to the tags named; when that file is not to be had, the library's copy
+        as the last resort (``_serve``'s ``fallback``)."""
+
+        async def reply(receive: Receive, send: Send) -> None:
+            if not self.deliverer.answered_with(track, named):
+                response = await self._ask(
+                    call.http_method, call.raw_path, call.query, request_headers(call.headers),
+                    call.body,
+                )  # fmt: skip
+                if response is None:
+                    await _unreachable()(receive, send)
+                    return
+                # Navidrome's 412: a condition on the tag failed for its copy (it gives its
+                # audio no tag), so the file named is not the library's: the add-ons'.
+                # Any other answer that is no audio (a refusal of the credentials, say) is
+                # Navidrome's to give.
+                mine = response.status_code not in (200, 206, 412)
+                if mine or (response.status_code != 412 and response.headers.get("etag") in named):
+                    await relay(response, receive, send)
+                    return
+                await response.aclose()
+            log.info(
+                "%r: a later range names the add-ons' file, not the library's: its play goes"
+                " on with that file",
+                track.title,
+            )
+            self._continued(start, named)
+            # (The file named is one an add-on has as it is - Shijhon's own tags name its
+            # files in final form, and are not looked for here: asked for as it is.)
+            await self._serve(call, track, False, who, start=start, fallback=True, raw=True)(
+                receive, send
+            )
+
+        return reply
 
     def _file_of(self, start: _Start | None) -> PlayFile | None:
         """The file the play ``start`` is of, once its first answer from the add-ons came."""
@@ -867,16 +1559,215 @@ class Interceptor:
         found = self._files.get(start[0])
         return found[1] if found is not None and found[0] == start[1] else None
 
-    def _identify(self, start: _Start, result: Opened) -> None:
-        """The play's first answer from an add-on's link: the play is of that file (its
-        later answers, by other links to the same file, leave it so)."""
-        if result.pin is None or self._file_of(start) is not None:
+    def _trace_of(self, start: _Start | None) -> PlayTrace | None:
+        """What happens later in the play ``start``, when its start is followed."""
+        if start is None:
+            return None
+        found = self._traces.get(start[0])
+        return found[1] if found is not None and found[0] == start[1] else None
+
+    def _follow(
+        self, call: RestCall, start: _Start | None, result: Opened, starts: bool
+    ) -> Report | None:
+        """What notes the answer ``result`` of the play ``start`` for its entry in Recent
+        starts, once its first bytes went out (``send_stream``): a client's start's first
+        answer begins the play's trace on its entry (``Opened.routing``); a later answer of
+        a play followed is added to it. None: nothing to note. Only references are taken
+        here - nothing is worked out on the request's way to its answer."""
+        if start is None or (
+            (result.routing is None or not starts) and start[0] not in self._traces
+        ):
+            return None
+        return _Followed(self, call, start, result.status, result.headers, result, starts)
+
+    def _note(
+        self, trace: PlayTrace, call: RestCall, answered: str, status: int = 0,
+        audio: bool = False,
+    ) -> Later:  # fmt: skip
+        """A later request of the followed play ``trace``, as it was answered (``audio``:
+        its first bytes of audio just went out - the time to them is noted)."""
+        wanted = header(call.headers, b"range")
+        parsed = ByteRange.parse(wanted or None)
+        if parsed is not None and parsed.at_zero:
+            what = "start again"
+        elif parsed is not None and parsed.start is not None and parsed.start == trace.next:
+            what = "resume"
+        else:
+            what = "seek"
+        ranged = "bytes" if parsed is not None else "unreadable" if wanted else "none"
+        return trace.add(
+            Later(
+                time.time(), ranged, parsed.start if parsed else None,
+                parsed.end if parsed else None, what, answered, status=status,
+                seconds=max(0.0, time.monotonic() - call.arrived) if audio else None,
+            )
+        )  # fmt: skip
+
+    def _heard_first(
+        self, start: _Start, result: Opened, headers: list[tuple[bytes, bytes]], call: RestCall
+    ) -> None:
+        """A play's first audio from the add-ons reached its client: what it is, for "now
+        playing" (noted after its first bytes went out, nothing on their way)."""
+        play, number = start
+        pin = result.pin
+        heard = (play[0][0], play[0][1], play[1])  # (account, client, song)
+        self._heard.pop(heard, None)
+        found = self._heard[heard] = _Heard(
+            play, number, pin, result.kind, result.kbps, header(headers, b"content-type"),
+            size=(pin.size if pin is not None else None) or _total_of(headers),
+            length=result.length or (pin.length if pin is not None else None),
+            at=time.monotonic(), started=call.arrived, address=request_address(call.headers),
+        )  # fmt: skip
+        while len(self._heard) > MAX_HEARD:
+            del self._heard[next(iter(self._heard))]
+        for (client, address), at in self._reports.get((heard[0], heard[2]), {}).items():
+            self._link(found, client, address, at)
+
+    def note_report(self, user: str, client: str, address: str, key: str) -> None:
+        """The account's client (at ``address``) reports the song (its key) as playing: a
+        play of it from the add-ons that its own client never reports for may be the one
+        Navidrome's "now playing" entry of this client means (``_link``)."""
+        now = time.monotonic()
+        song = (user, key)
+        said = self._reports.pop(song, {})
+        said[(client, address)] = now
+        self._reports[song] = said
+        while len(self._reports) > MAX_HEARD:
+            del self._reports[next(iter(self._reports))]
+        for (account, _, played), found in self._heard.items():
+            if account == user and played == key:
+                self._link(found, client, address, now)
+
+    @staticmethod
+    def _link(found: _Heard, client: str, address: str, at: float) -> None:
+        """A report of the play's song by ``client`` of its account: its own client's, or
+        another client name's from the same address within ``LINK_SECONDS`` of the play's
+        start - the same app, reporting under another name."""
+        if client == found.play[0][1]:
+            found.reported = True
+        elif address and address == found.address and abs(at - found.started) <= LINK_SECONDS:
+            found.players.add(client)
+
+    def _not_heard(self, play: _PlayKey) -> None:
+        """The listener's play ``play`` is over, or another play of the song began: its
+        format is no longer theirs to show."""
+        heard = (play[0][0], play[0][1], play[1])
+        found = self._heard.get(heard)
+        if found is not None and found.play == play:
+            del self._heard[heard]
+
+    def retire_heard(self, key: str) -> None:
+        """The song (its key) is no longer a placeholder (its audio is in the library):
+        what its plays from the add-ons sent is no longer shown."""
+        for heard in [h for h in self._heard if h[2] == key]:
+            del self._heard[heard]
+
+    def hearing(self) -> bool:
+        """Whether a listener's play from the add-ons may be playing (``now_playing``):
+        plays not heard of for ``HEARD_SECONDS`` are forgotten first."""
+        now = time.monotonic()
+        while self._heard:
+            oldest = next(iter(self._heard))
+            if now - self._heard[oldest].at <= HEARD_SECONDS:
+                break
+            del self._heard[oldest]
+        return bool(self._heard)
+
+    def now_playing(
+        self, user: str, client: str, key: str, seconds: float
+    ) -> tuple[str, str, int] | None:
+        """The real format of a listener's play of the song (its key) from the add-ons, by
+        their account (as Navidrome names it, exactly) and client, while that play is their
+        current one of it: its suffix as Navidrome names a file of it, the type it was sent
+        as and its bitrate in kbit/s - as its first bytes told it, else the file's average
+        over its measured length, else over ``seconds`` (the song's length as listed); 0:
+        not known. None: no such play - it ended (another play of the song began) or never
+        was, or its format is not known. Asks nothing of anyone."""
+        heard = self._heard.get((user, client, key))
+        if heard is None:
+            # An app that streams under one client name and reports under another: the one
+            # play of the song its report linked to this client name (``_link``), when the
+            # play's own client never reported it.
+            linked = [
+                found
+                for (account, _, played), found in self._heard.items()
+                if account == user and played == key and not found.reported
+                and client in found.players
+            ]  # fmt: skip
+            heard = linked[0] if len(linked) == 1 else None
+        if heard is None or self._plays.get(heard.play) != (heard.number, True):
+            return None
+        pin = heard.pin
+        kind = heard.kind or (pin.kind if pin is not None else None)
+        if kind is None:
+            return None
+        kbps = heard.kbps or (pin.kbps if pin is not None else None)
+        size = heard.size or (pin.size if pin is not None else None)
+        length = heard.length or (pin.length if pin is not None else None) or seconds
+        if kbps is None and size and length > 0:
+            kbps = math.ceil(size * 8 / length / 1000)
+        sent = heard.content_type.split(";")[0].strip().lower()
+        kind_type = _TYPES.get(kind, sent)
+        return kind, sent if sent.startswith("audio/") else kind_type, kbps or 0
+
+    def _handed(self, call: RestCall, ctx: RequestContext, start: _Start) -> None:
+        """A later request of a followed play left to Navidrome (its file is the library's
+        now - kept exactly as it was served, say): its answer is noted as Navidrome's, the
+        request and the answer as they are."""
+        if start[0] not in self._traces or self._trace_of(start) is None:
+            return
+        if self._starts(call, ctx.head):
+            return  # (a new play, not followed)
+
+        def reported(status: int, headers: list[tuple[bytes, bytes]]) -> Report:
+            return _Followed(self, call, start, status, headers, None)
+
+        ctx.reported = reported
+
+    def _missed(self, call: RestCall, start: _Start | None, why: BaseException | str) -> None:
+        """A later request of a followed play that got no audio: why - in Shijhon's words,
+        or an error's kind (noted once its reply was sent)."""
+        trace = self._trace_of(start)
+        if trace is None:
+            return
+        if isinstance(why, PinBroken):
+            text = (
+                "the add-on's links to the file answer no more"
+                if formed.SPENT in str(why)
+                else "the play's file was not to be had again"
+            )
+        elif isinstance(why, NoSource):
+            text = "no add-on sent audio for it"
+        elif isinstance(why, BaseException):
+            text = type(why).__name__
+        else:
+            text = why
+        self._note(trace, call, "").failed = text
+
+    def _identify(self, start: _Start, result: Opened, *, anew: bool = False) -> None:
+        """The play's first answer from an add-on's link, or from the audio held of a play
+        Shijhon did not know (found again by what was known of its file): the play is of
+        that file (its later answers, by other links to the same file, leave it so).
+        ``anew``: the answer is the whole file as it is now, sent in place of a range of
+        the file the app named - the play is of this one from here on."""
+        if self._file_of(start) is not None and not anew:
+            return
+        capture = result.capture
+        if result.pin is not None:
+            file = PlayFile(
+                result.pin,
+                capture.representation if capture is not None else None,
+                capture.dash_file if capture is not None else None,
+                final=result.final,
+            )
+        elif result.file is not None:
+            file = result.file
+        else:
             return
         found = self._plays.get(start[0])
         if found is None or found[0] != start[1]:
             return  # (the listener began another play of the song meanwhile: its own file)
-        held = result.capture.representation if result.capture is not None else None
-        self._files[start[0]] = (start[1], PlayFile(result.pin, held))
+        self._files[start[0]] = (start[1], file)
 
     def _on_its_file(
         self, call: RestCall, ctx: RequestContext, who: Listener, track: Track
@@ -925,6 +1816,7 @@ class Interceptor:
         start: _Start | None = None,
         *,
         accept: Accept | None = None,
+        convert: bool = False,
     ) -> _AsIs:
         """A stream for a format or bitrate the delivered audio already meets - its own
         format, at or below the bitrate - needs no converting: Navidrome serves such a file
@@ -943,7 +1835,17 @@ class Interceptor:
         on from the answer opened (kept in ``ctx`` for it: its link is not asked again). A
         request served as it is takes nothing from the allowance. ``accept``: the request's
         own test of the audio opened (``Deliverer.open``): what it refuses is passed over
-        for the next add-on; none that does is a routing that found no audio."""
+        for the next add-on; none that does is a routing that found no audio.
+
+        ``convert``: a stream that needs converting may be converted as the add-on's answer
+        arrives (``delivery/converting.py``): opened as a plain stream's - from its start,
+        whatever range it names, as Navidrome answers a fresh conversion - and answered by
+        ffmpeg's output, a play outside the hour's allowance. What cannot be so goes
+        download-first, as before."""
+        converting: _Converted | None = ctx.kept.pop(_CONVERTED + track.key, None)
+        if converting is not None:  # decided before its commit: streamed converted
+            converting.taken = True
+            return _AsIs(converting.run, converting.at, served=True, converted=True)
         if _KEPT + track.key in ctx.kept:
             return _AsIs()  # opened already in this request (before its commit): fetched
         head = ctx.head
@@ -957,16 +1859,34 @@ class Interceptor:
             known, kbps = seen.kind, seen.kbps
         # Navidrome's downsampling format matters only when no format is named.
         downsampling = await self._downsampling() if not wanted[0] else True
-        if known is not None and converted(wanted, known, kbps, downsampling):
-            self._converting(track, wanted, known, kbps)
-            return _AsIs()
         parsed = ByteRange.parse(header(call.headers, b"range") or None)
-        at_zero = not head and (parsed is None or parsed.at_zero)
+        asked: Wanted | None = None  # what a conversion streamed is asked for
+        # Opened from its start whatever range it names: a conversion is decided on the
+        # whole file (Navidrome's fresh conversion ignores a range), and the range applies
+        # only when it is served as it is.
+        whole_file = False
+        if known is not None and converted(wanted, known, kbps, downsampling):
+            found = await self._conversion(call, who, wanted) if convert else "download-first"
+            if isinstance(found, str):
+                self._converting(track, wanted, known, kbps, found)
+                return _AsIs()
+            asked = found
+            whole_file = parsed is not None
+        elif known is None and convert and parsed is not None and not head:
+            found = await self._conversion(call, who, wanted)
+            if not isinstance(found, str):
+                asked, whole_file = found, True
+        at_zero = not head and (parsed is None or parsed.at_zero or whole_file)
         if not at_zero and known is None:
             return _AsIs()  # nothing read to tell by: download-first, as before
-        opening = self._opening(call, track, head, who, accept=accept, play=self._file_of(start))
+        opening = self._opening(
+            call, track, head, who, accept=accept, play=self._file_of(start), whole=whole_file
+        )
         turn: Turn | None = None
-        if at_zero:
+        # A song whose audio's format is known is a play - streamed converted, or as it
+        # is - opened as a plain stream is: no turn among the user's downloads to wait for
+        # (a download-first fetch, should its link have changed, takes one of its own).
+        if at_zero and known is None:
             playing = self._playing(call, who, track, opening.at)
             turn = await ctx.closing.enter_async_context(
                 self.download_first.turn(track.key, who[0], playing=playing)
@@ -985,8 +1905,9 @@ class Interceptor:
                 ctx.kept[_KEPT + track.key] = _Kept(turn)
                 return _AsIs(at=opening.at)
             opening = self._opening(
-                call, track, head, who, at=opening.at, accept=accept, play=self._file_of(start)
-            )
+                call, track, head, who, at=opening.at, accept=accept, play=self._file_of(start),
+                whole=whole_file,
+            )  # fmt: skip
         try:
             # (In its download turn it is as urgent at the add-ons' limits as that turn.)
             with pacing.urgent(turn.urgency) if turn is not None else contextlib.nullcontext():
@@ -1005,14 +1926,52 @@ class Interceptor:
         except Exception as exc:  # never a 500 for a placeholder
             log.warning("stream failed: %s", type(exc).__name__)
             return _AsIs(subsonic_error(call, 0, "audio unavailable"), opening.at)
-        if converted(wanted, opened.kind, opened.kbps, downsampling):
-            self._converting(track, wanted, opened.kind, opened.kbps)
-            if turn is not None and whole(opened):
-                self._keep(ctx, track, turn, opened)  # its fetch reads on from here
+        needs = converted(wanted, opened.kind, opened.kbps, downsampling)
+        if needs and convert and (turn is not None or asked is not None):
+            try:
+                streamed = await self._streamed(call, track, who, wanted, opened, asked, opening)
+            except Exception as exc:
+                # Its audio broke off while its first bytes were read: download-first,
+                # which continues the routing (the answer is this request's to close).
+                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                    await opened.close()
+                log.info(
+                    "%r: its audio broke off before it was told (%s); download-first",
+                    track.title, type(exc).__name__,
+                )  # fmt: skip
+                self._keep(ctx, track, turn)
+                return _AsIs(at=opening.at, resume=True)
+            except BaseException:  # (canceled: the answer closed all the same)
+                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                    await opened.close()
+                raise
+            if isinstance(streamed, Run):
+                self._converting(track, wanted, opened.kind, opened.kbps, None)
+                return _AsIs(streamed, opening.at, served=True, converted=True)
+            if isinstance(streamed, str):
+                how = streamed
+            else:
+                needs = False  # (_AS_IT_IS: Navidrome's own decision on its first bytes)
+        else:
+            how = "download-first"
+        if needs:
+            self._converting(track, wanted, opened.kind, opened.kbps, how)
+            # Its fetch reads on from here - from the add-on's file as it sent it, never
+            # from a file in final form, which is what a client is sent, not what is
+            # converted (``Deliverer.as_received``: the same answer of the add-on's).
+            received = deliverer.as_received(opened) if whole(opened) else None
+            if turn is not None and received is not None:
+                self._keep(ctx, track, turn, received)
             else:  # a later range, a short probe: nothing to fetch on from
                 await opened.close()
                 self._keep(ctx, track, turn)
             return _AsIs(at=opening.at)
+        if whole_file:
+            # Served as it is after all: its range, opened anew (from the audio held of
+            # it, or its link).
+            await opened.close()
+            reply = self._serve(call, track, head, who, start=start)
+            return _AsIs(reply, opening.at, served=True)
         if at_zero:
             log.info(
                 "%r needs no converting (%s at %s kbit/s for %s at %s): streamed as it is",
@@ -1038,21 +1997,31 @@ class Interceptor:
 
     @staticmethod
     def _converting(
-        track: Track, wanted: tuple[str, int], kind: str | None, kbps: int | None
-    ) -> None:
+        track: Track, wanted: tuple[str, int], kind: str | None, kbps: int | None,
+        why: str | None,
+    ) -> None:  # fmt: skip
+        """The log line of a stream that needs converting, with the path it takes: streamed
+        converted (``why`` None), else download-first and why."""
         log.info(
-            "%r needs converting (%s at %s kbit/s for %s at %s): download-first",
+            "%r needs converting (%s at %s kbit/s for %s at %s): %s",
             track.title,
             kind or "?",
             kbps if kbps is not None else "?",
             wanted[0] or "any format",
             wanted[1] or "any bitrate",
-        )
+            "streamed converted" if why is None
+            else why if why == "download-first" else f"download-first ({why})",
+        )  # fmt: skip
 
     async def _downsampling(self) -> bool:
         """Whether Navidrome converts a request for a lower bitrate that names no format
         (its ``DefaultDownsamplingFormat`` is set, its default "opus"), remembered for ten
         minutes; unknown: yes (the request goes download-first, as before)."""
+        return await self._downsampling_format() != ""
+
+    async def _downsampling_format(self) -> str | None:
+        """Navidrome's ``DefaultDownsamplingFormat`` ("": none), remembered for ten
+        minutes; None: not known."""
         now = time.monotonic()
         if self._downsampled is None or self._downsampled[0] < now:
             config = await self.navidrome.config()
@@ -1060,8 +2029,206 @@ class Interceptor:
             value = (
                 settings.get("DefaultDownsamplingFormat") if isinstance(settings, dict) else None
             )
-            self._downsampled = (now + 600, value != "")
+            self._downsampled = (now + 600, value if isinstance(value, str) else None)
         return self._downsampled[1]
+
+    async def _conversion(
+        self, call: RestCall, who: Listener, wanted: tuple[str, int]
+    ) -> Wanted | str:
+        """What a stream that needs converting asks of a conversion streamed as its audio
+        arrives (``delivery/converting.py``), or why it goes download-first."""
+        conversions = self.conversions
+        if conversions is None or call.name != "stream":
+            return "download-first"
+        downsampling = await self._downsampling_format() if not wanted[0] else None
+        return await conversions.wanted(call, who[0], wanted, downsampling)
+
+    def _held_bitrate(self, track: Track, file: PlayFile) -> int | None:
+        """A held file's bitrate as Navidrome would read it (``conversion_source``), from its
+        first bytes held; None: not told by them. (An M4A's is not among what its first
+        answer told, and a FLAC's was counted with its tags.)"""
+        for size in (64 * 1024, PEEK_BYTES):
+            held = self.deliverer.held_start(track, file, size)
+            if held is None:
+                return None
+            head, total = held
+            found = conversion_source.read(head, total, len(head) >= total)
+            if isinstance(found, conversion_source.Source):
+                return found.kbps
+            if found is not conversion_source.MORE:
+                return None
+        return None
+
+    async def _representation(self, call: RestCall) -> tuple[tuple[str, int] | None, bool]:
+        """The format and bitrate a stream asks for (``requested_processing``) and whether
+        Navidrome has a downsampling format (asked only when no format is named)."""
+        wanted = requested_processing(call)
+        downsampling = await self._downsampling() if wanted is not None and not wanted[0] else True
+        return wanted, downsampling
+
+    async def _streamed(
+        self,
+        call: RestCall,
+        track: Track,
+        who: Listener,
+        wanted: tuple[str, int],
+        opened: Opened,
+        asked: Wanted | None,
+        opening: _Opening,
+    ) -> Run | str | object:
+        """A stream that needs converting, converted as the add-on's answer ``opened``
+        arrives - the whole file from its start, the answer a plain stream of the song
+        would have been sent - or why it goes download-first: what the request asks
+        (``asked``, else looked at now), the audio's first bytes, a free place among the
+        conversions. ``_AS_IT_IS``: Navidrome's own decision on those bytes (TagLib's
+        bitrate) serves the file as it is - a plain stream.
+
+        Its answer holds and reads on that answer as a plain stream's
+        (``delivery/retain.py``). Its later requests are conversions of their own; the
+        listener's play of the song as it is goes on with this file (``began``): a later
+        range of it is held to the original this conversion was made of, whatever file
+        another listener's play is of."""
+        conversions = self.conversions
+        assert conversions is not None
+        if not whole(opened):
+            return "not the whole file"
+        if asked is None:
+            found = await self._conversion(call, who, wanted)
+            if isinstance(found, str):
+                return found
+            asked = found
+        span = _span(opened.status, opened.headers)
+        size = span[1] + 1 if span is not None and span[1] is not None else None
+        source = await self._source_of(opened, size, track)
+        if isinstance(source, str):
+            return source
+        downsampling = await self._downsampling_format() if not wanted[0] else None
+        decided = converts(wanted[0], wanted[1], source, downsampling)
+        if decided is None:
+            return "its bitrate is not known well enough for Navidrome's decision"
+        if not decided:
+            return _AS_IT_IS
+        planned = plan(asked, source, conversions.ffmpeg or "ffmpeg")
+        if planned is None:
+            return "its bitrate is not known well enough for the conversion's"
+        # (The library file's length, as Navidrome would read it; else the placeholder's.)
+        duration = source.seconds if source.seconds is not None else duration_of(track.duration_ms)
+        length = content_length(duration, planned.bitrate) if asked.estimate else None
+        response = conversion_headers(planned.format, duration, length)
+        at = opening.at
+        playing = self._playing(call, who, track, at)
+        # Its place among the listener's starts of the song, as of now: a start that comes
+        # while it waits for its first bytes is newer, and keeps its own file.
+        generation = next(self._play_numbers)
+        log.info(
+            "%r: streamed as %s at %s kbit/s (%s from %s at %s kbit/s)",
+            track.title, planned.format, planned.bitrate or "the encoder's",
+            " ".join(planned.arguments[1:]), source.container, source.kbps or "?",
+        )  # fmt: skip
+
+        def source_body() -> tuple[Any, Callable[[], Awaitable[None]]]:
+            # It goes to a client, converted: held and read on as a plain stream's answer
+            # (its file in final form, kept in the library as such when it is complete).
+            body, close = opened.body, opened.close
+            if opened.capture is not None and opened.status in (200, 206):
+                opened.capture.accept(track)
+                if span is not None and body is not None:
+                    following = opened.capture.read_on(body, close, *span)
+                    if following is not None:
+                        body, close = following
+            return body, close
+
+        def began() -> None:
+            if self.warm is not None:
+                self.warm.started(who, track, at)
+            # The listener's play of the song as it is goes on with this original: a later
+            # range of it stays on this file, through eviction and renewal - unless a newer
+            # start of it came meanwhile.
+            plain: _PlayKey = (who, track.key, None)
+            current = self._plays.get(plain)
+            if current is not None and current[0] > generation:
+                return
+            self._drop_play(plain)
+            self._set_play(plain, (generation, True))
+            self._identify((plain, generation), opened)
+            while len(self._plays) > MAX_PLAYS:
+                self._drop_play(next(iter(self._plays)))
+
+        async def fallback(receive: Receive, send: Send) -> None:
+            # ffmpeg did not start, or produced no audio, before its first bytes went out:
+            # download-first, then Navidrome converts (a catalog song: its placeholder,
+            # committed by then), as urgent as the request was.
+            song_id = track.song_id
+            if track.ref is not None and track.ref == track.song_id:
+                row = await self.store.fetchone(
+                    "SELECT song_id FROM placeholders WHERE track_ref = ?", [track.ref]
+                )
+                song_id = str(row["song_id"]) if row is not None else song_id
+            failure = await self.download_first.ensure(song_id, who[0], playing=playing)
+            if failure is None:
+                swapped = call.rewritten(lambda k, v: song_id if k == "id" else None)
+                await self._library(swapped)(receive, send)
+            else:
+                await subsonic_error(call, 0, f"audio unavailable: {failure}")(receive, send)
+
+        release = conversions.reserve()
+        if release is None:
+            return f"{conversions.limit} conversions run already"
+        try:
+            return conversions.run(
+                planned,
+                response,
+                source_body,
+                opened.close,
+                size,
+                release,
+                title=track.title,
+                began=began,
+                fallback=fallback,
+                background=self.deliverer.background,
+            )
+        except BaseException:  # (its place given back: nothing owns it)
+            release()
+            raise
+
+    async def _source_of(
+        self, opened: Opened, size: int | None, track: Track
+    ) -> conversion_source.Source | str:
+        """The source of a conversion from the first bytes of the answer ffmpeg is fed (the
+        song in final form: its audio's layout is the add-on's file's, its tags the
+        library's), read until they tell (``PEEK_BYTES`` at most); ffmpeg reads them
+        again."""
+        body = opened.body
+        if body is None:
+            return "no audio to convert"
+        taken: list[bytes] = []
+        head = bytearray()
+        ended = False
+        while True:
+            found = conversion_source.read(bytes(head), size, ended)
+            if found is not conversion_source.MORE or ended or len(head) >= PEEK_BYTES:
+                break
+            try:
+                chunk = await body.__anext__()
+            except StopAsyncIteration:
+                ended = True
+                continue
+            taken.append(chunk)
+            head += chunk
+
+        async def again() -> AsyncIterator[bytes]:
+            for chunk in taken:
+                yield chunk
+            if not ended:
+                async for chunk in body:
+                    yield chunk
+
+        opened.body = again()
+        if isinstance(found, conversion_source.Source):
+            return found
+        if isinstance(found, str):
+            return found
+        return "its first bytes do not tell enough of it"
 
     async def _settled(self, row: Any) -> Any:
         """A placeholder's row for a verified caller, its use recorded: a placeholder used
@@ -1100,6 +2267,8 @@ class Interceptor:
         at: float | None = None,
         accept: Accept | None = None,
         play: PlayFile | None = None,
+        whole: bool = False,
+        raw: bool = False,
     ) -> _Opening:
         """How a plain stream from the add-ons is opened: in the user's turn when it routes,
         a play first and its fetches ahead one at a time; its start is noted
@@ -1107,8 +2276,10 @@ class Interceptor:
         add-ons takes one of the user's turns: a probe (HEAD) of a song without a
         link one of the lookups', like a GET - as a later range of a song never played; a
         later range of a play whose link is gone one of the plays'. ``accept``: the
-        request's own test of the audio (``Deliverer.open``)."""
-        range_header = header(call.headers, b"range") or None
+        request's own test of the audio (``Deliverer.open``). ``whole``: the whole file,
+        whatever range the request names (its ``If-Range`` names another file). ``raw``:
+        the add-on's file as it is, never in final form (``Deliverer.open``)."""
+        range_header = None if whole else header(call.headers, b"range") or None
         if call.name == "download":
             parsed = ByteRange.parse(range_header)
             starts = not head and (parsed is None or parsed.at_zero)
@@ -1193,7 +2364,7 @@ class Interceptor:
             if not cold or self.limits is None:
                 return await self.deliverer.open(
                     track, range_header, head=head, purpose=purpose, waited=waited,
-                    departure=departure, resume=resume, accept=accept, play=play,
+                    departure=departure, resume=resume, accept=accept, play=play, raw=raw,
                 )  # fmt: skip
             settings = self.deliverer.settings
             cap = settings.max_wait_seconds - waited
@@ -1234,7 +2405,7 @@ class Interceptor:
                         return await self.deliverer.open(
                             track, range_header, head=head, purpose=purpose, budget=budget,
                             waited=waited + turn, departure=departure, resume=resume,
-                            accept=accept, play=play,
+                            accept=accept, play=play, raw=raw,
                         )  # fmt: skip
             except Limited as exc:
                 log.info("no audio for %r: %s", track.title, exc.reason)
@@ -1270,18 +2441,47 @@ class Interceptor:
         opening: _Opening | None = None,
         opened: Opened | None = None,
         start: _Start | None = None,
+        fallback: bool = False,
+        raw: bool = False,
     ) -> Reply:
         """A plain stream from the add-ons. ``http_errors``: no audio is an HTTP error, not
         a Subsonic one (``getTranscodeStream``, as Navidrome answers it). ``opened``: its
         answer, opened already (by ``opening``). ``start``: the listener's play it belongs to
-        (``_starting``), noted as one at the add-ons once its first bytes are sent."""
+        (``_starting``), noted as one at the add-ons once its first bytes are sent.
+        ``fallback``: a song whose audio is in the library - when the file the play is of is
+        not to be had, the library's copy as the last resort (``_library``), not a refusal
+        or an error."""
         if opening is None:
             opening = self._opening(
-                call, track, head, who, resume=resume, play=self._file_of(start)
+                call, track, head, who, resume=resume, play=self._file_of(start), raw=raw
             )
         starts, at = opening.starts, opening.at
+        named = self._held_to(call, head, start)
+        ranged = bool(header(call.headers, b"range"))
+        conditional = ranged and bool(header(call.headers, b"if-range").strip())
 
-        async def reply(receive: Receive, send: Send) -> None:
+        async def refused(receive: Receive, send: Send, why: str) -> None:
+            # The file the app holds is not to be had. In the library: its copy - the app
+            # reads one broken answer and loads the song anew, where a refusal would leave
+            # its cache asking for that file again and again. Else no other file's bytes at
+            # its offsets, and no answer its cache could take for a file (a 200).
+            log.info(
+                "%r: the file an app holds of it is not to be had (%s)%s",
+                track.title, why, ": the library's copy" if fallback else "",
+            )  # fmt: skip
+            if fallback:
+                if start is not None and self._plays.get(start[0]) == (start[1], True):
+                    self._set_play(start[0], (start[1], False))  # (the library's file now)
+                await self._library(call, start)(receive, send)
+                return
+            await send_bytes(send, 412, b"Precondition Failed\n", _HTTP_ERROR)
+
+        # Why a later request of a followed play got no audio: noted once its reply was
+        # sent (``reply``), nothing on its way to it.
+        missed: BaseException | str | None = None
+
+        async def answer(receive: Receive, send: Send) -> None:
+            nonlocal missed
             # A client that leaves before its first byte is noted (the routing goes on: its
             # result serves the next request for the song).
             departure = Departure()
@@ -1302,22 +2502,108 @@ class Interceptor:
                     except Exception as exc:
                         outcome.append(exc)
                     tg.cancel_scope.cancel()
+
+            async def whole_file() -> Opened | BaseException:
+                """The whole file as it is now, whatever range was asked for."""
+                again = self._opening(call, track, head, who, at=at, whole=True)
+                try:
+                    return await again.open(departure)
+                except Exception as exc:
+                    return exc
+
             result = outcome[0]
-            if isinstance(result, BaseException) and http_errors:
-                if not isinstance(result, (NoSource, PinBroken)):
+            anew = False
+            if (
+                isinstance(result, PinBroken)
+                and conditional
+                and not fallback
+                and self._file_of(start) is not None
+            ):
+                # The file the play is of is not to be had again, and the request says
+                # what it wants then (``If-Range``): the whole file as it is now.
+                result, anew = await whole_file(), True
+            while True:
+                if start is not None and (
+                    isinstance(result, BaseException) or departure.at is not None
+                ):
+                    self._unanswered(start)  # (a new start: the earlier play goes on)
+                    lost = isinstance(result, (NoSource, PinBroken))
+                    if departure.at is not None:
+                        missed = "the client left before its answer"
+                    elif isinstance(result, BaseException) and not (lost and fallback):
+                        missed = result  # (else the library's copy: noted there)
+                if isinstance(result, BaseException) and http_errors:
+                    if not isinstance(result, (NoSource, PinBroken)):
+                        log.warning("stream failed: %s", type(result).__name__)
+                    await send_bytes(send, 500, b"Internal Server Error\n", _HTTP_ERROR)
+                    return
+                if isinstance(result, (NoSource, PinBroken)):
+                    if named or fallback:
+                        await refused(receive, send, str(result) or "no audio")
+                        return
+                    if not starts and formed.SPENT in str(result):
+                        # A later range of a song whose links answer no more, and no new
+                        # one could be had: an HTTP error before any header of audio,
+                        # never a body an app would take for the file's bytes.
+                        log.info("%r: its links answer no more: %s", track.title, result)
+                        await send_bytes(send, 503, b"Service Unavailable\n", _HTTP_ERROR)
+                        return
+                    await subsonic_error(call, 0, f"audio unavailable: {result}")(receive, send)
+                    return
+                if isinstance(result, BaseException):  # never a 500 for a placeholder
                     log.warning("stream failed: %s", type(result).__name__)
-                await send_bytes(send, 500, b"Internal Server Error\n", _HTTP_ERROR)
-                return
-            if isinstance(result, (NoSource, PinBroken)):
-                await subsonic_error(call, 0, f"audio unavailable: {result}")(receive, send)
-                return
-            if isinstance(result, BaseException):  # never a 500 for a placeholder
-                log.warning("stream failed: %s", type(result).__name__)
-                await subsonic_error(call, 0, "audio unavailable")(receive, send)
-                return
-            if departure.at is not None:  # nobody to send it to
+                    await subsonic_error(call, 0, "audio unavailable")(receive, send)
+                    return
+                if departure.at is not None:  # nobody to send it to
+                    await result.close()
+                    return
+                if result.status not in (200, 206, 416):
+                    break
+                tag = conditions.strong(_entity_tag(result.headers))
+                if named and tag not in named:
+                    # The add-ons' answer is another file than the one the play went on
+                    # with because the app named it (a range refused as past its end
+                    # too: by another file's size, or by one that cannot be told).
+                    await result.close()
+                    why = f"the add-ons' file is {tag or 'one without a tag'}"
+                    if not fallback:
+                        missed = "the add-ons' file is not the one the app named"
+                    await refused(receive, send, why)
+                    return
+                # The request's conditions, against the file this answer is of
+                # (``delivery/conditions.py``): the same for every answer, and before
+                # its range is looked at - a range that cannot be met is told so (416)
+                # only when the conditions let the request get that far.
+                verdict = conditions.evaluate(
+                    call.headers, tag, ranged=ranged and not anew, method=call.http_method
+                )
+                if verdict == conditions.PROCEED:
+                    break
+                if verdict == conditions.WHOLE and result.status == 200 and not fallback:
+                    break  # (the whole file already: an answer of a size not told, say)
                 await result.close()
-                return
+                if verdict == conditions.NOT_MODIFIED:
+                    # The app has the very file this answer is of - also when the song's
+                    # audio is in the library and its play goes on with an earlier file:
+                    # that file's own answer, never the library's.
+                    kept = [(k, v) for k, v in result.headers if k == b"etag"]
+                    # (By the file it is of: where it came from stays told.)
+                    result = Opened(
+                        304, kept, None, _no_body, result.source, pin=result.pin,
+                        relinked=result.relinked,
+                    )  # fmt: skip
+                    break
+                if fallback:
+                    # (A song whose audio is in the library: what is not this earlier
+                    # file's to answer is the library's - Navidrome's, conditions and all.)
+                    await refused(receive, send, "the request's conditions name another file")
+                    return
+                if verdict == conditions.FAILED:
+                    missed = "its conditions name another file"
+                    await send_bytes(send, 412, b"Precondition Failed\n", _HTTP_ERROR)
+                    return
+                # ``If-Range`` names another file than this one: the whole file.
+                result, anew = await whole_file(), True
             body, close = result.body, result.close
             if result.capture is not None and result.status in (200, 206):
                 # It goes to a client: its bytes are held - and once the whole file is
@@ -1332,10 +2618,24 @@ class Interceptor:
                         body, close = following
             if start is not None and result.status in (200, 206):
                 self._began(start)
-                self._identify(start, result)
+                self._identify(start, result, anew=anew)
             if self.warm is not None and starts:
                 self.warm.started(who, track, at)
-            await send_stream(receive, send, result.status, result.headers, body, close)
+            try:
+                report = self._follow(call, start, result, starts)
+            except Exception as exc:  # (no trace then: the answer goes out all the same)
+                log.warning("a play's trace could not be begun: %s", type(exc).__name__)
+                report = None
+            await send_stream(
+                receive, send, result.status, result.headers, body, close, report=report
+            )
+
+        async def reply(receive: Receive, send: Send) -> None:
+            try:
+                await answer(receive, send)
+            finally:
+                if missed is not None:
+                    self._missed(call, start, missed)
 
         return reply
 

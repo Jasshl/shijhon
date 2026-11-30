@@ -254,7 +254,9 @@ class Pages:
         service = self.service
         try:
             with anyio.fail_after(CHOICE_SECONDS):
-                connection = await service.connection(session.user_id)
+                connection = await service.connection(
+                    session.user_id, guard=self.dashboard.still_signed_in(session)
+                )
                 reply = await service.client.call(connection, "getPlaylists")
         except (PlaylistError, TimeoutError):
             return {"playlists": [], "more": False, "unavailable": True}
@@ -283,14 +285,6 @@ class Pages:
     ) -> Response:
         service = self.service
         connection = await service.repo.connection(session.user_id)
-        rows = await service.repo.store.fetchall(
-            "SELECT m.* FROM playlist_mixes m JOIN playlist_requests r ON r.id=m.id"
-            " WHERE m.owner=? ORDER BY m.rowid DESC LIMIT 100",
-            [session.user_id],
-        )
-        listing = [
-            {**dict(r), "spec": Definition.model_validate_json(r["definition"])} for r in rows
-        ]
         shown: dict[str, Any] | None = None
         run = None
         spec = None
@@ -304,9 +298,10 @@ class Pages:
                 learning = edits_view(shown["edits"], await remembered(service.repo.store, ident))
             except PlaylistError as exc:
                 error = error or str(exc)
+        describing = await service.describing(connection, is_admin=session.is_admin)
         references = (
             await self.choices(session)
-            if connection and not ident
+            if connection and not ident and describing == "ready"
             else {"playlists": [], "more": False, "unavailable": False}
         )
         return await self.dashboard._render(
@@ -315,13 +310,13 @@ class Pages:
             current="playlists",
             error=error,
             connected=bool(connection),
-            listing=listing,
+            describing=describing,
             shown=shown,
             curation=curation(shown) if shown else None,
             learning=learning,
             run=run,
             spec=spec,
-            agents_on=service.oauth is not None,
+            agents_on=bool(self.dashboard.agent_access()[0]),
             request_key=secrets.token_hex(16),
             form=form or {},
             references=references,
@@ -400,12 +395,16 @@ class Pages:
                 elif action == "discard" and run["state"] == "preview":
                     await service.repo.update(run["id"], "discarded", run["data"])
                 elif action == "refresh" and spec.save_instructions:
-                    connection = await service.connection(session.user_id)
+                    connection = await service.connection(
+                        session.user_id, guard=self.dashboard.still_signed_in(session)
+                    )
                     service.requests.usable_ai(connection)
                     await service.repo.enqueue(ident)
                 elif action in ("pause", "enable"):
                     if action == "enable":
-                        connection = await service.connection(session.user_id)
+                        connection = await service.connection(
+                            session.user_id, guard=self.dashboard.still_signed_in(session)
+                        )
                         service.requests.usable_ai(connection)
                         if not spec.interval or not spec.save_instructions or not mix["published"]:
                             raise PlaylistError(

@@ -1,0 +1,91 @@
+name: Bug report
+description: Something in Shijhon does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Thank you for reporting. Please check the
+        [known issues](https://github.com/Jasshl/shijhon/blob/main/docs/known-issues.md)
+        first. Leave out passwords, tokens, add-on addresses and anything else private,
+        here and in what you paste.
+  - type: input
+    id: shijhon-version
+    attributes:
+      label: Shijhon version
+      description: The dashboard's footer shows it, and so does the Shijhon section of the Diagnostics page.
+      placeholder: "0.11.0"
+    validations:
+      required: true
+  - type: input
+    id: navidrome-version
+    attributes:
+      label: Navidrome version
+      description: The Diagnostics page shows it under Navidrome.
+      placeholder: "0.64.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How Shijhon is installed
+      options:
+        - Docker Compose, with setup.sh
+        - Docker Compose, by hand
+        - NixOS service
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: install-details
+    attributes:
+      label: More about the installation
+      description: >-
+        For example: in front of a Navidrome you already run, behind a reverse proxy, with
+        catalog adapters, the operating system, or how you installed it otherwise.
+  - type: input
+    id: app
+    attributes:
+      label: The app
+      description: >-
+        The app where you saw it, its version and platform, and the server type it uses
+        (Subsonic, OpenSubsonic or another). "The dashboard" if it was there.
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      description: The steps, if you know them.
+      placeholder: |
+        1.
+        2.
+        3.
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: What Diagnostics shows
+      description: >-
+        On the dashboard's Diagnostics page, press Copy report and paste the report here.
+        It is built from fixed fields: the versions, the checks, the add-ons' states and
+        the kinds of recent warnings and errors, without names, folders, addresses or
+        tokens. Add anything from Recent starts that concerns this.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log
+      description: >-
+        Shijhon's log from around that time, if you have it: `docker compose logs shijhon`
+        in `packaging/`, or `journalctl -u shijhon` on NixOS. Shijhon keeps credentials out
+        of its log; look for addresses you would rather not share.
+      render: text

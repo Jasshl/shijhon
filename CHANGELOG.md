@@ -1,5 +1,360 @@
 # Changelog
 
+## 0.11.0
+
+- Each release is published as an image for Linux on x86-64 and ARM64,
+  `ghcr.io/jasshl/shijhon:<version>`, and the Compose file pulls the image of its release
+  instead of building one. `setup.sh` builds the image from the checkout only with catalog
+  adapters, in a checkout that is not a release at its tag, or with its new `--build`
+  option, by adding the new `packaging/compose.build.yaml` to `COMPOSE_FILE`. An update is
+  now `git checkout` of the new tag, then `docker compose pull` and `docker compose up -d`.
+  The image lists the Python and Debian packages it holds in `/usr/share/doc/shijhon/`, and
+  each release on GitHub has the same lists. The install guides check out the latest
+  release's tag, and the README says that Shijhon needs a Linux host.
+- A separate [demo add-on](https://github.com/Jasshl/shijhon-addon-demo) gives a first
+  look before you have add-ons of your own: a catalog and audio of netlabel releases at
+  the Internet Archive whose uploaders declared a Creative Commons license, NonCommercial
+  ones included. It runs as its own service and is added like any add-on
+  ([the demo add-on](docs/add-ons.md#the-demo-add-on)). Albums an add-on added stay
+  when it is removed; the cleanup takes out those nobody used
+  ([after removing an add-on](docs/add-ons.md#after-removing-an-add-on)).
+- `packaging/compose.demo.yaml` is a throwaway first look: a new Navidrome with an empty
+  library, Shijhon and the demo add-on built from its checkout, on this machine only,
+  removed with one command ([quick start](docs/quick-start.md#a-first-look-without-your-music)).
+- On a new installation the Add-ons page opens with the three steps to music from outside
+  the library: add an add-on, choose its catalog, play a test song. It says where add-ons
+  come from, points to the demo add-on, ticks each step when it is done and goes away once
+  all three are.
+- **Play a test song** on the Add-ons page checks the add-ons without an app. It searches
+  the catalog for what you type, asks the add-ons for the first song as a play does, and
+  shows which add-on sent audio, how fast and in which format, with the song's first
+  seconds in a player. A song that plays there and not in an app points at the app's
+  setup, not at the add-ons. Nothing is added to the library
+  ([add-ons](docs/add-ons.md#play-a-test-song)).
+- Choosing a catalog takes one step. The Add-ons page marks the add-ons that supply a
+  catalog, and while none is chosen it says so and offers **Use its catalog**, which saves
+  the choice and restarts Shijhon. The Catalog page chooses the catalog with one list,
+  saved once, offering only add-ons that have a catalog, with adapters marked "(legacy)".
+  Switching to another add-on keeps a confirmed catalog identity only when the new add-on
+  declares the same one.
+- Setup ends with the address apps use on the network and says to add Shijhon in each
+  app as a Subsonic (or OpenSubsonic) server, not a Navidrome one. It no longer asks about
+  catalog adapters (`--adapters` still installs one). Diagnostics shows the same address
+  and sentence, and each add-on or catalog problem there links to the page that fixes it.
+- `setup.sh`'s last line sends you to the Add-ons page's **Use its catalog** button.
+- `shijhon check` says whether apps can use your library through Shijhon and what is not
+  ready yet, with what to do about it: Navidrome taking Shijhon's service account, the
+  configured library, its first reading, whether catalog albums can be added, the catalog
+  and the add-ons' audio. In Docker, run `docker compose exec shijhon shijhon check` in
+  `packaging/`. Setup ends with this check and lists the steps left when something isn't
+  ready.
+- `/health` answers health checks and uptime monitors without signing in: `200` once
+  apps can use the library, `503` before, with a few states and no addresses. The Compose
+  file's health check uses it, so `docker compose ps` shows Shijhon as healthy once apps
+  can use the library. On NixOS, the service is active once Shijhon answers.
+- Diagnostics shows **Catalog additions paused**, with the reason and what to do, in place
+  of a green Navidrome tile when nothing can be added to the library, also when Navidrome
+  doesn't show its configuration. It also says when Navidrome refuses Shijhon's service
+  account or the library isn't found or ready yet.
+- Diagnostics has **Copy report**, which copies a plain-text report for a bug report, built
+  from fixed fields only: the versions, how Shijhon is installed when it knows, the checks,
+  each add-on's state and the kinds of recent warnings and errors, without what they named
+  (songs, folders, add-ons, addresses). The bug report form asks for it.
+- Diagnostics lists **Connected apps** of the last day by the name each app gives itself:
+  when it was last seen, whether it browses by artists and albums or by folder, whether it
+  has opened views that show the catalog's results, and whether it searches the server or
+  probably a copy on the device.
+- Recent starts on the Diagnostics page now follow a play past its first byte. Opened, a
+  start shows how its first answer ended, and each later request of the play: a seek, or a
+  resume where its range begins at the byte where the last answer stopped, with the range
+  the app asked for. It also shows whether the copy Shijhon holds, the add-on's link, a new
+  link from the add-on or Navidrome answered it (also once the song was kept and Navidrome
+  serves its file), how long its first audio took, and how much was sent before the answer
+  ended, the app disconnected or the delivery failed. It shows what Shijhon sent, not what
+  the player decoded. Each play has an ID of its own, keeps its newest 24 requests, and is
+  kept in memory only. A request is noted only after its first audio has gone out, and
+  seek times measured before and after were similar.
+- The project's continuous integration pins its actions to commits, builds the image on
+  both platforms, and sets up a new installation on Linux with `setup.sh`, then searches
+  and plays a song through it. Issues on GitHub start from a bug report form, which asks
+  for the versions, the installation, the app and what Diagnostics shows, or from a
+  feature request form.
+- Backup sets of everything that has to agree: Shijhon's database, Navidrome's database (its
+  song IDs, favorites, playlists and plays) and the placeholder folder, as of one moment,
+  with Shijhon's configuration file and a manifest of versions, counts and checksums. A
+  backup job of its own makes them - the `backup` container in Compose, the `shijhon-backup`
+  unit on NixOS - reading the stores and writing only its own folder; Shijhon pauses its
+  library writes for the moment (about 30 ms; plays, searches and pages go on) and shows
+  the job's last result on the Diagnostics page. A set counts only when all three parts are
+  in it and checked against each other. The job is off until you turn it on
+  (`COMPOSE_PROFILES=backup`, or `services.shijhon.backup`), with a daily schedule and the
+  newest seven kept. It replaces `shijhon backup`'s earlier copy of Shijhon's database alone
+  (its `--database` and `--to` options are gone).
+- `shijhon practice-restore` (in Docker, `packaging/practice-restore.sh`) follows the restore
+  steps with a set into a throwaway scratch copy, migrates Shijhon's database there, starts a
+  throwaway Navidrome on it without a network (on Linux, or in Docker) and checks a favorite
+  and a playlist as their owners and a placeholder's audio, without touching the
+  installation. The deployment and NixOS guides have the restore steps, and how to keep a
+  recovery point of music imports, which are not in a set.
+- Partly owned albums are completed only when they are used. An album you own part of is
+  shown complete as soon as Shijhon matches it, and its missing songs are added to your
+  library the first time someone plays, stars or saves one of them; nothing else adds
+  them, whatever was configured before. When several editions fit, Shijhon picks one,
+  and when the best one can't be used safely it tries the others. Until someone uses an
+  added song, an administrator can choose another edition, which is added on the album's
+  next use like the first, or **Don't complete** the album; after that the album stays as
+  it is. For an album left with its own songs, search results and artist pages no longer
+  show any catalog album of the same name, nor its songs; an album shown complete hides
+  the catalog's card of the edition it is completed from, also right after its edition
+  changed. Songs added to complete one of your albums no
+  longer count toward your daily limit, also before Shijhon has matched the album. Track
+  lists of albums with added songs are now read again and updated on every installation:
+  new tracks, and corrected lengths of songs that have no audio yet. An album found
+  complete is matched again when its files change, and a completed album whose own files
+  changed waits under **Needs a look**.
+- The Library page is rebuilt around this: one switch, a status line, **Needs a look**
+  (only albums Shijhon can't complete safely), **Completed albums** (searchable, with the
+  edition, whether songs were added, **Change edition** and **Don't complete**) and **Not
+  completed** (with **Check again** and **Complete again**; albums that are not completed
+  can't be completed by hand). **Only albums I can still change** lists the completed
+  albums whose edition can still be changed or that can still be left with their own
+  songs. An album whose edition is fixed because someone used one of its added songs says
+  so, with the use, for example "Edition fixed: an added song was played or downloaded".
+  The remaining tuning settings are under Advanced settings and Rarely changed.
+- Removed: the library pass's modes and its dry run, the fill policy, the automatic pick
+  setting, the review list's Fill and Keep as is, and the `shijhon fills-undo` command
+  (see Upgrading for the settings to take out of your configuration file).
+- The administrator's agent tools `get_review_list` and `settle_review_album` are renamed
+  `get_album_completion` and `change_album_completion`, with the actions
+  `change_edition`, `dont_complete`, `check_again` and `complete_again`; the server status
+  reports `albums_needing_a_look`. Playlist errors no longer send people to the Library
+  page; they name the album and say an administrator can look at it.
+- The Collection page opens with the library your apps show and a **Change** button that
+  opens the libraries. Filters apply as soon as they change, Source and Sort are under
+  **More filters**, and **Import music** shows only while music uploads are on. The note
+  under **Everything on the server** now says what adds a catalog song's album to your
+  Shijhon library: your app's report that the song is playing, a favorite or a playlist
+  entry. The README, [how it works](docs/how-it-works.md#placeholders) and the Collection
+  guide say the same, and name the favorite as the action that works in every app, since
+  a stream alone adds nothing.
+- **Search catalog** on the Collection page lets every account find catalog albums on the
+  dashboard, see an album's songs and press **Add to my library**. It is for listeners
+  whose apps can't search the catalog themselves. Adding uses what agents add with: the
+  daily cap applies, a form sent twice adds once, and the page says how each album went.
+  The app shows the album after its next sync
+  ([collection](docs/collection.md#search-the-catalog)).
+- **Licenses and credits**, under **More** on the Collection page, lists the albums in the
+  library that have a declared license, a page at a time: the album's credit, a
+  credit for each song by another artist, the license as its add-on passed it on and the
+  release's own page. The files Shijhon writes for such an album carry each song's credit
+  in their copyright, license and comment tags. Add-ons with the
+  full-catalog extension can name an album's `license`, `licenseUrl` and `sourceUrl`
+  ([the add-on protocol](docs/reference/add-on-protocol.md#fields)).
+- Apps that browse by folders now get what apps that browse by artist and album get.
+  Searches (`search2`) show catalog artists, albums and songs after your own, an artist's
+  folder lists the catalog releases you don't have, a partly owned album's folder shows
+  the complete album, album lists and favorites count it complete, and the newest albums
+  begin with your new releases. Catalog items keep the same IDs in both kinds of app, so
+  they open, play, and can be starred or added to playlists in the same way.
+- Shijhon can be hosted under a path of your address, such as
+  `https://example.com/music/`, behind a reverse proxy that passes the path on. Set
+  `[server] path_prefix`, and give Navidrome's own `BaseURL`, if it has one, as the path
+  of `[navidrome] url`. Apps, audio, covers, shares, the dashboard, sign-in and agent
+  access work under the prefix, and the dashboard's cookies are limited to its path. With
+  the Compose file, `SHIJHON_PATH_PREFIX` in `.env` puts Navidrome under the same path;
+  the NixOS module does it from `settings.server.path_prefix`. Navidrome's web interface
+  needs the same path on both
+  ([deployment](docs/deployment.md#under-a-path-of-your-address)).
+- A radio started from a song, an album or an artist in your library now brings similar
+  music from the catalog too, the same way a radio from a catalog item does. Its songs are
+  the ones ListenBrainz and Last.fm list as similar, in their order: songs you have play
+  as your own, the others as catalog songs, and Navidrome's own radio fills it up when
+  fewer are found. The first radio from an item answers as soon as its first songs are
+  found, in their order: as many as the app asked for, or the first ten when the catalog
+  is slow, and placeholders come at once from your library. When few or no similar songs
+  are known, it starts with those and the artist's own top songs as soon as that is clear,
+  rather than waiting for the rest. It never waits longer than
+  a search, the rest is found in the background, and after that it answers at once. A
+  saved radio is made again in the background after a day (`[search] radio_max_age_days`,
+  on the Catalog page), and an app that asks for a few of its songs at a time gets them
+  picked at random from its most similar songs instead of the same first ones each time
+  (`[search] radio_varied_picks`, on by default). An
+  artist page from your library also shows similar artists you don't have yet, from its
+  second view on, while its biography and pictures stay as before.
+- A random song list for a genre, which some apps ask for to fill their queue, now answers
+  in a moment in a large library, where it could take several seconds.
+- Playlists lists every Shijhon playlist of the account in one list, tagged by how it was
+  made. **Describe a playlist** shows its form only when server AI is set up, and people
+  who are not administrators no longer see an agent card while agent access is off.
+  Progress on playlist, import, Downloads and New releases pages updates by itself.
+- Each Server page's advanced settings are sorted by how often they are needed, with
+  inner workings under **Rarely changed**, and four pairs of rows that describe one thing
+  share a row. **Find a setting**, under Server in the sidebar, finds any setting by its
+  name, key or description and opens it. No setting changed its name, value or default.
+- After you sign in to the dashboard, **Playlists** and **Downloads** no longer ask for
+  your Navidrome password, and Shijhon reads the Last.fm key set up in Navidrome without
+  it. Music imports and connecting an agent still ask you to sign in. After a password
+  change in Navidrome, one new sign-in renews both pages; Downloads take it up at your
+  next **Prepare audio** or **Resume**, and never offer Navidrome a copy from before the
+  change. That sign-in, on the dashboard or while connecting an agent, also signs out your
+  other dashboard sessions: requests they sent just before take nothing of it up, and a
+  sign-in with the old password that Navidrome accepted just before the change makes no
+  session. **Connect downloads** connects Downloads again after a disconnect, and
+  **Disconnect downloads**, shown while Downloads hold a copy of your sign-in, also works
+  while Navidrome refuses or can't check it. Forgetting your playlist settings
+  also forgets the saved sign-in and disconnects Downloads, so you sign in again before
+  making playlists on the dashboard. Switching the Last.fm key source no longer carries
+  the previous key over.
+- Pages that update by themselves keep the keyboard's place. A button, a link or a folded
+  part that has focus keeps it when its part of the page is refreshed, so Tab and Enter
+  work while progress goes on; before, each refresh sent the focus back to the top of the
+  page. A part with a field in use still waits until you leave the field.
+- A song streamed from an add-on is now sent as the file that goes into the library. For
+  MP3, FLAC, M4A, Opus and Ogg Vorbis from a direct link, and for a DASH song that Shijhon
+  joins before it answers, the song's tags are written in while it is streamed, and with
+  **Keep streamed songs** on exactly those bytes are kept. An app that holds part of such
+  a song therefore meets the same file at the same offsets after it was kept, from the
+  library and after a restart of Shijhon. The file has its own size and ETag from the
+  first answer on, and it carries a few kilobytes of reserved tag space, so tags that
+  change before the song is kept are written without moving the audio. A catalog song
+  played before its album is added is sent the same way, with the tags it will have.
+  Other formats, downloads and conversions fetched whole first work as before.
+- A DASH song served at once, the default, is now sent as its library file too: a FLAC
+  with a seek table, an MP3 with an Info frame, or an M4A with its index first for AAC and
+  ALAC, which Shijhon assembles from the segments while they arrive, with the song's tags
+  in it. The library gets that very file, without ffmpeg copying the audio out, so a pause,
+  a seek or a restart during the play goes on in the same file. Before the first byte
+  Shijhon asks each segment for its first few kilobytes, where it used to ask for one
+  byte; the first byte and seeks into audio that has not arrived yet came as fast as before
+  in the tests. A song joined before it is answered is the same file.
+  Segments that each hold several movie fragments, and segments that are byte ranges of
+  one file on a server that answers no request for several ranges at once, are served as
+  one MP4 file of the segments as before, and their library copy is copied out of it.
+  Add-on authors get the library file served at once by giving each segment an address of
+  its own, or by answering such requests with `multipart/byteranges`.
+- A song an app streams without being told its length no longer ends normally when Shijhon
+  gave up reading the add-on's answer partway, a rare case in final form: the app's
+  connection breaks, as it does for every other answer that breaks off, so the app does not
+  take a cut-off song for the whole file.
+- Add-ons: a strong ETag on a track's audio now has to name the same bytes on every link
+  to that track. Shijhon uses it to let a play go on when a link is renewed, and checks
+  each new link by the file's first bytes. A link that expires while a song is streamed
+  is renewed on the spot. The add-on protocol reference has the rule.
+- Requests with `If-Match`, `If-None-Match` and `If-Range` for a song from an add-on are
+  now answered in the order HTTP gives them, the same way for a `HEAD`, a song's start
+  and a later range: 304 when the app has the file, 412 when `If-Match` names another one,
+  and the whole file when `If-Range` does. A request for several ranges at once gets the
+  whole file.
+- A song kept exactly as it was streamed is answered by Navidrome from then on, also for
+  an app that still names the ETag Shijhon gave and after a restart of Shijhon.
+- Add-ons' HLS links now play. A playlist of segments in fragmented MP4, MPEG-TS or packed
+  audio, whole files or byte ranges of one, plain or encrypted with AES-128, is joined into
+  one file the way a DASH song is, and ffmpeg copies the audio into a FLAC, M4A, MP3 or
+  Opus file without converting it (AAC, MP3, FLAC, ALAC, Opus, AC-3 and E-AC-3). From
+  then on the song is like any joined song: seeks, the file in final form, **Keep streamed
+  songs** and the library copy. Of a master playlist's qualities, the highest in the DASH
+  quality range is chosen. Every request, keys included, goes through the add-on's limits
+  and network policy. Protected streams (DRM), live streams and playlists in several parts
+  (with discontinuities) are not played, and the next add-on is asked.
+- A catalog song played before its album is added, from a DASH link joined first
+  (`dash_start = "complete"`) or an HLS link, now carries the tags its library file will
+  have when they are there by the end of the join: they are computed while the segments
+  are fetched and written in at the end, so the join does not wait for them. When they
+  come later, the play keeps the file it began with, and the library copy gets them. The
+  DASH quality range, `dash_segments_at_once`, `dash_joins_at_once` and `dash_cache_mb`
+  apply to HLS links too; `[delivery] dash = false` still turns off DASH links alone
+  ([details](docs/reference/add-on-protocol.md#hls-links)).
+- A stream that an app asks for in MP3, Opus or AAC, or at a lower bitrate, now starts as
+  quickly as a plain stream when Navidrome would convert it. Shijhon converts the song with
+  Navidrome's own settings as the add-on's audio arrives, where it used to download the
+  whole song first and let Navidrome convert it, which took several seconds to half a
+  minute. The answer is the one Navidrome gives for a fresh conversion, and a client that
+  leaves stops the conversion at once. Such a play is a play like any other: it takes
+  nothing from the hour's downloads, and the song goes into the library only when
+  **Keep streamed songs** is on and the whole song arrived, as the song itself rather than
+  the converted stream. FLAC, MP3, M4A, PCM WAV and Ogg FLAC sources are converted this
+  way. Conversions to FLAC, seeks by `timeOffset`, M4A files whose index follows their
+  audio, lossy Ogg and fragmented MP4 files (only the whole file tells Navidrome their
+  bitrate), transcoding commands or player settings changed in Navidrome, and more than
+  `stream_conversions` at once (4 by default) still download the song first.
+- The rest of a song that an app loaded ahead stays on the file the app has, in more
+  cases. With **Keep streamed songs** on, such a song goes into the library while the app
+  waits to play it, and the library's copy is another file. When Shijhon no longer knew
+  that the app's play had begun at an add-on (after a restart, or when the app had asked
+  for the song from its start once more), the rest came from the library's copy, and a web
+  player stopped with a media error that pausing and seeking did not clear. Now a request
+  that names the file it holds by its ETag, as browsers do, gets the rest of that file:
+  from the audio Shijhon holds, the song's link, or a new link checked against the tag.
+  When that file cannot be had, the library's copy answers as a last resort; the player
+  fails once and loads the song cleanly the next time. A start that an app dropped before
+  its first byte no longer counts as a new play.
+- A song that an app loaded ahead no longer sticks when it begins to play. A web player
+  that loaded a song more than about a minute and a half before playing it asks for the
+  song's start again, often without naming the file, and joins the answer to what it
+  kept. That answer was the start of the library's copy, so the song stopped with the
+  same media error. Now the same app gets the add-on's file from its start too, while
+  Shijhon still holds that file, also for songs from add-ons that answer with DASH. A
+  start that names a file Shijhon holds gets that file even when Shijhon no longer knows
+  the app's play, and an app that says it already has the file gets "not modified". A
+  request for the whole file, another app's request, and any request after Shijhon let
+  the file go get the library's copy.
+- Shijhon holds the audio it streamed for a day after its last use instead of an hour,
+  for up to 64 songs within the same 4 GB, and lets the least recently used song go first.
+- While a song plays from an add-on, its "now playing" entry (`getNowPlaying`) for that
+  account and player carries the real format, type and bitrate of the audio being sent,
+  such as MP3 at 320 kbit/s, once its first audio has reached the app. An app that reports
+  what it plays under another client name than it streams under (Navidrome names the entry
+  after the report) gets it on that entry too, when the report comes from the same address
+  as the play begins. Song
+  lists keep describing the song as before, and the entry is Navidrome's again once that
+  play is over. Owned songs' entries stay as Navidrome gives them, also when a song plays
+  from an add-on because its file is below the listener's minimum quality.
+- An add-on that names no audio type for a song (`application/octet-stream`, and nothing in
+  its link says more) now has its audio sent with the type its first bytes show, such as
+  `audio/flac` or `audio/mpeg`, from the first answer on, and also on a new link to the
+  same file.
+- Each request's line in the log ends with the byte range it asked for
+  (`asked bytes=…`), and the conditions it named the file with.
+
+### Upgrading
+
+- Back up Shijhon's database, Navidrome's database and the placeholder folder together
+  before upgrading: the first runs after the upgrade write.
+- Database schema 47, upgraded at startup. A stopped audio preparation's state is now
+  spelled `canceling` and `canceled` (before: `cancelling` and `cancelled`), and a stopped
+  music import's state is `canceled` (before: `cancelled`). Existing records are converted.
+  Agents, MCP clients and scripts that compare these states, for example to stop waiting
+  once a preparation is canceled, need the new spelling; states they saved earlier should
+  be read again. Values of the removed album completion settings saved on the dashboard
+  are removed. Older versions refuse the upgraded database, so going back needs the
+  pre-upgrade snapshot.
+- Remove `library_pass`, `auto_pick`, `auto_min_songs` and `auto_min_share` from `[fill]`
+  in your configuration file: Shijhon now refuses to start with a key `[fill]` does not
+  have, and names it.
+- `shijhon backup` no longer has its `--database` and `--to` options; backups are made by
+  the backup job, which is off until you turn it on: `COMPOSE_PROFILES=backup` in
+  `packaging/.env` with Docker Compose, or the new `services.shijhon.backup` options on
+  NixOS (`enable`, `schedule`, `keep`, `directory`, `user` and `navidromeDataDirectory`).
+- Agents that use the administrator's album tools need their new names,
+  `get_album_completion` and `change_album_completion`.
+- The new `[delivery] stream_conversions` setting (4) is how many conversions Shijhon
+  streams at once. 0 turns streamed conversions off, and every conversion is fetched whole
+  first as before.
+- The new `[search] radio_max_age_days` (1) and `[search] radio_varied_picks` (on)
+  settings make saved radios again after a day and pick the songs an app asks a radio for
+  a few at a time at random from its most similar ones. Turn `radio_varied_picks` off to
+  get a radio's first songs in order, as before.
+- Add-ons: a strong ETag on a track's audio, or on a DASH segment, has to name the same
+  bytes on every link to it
+  ([answers and errors](docs/reference/add-on-protocol.md#answers-and-errors)).
+- With Docker Compose, update the checkout to the release's tag (`git fetch --tags`, then
+  `git checkout v<version>`) and run `docker compose pull && docker compose up -d` in
+  `packaging/`: the image is no longer built. With catalog adapters, or to keep building
+  from your checkout, run `./setup.sh --build` once instead, which adds
+  `compose.build.yaml` to `COMPOSE_FILE` in `packaging/.env`; `setup.sh` stops and says so
+  when `.env` names adapters without it. The image built before, `shijhon:local` (or
+  `<name>:local`), can then be removed with `docker image rm`.
+
 ## 0.10.0
 
 - Music apps get your library right after installing or starting Shijhon, with nobody

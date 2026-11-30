@@ -9,6 +9,7 @@ download-first serves bitrate/format requests through Navidrome in the delivered
 
 from __future__ import annotations
 
+import shutil
 import socket
 import time
 from collections.abc import Iterator
@@ -23,9 +24,10 @@ import pytest
 from mutagen.mp4 import MP4
 
 from shijhon.delivery.download_first import track_of
-from shijhon.delivery.playback import _Changed, _Error
+from shijhon.delivery.signals import _Changed, _Error
 from shijhon.navidrome.client import NavidromeError
 from tests.conftest import NavidromeFactory
+from tests.harness.audio_forms import audio_form
 from tests.harness.delivery import DeliveryWorld, delivery_world
 from tests.harness.fake_addon import FakeAddon, FakeTrack
 from tests.harness.fragmented import fragmented_mp4, is_fragmented
@@ -76,7 +78,7 @@ def test_whole_file_ranges_and_head(
 ) -> None:
     a, _ = a_and_b
     song, _, audio = world.placeholder_track("k-basic", [a])
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     whole = stream(world, song)
     assert whole.status_code == 200 and whole.content == data
     assert whole.headers["content-type"] == "audio/flac"
@@ -118,6 +120,11 @@ def test_cross_origin_redirect(world: DeliveryWorld, a_and_b: tuple[FakeAddon, F
         {"wrap": "streams"},
         {"etag": False},
         {"content_type": "application/octet-stream", "stream_extra": {"format": "flac"}},
+        # No type named anywhere (header, link, address): the type its first bytes tell.
+        {
+            "content_type": "application/octet-stream",
+            "stream_extra": {"format": "", "codec": None, "container": None},
+        },
     ],
     ids=[
         "numeric-id",
@@ -126,6 +133,7 @@ def test_cross_origin_redirect(world: DeliveryWorld, a_and_b: tuple[FakeAddon, F
         "wrapped-list",
         "no-etag",
         "generic-type",
+        "no-type",
     ],
 )
 def test_lenient_answers(
@@ -135,8 +143,41 @@ def test_lenient_answers(
     key = "k-lenient-" + str(abs(hash(repr(sorted(variant.items())))) % 10**8)
     song, _, audio = world.placeholder_track(key, [a], **variant)
     response = stream(world, song, {"range": "bytes=0-"})
-    assert response.content == audio.read_bytes()
+    assert response.content == world.final_form(song, audio)
     assert response.headers["content-type"] == "audio/flac"
+    later = stream(world, song, {"range": "bytes=100-"})  # (a seek: the link's next answer)
+    assert later.status_code == 206 and later.headers["content-type"] == "audio/flac"
+
+
+def test_a_new_link_to_the_play_s_file_keeps_its_audio_type(world: DeliveryWorld) -> None:
+    """An add-on that names no audio type: a seek after the song's link expired, on a new
+    link to the play's file that names the file (``If-Range``), keeps the type the file's
+    first bytes told; one whose ``If-Range`` names another file gets the whole file, of
+    that type too."""
+    world.clear_sources()
+    a = world.addon("T")
+    world.add_source(a)
+    song, _, audio = world.placeholder_track(
+        "k-type-relink", [a], content_type="application/octet-stream",
+        stream_extra={"format": "", "codec": None, "container": None},
+    )  # fmt: skip
+    data = world.final_form(song, audio)
+    first = stream(world, song)
+    assert first.content == data and first.headers["content-type"] == "audio/flac"
+    tag = first.headers["etag"]
+    settings = world.services.deliverer.settings
+    settings.pin_ttl_seconds = 0.0  # (the song's link expired: a new one for the seek)
+    try:
+        seek = stream(world, song, {"range": "bytes=1000-", "if-range": tag})
+        other = stream(world, song, {"range": "bytes=2000-", "if-range": '"another-file"'})
+    finally:
+        settings.pin_ttl_seconds = 1800.0
+    assert seek.status_code == 206 and seek.content == data[1000:]
+    assert seek.headers["content-type"] == "audio/flac"
+    assert other.status_code == 200 and other.content == data
+    assert other.headers["content-type"] == "audio/flac"
+    assert len(a.requests("stream")) >= 2  # (the seek had a new link)
+    world.clear_sources()
 
 
 def test_non_ranged_source_is_sliced(
@@ -144,7 +185,7 @@ def test_non_ranged_source_is_sliced(
 ) -> None:
     a, _ = a_and_b
     song, _, audio = world.placeholder_track("k-noranges", [a], ranges=False)
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     part = stream(world, song, {"range": "bytes=100-199"})
     assert part.status_code == 206 and part.content == data[100:200]
     assert part.headers["content-range"] == f"bytes 100-199/{len(data)}"
@@ -155,12 +196,12 @@ def test_seeks_stay_pinned_to_one_source(
 ) -> None:
     a, b = a_and_b
     song, _, audio = world.placeholder_track("k-pin", [a, b])
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     assert stream(world, song).content == data
     for header in ("bytes=1000-", "bytes=50-60", "bytes=0-"):
         assert stream(world, song, {"range": header}).status_code == 206
     audio_requests = a.requests("audio")
-    assert len(audio_requests) == 4
+    assert len(audio_requests) == 3  # (bytes 50-60 are the tags Shijhon wrote: no request)
     assert all(r["if_match"] for r in audio_requests[1:])  # pinned by strong ETag
     assert b.requests("audio") == [] and b.requests("stream") == []
     assert len(a.requests("stream")) == 1  # one resolution per play
@@ -173,7 +214,7 @@ def test_an_expired_link_is_renewed_at_the_play_s_source(
     only for the same representation."""
     a, b = a_and_b
     song, _, audio = world.placeholder_track("k-expire", [a, b], expire_after=1, expire_status=410)
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     assert stream(world, song).content == data  # first request uses the URL once
     seek = stream(world, song, {"range": "bytes=100-"})
     assert seek.status_code == 206 and seek.content == data[100:]
@@ -207,7 +248,7 @@ def test_a_play_keeps_its_file_when_the_song_is_saved_while_it_plays(
     at the same offsets."""
     a, b = a_and_b
     song, _, audio = world.placeholder_track("k-saved", [a, b])
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     assert stream(world, song, {"range": "bytes=0-99"}).content == data[:100]
     assert world.client().request("download", {"id": song}).status_code == 200
     library = library_file(world, song)
@@ -243,15 +284,28 @@ def test_a_play_first_asked_for_mid_file_keeps_its_file_too(
     """An app resumes the song at a later range (it had its start already): served from
     the add-ons, that play keeps its file after the song is saved."""
     a, _ = a_and_b
-    song, _, audio = world.placeholder_track("k-saved-resumed", [a])
-    data = audio.read_bytes()
+    song, _, audio = world.placeholder_track("k-saved-resumed", [a], seconds=30)
+    data, source = world.final_form(song, audio), audio.read_bytes()
+    # (A range in the audio, well past the file's first part: its bytes are the add-on's,
+    # at the place in the add-on's file that the final file's offset maps to.)
+    at = len(data) * 2 // 3
+    in_source = at - (len(data) - len(source))
+    assert in_source > 131072 and source[in_source : in_source + 100] == data[at : at + 100]
     resumed = world.client(client="resuming-app")
-    first = resumed.request("stream", {"id": song}, headers={"range": "bytes=100-199"})
-    assert first.status_code == 206 and first.content == data[100:200]
+    first = resumed.request("stream", {"id": song}, headers={"range": f"bytes={at}-{at + 99}"})
+    assert first.status_code == 206 and first.content == data[at : at + 100]
+    assert first.headers["content-range"] == f"bytes {at}-{at + 99}/{len(data)}"
+    starts = [
+        int(r["range"].removeprefix("bytes=").split("-")[0])
+        for r in a.requests("audio")
+        if r["range"] and r["range"] != "bytes=0-131071"
+    ]
+    # (Asked of the add-on from a little before that place at the most, never from zero.)
+    assert starts and all(in_source - 65536 < start <= in_source for start in starts), starts
     assert world.client().request("download", {"id": song}).status_code == 200
-    seek = resumed.request("stream", {"id": song}, headers={"range": "bytes=200-"})
-    assert seek.status_code == 206 and seek.content == data[200:]
-    assert library_file(world, song)[200:] != data[200:]
+    seek = resumed.request("stream", {"id": song}, headers={"range": f"bytes={at + 100}-"})
+    assert seek.status_code == 206 and seek.content == data[at + 100 :]
+    assert library_file(world, song)[at + 100 :] != data[at + 100 :]
 
 
 def test_seeks_during_the_play_s_link_renewal_after_the_save_keep_its_file(
@@ -261,10 +315,12 @@ def test_seeks_during_the_play_s_link_renewal_after_the_save_keep_its_file(
     one) to the same file, and another seek of the play meanwhile waits for it - both
     get the play's bytes, never the library's."""
     a, _ = a_and_b
+    # (Each link gives three answers: a new link's first part is read once, to show that
+    # it gives the play's file, beside the audio asked of it.)
     song, fakes, audio = world.placeholder_track(
-        "k-saved-renewed", [a], expire_after=2, expire_status=410
+        "k-saved-renewed", [a], expire_after=3, expire_status=410
     )
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     assert stream(world, song, {"range": "bytes=0-99"}).content == data[:100]
     assert world.client().request("download", {"id": song}).status_code == 200
     fakes[a].resolve_delay = 1.0  # the new link is slow
@@ -286,7 +342,7 @@ def test_a_new_play_after_the_save_keeps_to_the_library_s_file(
     its seeks are the library's, while the song's link is still kept."""
     a, _ = a_and_b
     song, _, audio = world.placeholder_track("k-saved-again", [a])
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     assert stream(world, song).content == data
     assert world.client().request("download", {"id": song}).status_code == 200
     library = library_file(world, song)
@@ -307,7 +363,7 @@ def test_fallback_within_budget(world: DeliveryWorld, a_and_b: tuple[FakeAddon, 
     started = time.monotonic()
     response = stream(world, song)
     elapsed = time.monotonic() - started
-    assert response.content == audio.read_bytes()
+    assert response.content == world.final_form(song, audio)
     assert elapsed < 3.5  # budget 2.5 s, first attempt cut at half of it (A needs 5 s)
     assert b.requests("audio")
 
@@ -321,7 +377,7 @@ def test_slow_add_ons_keep_trying_and_the_first_audio_plays(
     song, _, audio = world.placeholder_track("k-slow", [a, b], resolve_delay=4.0)
     started = time.monotonic()
     response = stream(world, song)
-    assert response.content == audio.read_bytes()
+    assert response.content == world.final_form(song, audio)
     assert 4.0 <= time.monotonic() - started < 5.5  # A's 4 s, not B's 2.5 + 4 s
     assert b.requests("stream")
 
@@ -349,7 +405,7 @@ def test_slow_first_byte_counts_against_the_budget(
     song, fakes, audio = world.placeholder_track("k-firstbyte", [a, b])
     fakes[a].first_byte_delay = 5.0
     started = time.monotonic()
-    assert stream(world, song).content == audio.read_bytes()
+    assert stream(world, song).content == world.final_form(song, audio)
     assert time.monotonic() - started < 3.5  # A's first byte would need 5 s
     assert b.requests("audio")
 
@@ -361,16 +417,16 @@ def test_cooldown_after_rate_limit(
     first, fakes, audio = world.placeholder_track("k-rate-1", [a, b])
     fakes[a].rate_limit_streams = 1  # only A is rate limited
     with caplog.at_level("INFO", logger="shijhon.delivery.playback"):
-        assert stream(world, first).content == audio.read_bytes()
+        assert stream(world, first).content == world.final_form(first, audio)
     assert b.requests("audio")  # served by the fallback
     assert "source A rate limited (Retry-After 1s); not asked for 1s" in caplog.messages
     second, _, audio2 = world.placeholder_track("k-rate-2", [a, b])
     a.clear()
-    assert stream(world, second).content == audio2.read_bytes()
+    assert stream(world, second).content == world.final_form(second, audio2)
     assert a.requests() == []  # cooling down: not even asked
     time.sleep(1.6)
     third, _, audio3 = world.placeholder_track("k-rate-3", [a, b])
-    assert stream(world, third).content == audio3.read_bytes()
+    assert stream(world, third).content == world.final_form(third, audio3)
     assert a.requests("audio")
 
 
@@ -396,7 +452,7 @@ def test_settings_are_sent_on_every_request(world: DeliveryWorld) -> None:
     )
     world.add_source(addon, settings={"mirror": "south", "accessKey": "secret-value"})
     song, _, audio = world.placeholder_track("k-settings", [addon])
-    assert stream(world, song).content == audio.read_bytes()
+    assert stream(world, song).content == world.final_form(song, audio)
     for endpoint in ("resolve-isrc", "stream"):
         [request] = addon.requests(endpoint)
         assert request["params"]["quality"] == "LOSSLESS"
@@ -428,7 +484,7 @@ def test_resolve_fallback_requires_a_match(
         "durationMs": 3000 + offset_ms,
     }
     response = stream(world, song)
-    assert (response.content == audio.read_bytes()) is accepted
+    assert (response.content == world.final_form(song, audio)) is accepted
     assert failed(response) is not accepted
     world.clear_sources()
 
@@ -457,7 +513,7 @@ def test_resolve_fallback_version_and_missing_length(
         item["isrc"] = fake.isrc if "same" in case else "ZZ0000000000"
     fake.resolve_item = item
     response = stream(world, song)
-    assert (response.content == audio.read_bytes()) is accepted
+    assert (response.content == world.final_form(song, audio)) is accepted
     assert failed(response) is not accepted
     world.clear_sources()
 
@@ -558,7 +614,7 @@ def test_changing_the_source_list_keeps_pinned_plays(
 ) -> None:
     a, _ = a_and_b
     song, _, audio = world.placeholder_track("k-reconfigure", [a])
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     assert stream(world, song).content == data
     extra = world.addon("Extra")
     world.add_source(extra)  # rebuilds the registry's clients
@@ -571,12 +627,12 @@ def test_a_resumed_play_never_switches_to_another_file(
 ) -> None:
     a, _ = a_and_b
     song, fakes, audio = world.placeholder_track("k-resume", [a])
-    assert stream(world, song).content == audio.read_bytes()
+    assert stream(world, song).content == world.final_form(song, audio)
     world.server.call(lambda: _forget(world, song))  # e.g. the pin expired while paused
     fakes[a].audio = world.audio("k-resume-other", seconds=5)  # the source now has another file
     assert failed(stream(world, song, {"range": "bytes=100-"}))
     fresh = stream(world, song)  # a new play at byte zero takes the new file
-    assert fresh.content == fakes[a].audio.read_bytes()
+    assert fresh.content == world.final_form(song, fakes[a].audio)
 
 
 async def _forget(world: DeliveryWorld, song: str) -> None:
@@ -596,7 +652,7 @@ def test_a_late_failure_of_a_link_keeps_the_newer_link_found_meanwhile(
     link - it uses it too (no third link)."""
     a, _ = a_and_b
     song, _, audio = world.placeholder_track("k-late-failure", [a])
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     assert stream(world, song).content == data
     deliverer = world.services.deliverer
     old = deliverer.pinned(song)
@@ -637,7 +693,7 @@ def test_a_late_seek_never_takes_another_request_s_link_to_another_file(
     it looks for its own file and fails when that is gone."""
     a, _ = a_and_b
     song, fakes, audio = world.placeholder_track("k-late-other-file", [a])
-    assert stream(world, song).content == audio.read_bytes()
+    assert stream(world, song).content == world.final_form(song, audio)
     deliverer = world.services.deliverer
     old = deliverer.pinned(song)
     assert old is not None
@@ -665,7 +721,7 @@ def test_a_late_seek_never_takes_another_request_s_link_to_another_file(
             time.sleep(0.01)
         play = pool.submit(stream, world, song)  # a new play at byte zero
         answers = seek.result(), play.result()
-    assert answers[1].content == other.read_bytes()  # the new play: the new file
+    assert answers[1].content == world.final_form(song, other)  # the new play: the new file
     assert failed(answers[0])  # the seek: never the other file's bytes
 
 
@@ -678,7 +734,7 @@ def test_a_seek_never_takes_a_new_play_s_unanswered_link_to_another_file(
     the link for the new play) and looks for its own file, failing when that is gone."""
     a, _ = a_and_b
     song, fakes, audio = world.placeholder_track("k-seek-unanswered", [a])
-    assert stream(world, song).content == audio.read_bytes()
+    assert stream(world, song).content == world.final_form(song, audio)
     deliverer = world.services.deliverer
     old = deliverer.pinned(song)
     assert old is not None
@@ -711,7 +767,7 @@ def test_a_seek_never_takes_a_new_play_s_unanswered_link_to_another_file(
         played = play.result()
     assert failed(seek)  # its own file is gone: never the other file's bytes
     assert took[0] in (None, other.stat().st_size) and took[1] != old.etag  # not the old file's
-    assert played.content == other.read_bytes()  # the new play: its file, whole
+    assert played.content == world.final_form(song, other)  # the new play: its file, whole
 
 
 def test_malformed_stream_url_falls_back(
@@ -721,7 +777,7 @@ def test_malformed_stream_url_falls_back(
     song, fakes, audio = world.placeholder_track("k-badurl", [a, b])
     fakes[a].stream_extra = {"url": "https://[::1/broken"}
     response = stream(world, song)
-    assert response.content == audio.read_bytes()
+    assert response.content == world.final_form(song, audio)
     assert b.requests("audio")
 
 
@@ -731,18 +787,37 @@ def test_broken_download_is_not_a_server_error(
     a, _ = a_and_b
     song, _, _ = world.placeholder_track("k-truncated", [a], truncate_after=20_000)
     params = {"id": song, "maxBitRate": 96, "format": "mp3"}
-    response = world.client().request("stream", params, stream=True)
+    conversions = world.services.interceptor.conversions
+    assert conversions is not None
+    conversions.limit = 0  # (download-first)
+    try:
+        response = world.client().request("stream", params, stream=True)
+    finally:
+        conversions.limit = 4
     # Download-first failed, so it falls back to streaming (the source truncates that too,
     # which the client sees as a short body); never a 500.
     assert response.status_code == 200
     assert response.headers["content-type"] == "audio/flac"
     response.close()
-    row = world.server.call(
-        lambda: world.services.store.fetchone(
-            "SELECT state FROM placeholders WHERE song_id = ?", [song]
+    # Converted as it streams: a broken source ends the answer early, or it goes
+    # download-first, which fails as above: never a 500, never a clean end.
+    other, _, _ = world.placeholder_track("k-truncated-streamed", [a], truncate_after=20_000)
+    with httpx.Client(timeout=30) as http:
+        client = world.client()
+        url = f"{client.base_url}/rest/stream"
+        query = [*client.auth_params(), ("id", other), ("maxBitRate", "96"), ("format", "mp3")]
+        with http.stream("GET", url, params=query) as streamed:
+            assert streamed.status_code == 200
+            if streamed.headers["content-type"] == "audio/mpeg":
+                with pytest.raises(httpx.RemoteProtocolError):
+                    streamed.read()
+    for each in (song, other):
+        row = world.server.call(
+            lambda each=each: world.services.store.fetchone(
+                "SELECT state FROM placeholders WHERE song_id = ?", [each]
+            )
         )
-    )
-    assert row is not None and row["state"] == "placeholder"
+        assert row is not None and row["state"] == "placeholder"
 
 
 def test_an_addon_slower_than_its_step_still_plays(world: DeliveryWorld) -> None:
@@ -755,7 +830,7 @@ def test_an_addon_slower_than_its_step_still_plays(world: DeliveryWorld) -> None
     song, fakes, audio = world.placeholder_track("k-own-budget", [slow])
     fakes[slow].resolve_delay = 4.0  # longer than its step's 2.5 s
     started = time.monotonic()
-    assert stream(world, song).content == audio.read_bytes()
+    assert stream(world, song).content == world.final_form(song, audio)
     assert 4.0 <= time.monotonic() - started < 6.5
     world.clear_sources()
 
@@ -768,7 +843,7 @@ def test_own_budget_after_a_failing_first_source(world: DeliveryWorld) -> None:
     song, fakes, audio = world.placeholder_track("k-own-budget-2", [first, preparing])
     fakes[first].resolve_delay = 5.0  # cut at its share of the global budget
     fakes[preparing].resolve_delay = 3.0  # beyond what is left of the global budget
-    assert stream(world, song).content == audio.read_bytes()
+    assert stream(world, song).content == world.final_form(song, audio)
     world.clear_sources()
 
 
@@ -779,7 +854,7 @@ def test_a_single_source_gets_the_whole_budget(world: DeliveryWorld) -> None:
     world.add_source(only)
     song, fakes, audio = world.placeholder_track("k-single-source", [only])
     fakes[only].resolve_delay = 1.8  # more than half of the 2.5 s budget
-    assert stream(world, song).content == audio.read_bytes()
+    assert stream(world, song).content == world.final_form(song, audio)
     world.clear_sources()
 
 
@@ -963,7 +1038,7 @@ def test_a_paused_play_continues_at_its_source_after_its_link_expired(
     a, b = a_and_b
     # B's links declare their expiry; the pin lapses five seconds before it.
     song, fakes, audio = world.placeholder_track("k-paused", [a, b], link_seconds=5.4)
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     fakes[a].available = False
     assert stream(world, song).content == data  # played from B
     fakes[a].available = True  # A has it by now (the same file)
@@ -980,11 +1055,26 @@ def test_a_paused_play_continues_at_its_source_after_its_link_expired(
     )
 
 
+def as_it_is(
+    world: DeliveryWorld, key: str, addons: list[FakeAddon]
+) -> tuple[str, dict[FakeAddon, FakeTrack], Path]:
+    """A placeholder whose add-ons have a WAV file: served as the add-on sends it, under
+    the add-on's own entity tag. (A song in final form has a tag of Shijhon's that names
+    one add-on's file alone: its play goes on at that add-on's track, nowhere else -
+    ``test_K_final_form_http``.)"""
+    song, fakes, _ = world.placeholder_track(key, addons)
+    audio = world.tmp / f"{key}.wav"
+    shutil.copyfile(audio_form("wav", frequency_for(key)), audio)
+    for fake in fakes.values():
+        fake.audio, fake.content_type = audio, "audio/wav"
+    return song, fakes, audio
+
+
 def test_a_continuing_play_takes_another_source_only_with_the_same_file(
     world: DeliveryWorld, a_and_b: tuple[FakeAddon, FakeAddon]
 ) -> None:
     a, b = a_and_b
-    song, fakes, audio = world.placeholder_track("k-elsewhere", [a, b])
+    song, fakes, audio = as_it_is(world, "k-elsewhere", [a, b])
     data = audio.read_bytes()
     fakes[a].available = False
     assert stream(world, song).content == data  # played from B
@@ -993,7 +1083,9 @@ def test_a_continuing_play_takes_another_source_only_with_the_same_file(
     del b.by_key[fakes[b].key()]  # B no longer has the track
     fakes[b].available = False
     fakes[a].available = True
-    fakes[a].audio = world.audio("k-elsewhere-other", seconds=5)  # A has another file
+    other = world.tmp / "k-elsewhere-other.wav"
+    shutil.copyfile(audio_form("wav", frequency_for("k-elsewhere-other"), 5), other)
+    fakes[a].audio = other  # A has another file
     assert failed(stream(world, song, {"range": "bytes=100-"}))
     fakes[a].audio = audio  # the same file
     resumed = stream(world, song, {"range": "bytes=100-"})
@@ -1007,13 +1099,15 @@ def test_the_play_s_source_with_another_file_now_gives_way_to_one_with_the_same(
     """The source the play started from is asked first; it has another file by now, so the
     play continues from another source that has the same one."""
     a, b = a_and_b
-    song, fakes, audio = world.placeholder_track("k-gives-way", [a, b])
+    song, fakes, audio = as_it_is(world, "k-gives-way", [a, b])
     data = audio.read_bytes()
     fakes[a].available = False
     assert stream(world, song).content == data  # played from B
     world.server.call(lambda: _forget(world, song))
     world.server.call(lambda: _forget_misses(world))  # A's miss: long ago
-    fakes[b].audio = world.audio("k-gives-way-other", seconds=5)
+    other = world.tmp / "k-gives-way-other.wav"
+    shutil.copyfile(audio_form("wav", frequency_for("k-gives-way-other"), 5), other)
+    fakes[b].audio = other
     fakes[a].available = True
     a.clear()
     b.clear()
@@ -1029,7 +1123,7 @@ def test_a_continuing_play_finds_its_track_again_under_a_new_id(
     """The add-on's track ID the play used is gone (404): the recording is looked up there
     again rather than given up."""
     a, _ = a_and_b
-    song, fakes, audio = world.placeholder_track("k-new-id", [a])
+    song, fakes, audio = as_it_is(world, "k-new-id", [a])
     data = audio.read_bytes()
     assert stream(world, song).content == data
     world.server.call(lambda: _forget(world, song))
@@ -1050,7 +1144,7 @@ def test_a_live_link_that_fails_gets_a_fresh_one_from_its_source(
     song, _, audio = world.placeholder_track(
         "k-link-500", [a, b], expire_after=1, expire_status=500
     )
-    data = audio.read_bytes()
+    data = world.final_form(song, audio)
     assert stream(world, song).content == data
     seek = stream(world, song, {"range": "bytes=100-"})
     assert seek.status_code == 206 and seek.content == data[100:]
@@ -1109,7 +1203,7 @@ def test_a_continuing_seek_waits_at_most_the_seek_timeout(world: DeliveryWorld) 
     world.add_source(slow, budget_seconds=20.0)
     try:
         song, fakes, audio = world.placeholder_track("k-seek-bound", [slow])
-        assert stream(world, song).content == audio.read_bytes()
+        assert stream(world, song).content == world.final_form(song, audio)
         world.server.call(lambda: _forget(world, song))
         fakes[slow].resolve_delay = 8.0
         started = time.monotonic()

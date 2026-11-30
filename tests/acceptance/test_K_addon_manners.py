@@ -99,7 +99,7 @@ def test_a_rate_limited_add_on_is_left_alone_for_the_time_it_names(
     if named is not None and named.startswith("date:"):
         named = formatdate(time.time() + float(named[5:]), usegmt=True)
     a.retry_after = named
-    assert stream(world, first).content == audio.read_bytes()  # the fallback plays it
+    assert stream(world, first).content == world.final_form(first, audio)  # the fallback plays it
     assert b.requests("audio")
     left = left_alone_for(world, a)
     assert seconds - 1.5 <= left <= seconds + 0.5
@@ -107,7 +107,7 @@ def test_a_rate_limited_add_on_is_left_alone_for_the_time_it_names(
     second, _, audio2 = world.placeholder_track(f"m-named-2-{seconds}-{named}", [a, b])
     a.clear()
     if left > 0.5:
-        assert stream(world, second).content == audio2.read_bytes()
+        assert stream(world, second).content == world.final_form(second, audio2)
         assert a.requests() == []
 
 
@@ -123,7 +123,7 @@ def test_after_its_time_a_rate_limited_add_on_is_asked_again(
     assert left_alone_for(world, a) == 0.0
     second, _, audio = world.placeholder_track("m-again-2", [a, b])
     a.clear()
-    assert stream(world, second).content == audio.read_bytes()
+    assert stream(world, second).content == world.final_form(second, audio)
     assert [r["endpoint"] for r in a.requests()] == ["resolve-isrc", "stream", "audio"]
 
 
@@ -136,7 +136,7 @@ def test_a_rate_limit_on_its_audio_names_its_time_too(
     song, fakes, audio = world.placeholder_track("m-audio", [a, b])
     fakes[a].rate_limit_audio = 1
     a.retry_after = "8"
-    assert stream(world, song).content == audio.read_bytes()
+    assert stream(world, song).content == world.final_form(song, audio)
     assert len(a.requests("audio")) == 1 and b.requests("audio")
     assert 6.0 <= left_alone_for(world, a) <= 8.5
     # Its audio is not asked for either while it is left alone (a link it handed out before).
@@ -154,7 +154,7 @@ def test_a_rate_limit_on_its_api_leaves_the_songs_playing_from_it_alone(
     of it, or the link it has - never an API request."""
     a, b = a_and_b
     playing, _, audio = world.placeholder_track("m-playing", [a], seconds=6)
-    assert stream(world, playing).content == audio.read_bytes()
+    assert stream(world, playing).content == world.final_form(playing, audio)
     limited, fakes, _ = world.placeholder_track("m-playing-limited", [a, b])
     fakes[a].rate_limit_streams = 1
     a.retry_after = "20"
@@ -163,7 +163,7 @@ def test_a_rate_limit_on_its_api_leaves_the_songs_playing_from_it_alone(
     a.clear()
     client = world.client()
     seek = client.request("stream", {"id": playing}, headers={"range": "bytes=2000-"})
-    assert seek.status_code == 206 and seek.content == audio.read_bytes()[2000:]
+    assert seek.status_code == 206 and seek.content == world.final_form(playing, audio)[2000:]
     assert {r["endpoint"] for r in a.requests()} <= {"audio"}  # its audio at most
 
 
@@ -179,13 +179,13 @@ def test_a_rate_limit_on_an_availability_check_names_its_time_too(
     song, _, audio = world.placeholder_track("m-check", [a, b], ready=True)
     a.rate_limit_availability = 1
     a.retry_after = "6"
-    assert stream(world, song).content == audio.read_bytes()  # the first step plays it
+    assert stream(world, song).content == world.final_form(song, audio)  # the first step plays it
     assert [r["endpoint"] for r in a.requests()] == ["manifest", "availability"]
     assert 4.0 <= left_alone_for(world, a) <= 6.5
     assert left_alone_for(world, b) == 0.0
     again, _, audio2 = world.placeholder_track("m-check-2", [a, b], ready=True)
     a.clear()
-    assert stream(world, again).content == audio2.read_bytes()
+    assert stream(world, again).content == world.final_form(again, audio2)
     assert a.requests() == []  # no check while it is left alone
 
 
@@ -208,7 +208,7 @@ def test_an_add_on_not_asked_is_asked_again_once_its_time_has_passed(
     stats = world.services.sources.stats(source_id(world, "A"))
     assert stats is not None and len(stats.recent) == 0  # no attempt of its own
     time.sleep(1.3)
-    assert stream(world, song).content == audio.read_bytes()
+    assert stream(world, song).content == world.final_form(song, audio)
 
 
 def source_id(world: DeliveryWorld, name: str) -> int:
@@ -229,7 +229,9 @@ def test_a_preparation_request_s_rate_limit_is_honored_too(
     try:
         a.rate_limit_prepare, a.retry_after = True, "30"
         song, _, audio = world.placeholder_track("m-prepare", [a, b], ready=False)
-        assert stream(world, song).content == audio.read_bytes()  # the other add-on plays it
+        assert stream(world, song).content == world.final_form(
+            song, audio
+        )  # the other add-on plays it
         deadline = time.monotonic() + 5
         while len(a.requests("availability")) < 2 and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -240,7 +242,7 @@ def test_a_preparation_request_s_rate_limit_is_honored_too(
         assert 25.0 <= left_alone_for(world, a) <= 30.5
         again, _, audio2 = world.placeholder_track("m-prepare-2", [a, b], ready=False)
         a.clear()
-        assert stream(world, again).content == audio2.read_bytes()
+        assert stream(world, again).content == world.final_form(again, audio2)
         assert a.requests() == []  # no check, no preparation request meanwhile
     finally:
         settings.prepare_when_not_ready = False
@@ -263,7 +265,7 @@ def test_a_routing_under_way_sends_nothing_more_once_the_add_on_says_to_wait(
         time.sleep(0.4)  # its lookup at A is under way
         assert pool.submit(stream, world, limited).result().status_code == 200
         answer = under_way.result()
-    assert answer.content == slow_audio.read_bytes()  # from the other add-on
+    assert answer.content == world.final_form(slow, slow_audio)  # from the other add-on
     asked = [(r["endpoint"], r.get("key") or r.get("isrc")) for r in a.requests()]
     assert ("resolve-isrc", slow_fakes[a].isrc) in asked
     assert ("stream", slow_fakes[a].key()) not in asked  # its link was not asked for
@@ -290,7 +292,7 @@ def test_every_request_names_shijhon_its_version_and_its_repository(
     b_first(world)
     world.services.deliverer.settings.ready_checks = True  # A is asked for its check
     song, _, audio = world.placeholder_track("m-agent", [a, b], ready=False)
-    assert stream(world, song).content == audio.read_bytes()
+    assert stream(world, song).content == world.final_form(song, audio)
     seen = {r["endpoint"]: r["user_agent"] for r in a.requests() + b.requests()}
     assert set(seen) == {"manifest", "availability", "resolve-isrc", "stream", "audio"}
     assert set(seen.values()) == {USER_AGENT}
@@ -301,7 +303,7 @@ def test_every_request_names_shijhon_its_version_and_its_repository(
     theirs, fakes, audio = world.placeholder_track("m-agent-theirs", [b])
     fakes[b].stream_extra = {"headers": {"User-Agent": "Their-Player/1.0", "X-Token": "t"}}
     b.clear()
-    assert stream(world, theirs).content == audio.read_bytes()
+    assert stream(world, theirs).content == world.final_form(theirs, audio)
     agents = {r["endpoint"]: r["user_agent"] for r in b.requests()}
     assert agents == {
         "resolve-isrc": USER_AGENT,

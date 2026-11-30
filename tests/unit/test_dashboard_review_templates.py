@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 from jinja2 import Environment, PackageLoader, StrictUndefined
 
 from shijhon.dashboard import sections
-from shijhon.dashboard.app import DOWNLOAD_LIMITS
+from shijhon.dashboard.core import DOWNLOAD_LIMITS
 
 
 @pytest.fixture
@@ -47,7 +45,7 @@ def section(env, context, **changes):
             "words": "",
             "problem": "",
             "groups": [],
-            "fold": SimpleNamespace(groups=[], open=False),
+            "fold": sections.Fold([], False, 0),
             "shown_kind": None,
             "first_step": False,
             "form_status": "",
@@ -115,7 +113,7 @@ def test_download_timeout_lives_in_timing_and_saved_audio_group_is_empty_on_play
         for group, fields in groups
         if any(f.key == "download_timeout_seconds" for f in fields)
     )
-    assert timeout_group.title == "Timing"
+    assert timeout_group.title == "Waiting for audio"
     saved_audio = next(fields for group, fields in groups if group.key == "downloads")
     assert {field.key for field in saved_audio} == set(DOWNLOAD_LIMITS)
 

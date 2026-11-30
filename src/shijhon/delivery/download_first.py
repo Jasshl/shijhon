@@ -54,9 +54,12 @@ from shijhon.delivery.bulk import (
 )
 from shijhon.delivery.dash import DashError, copy_out, ffmpeg_path
 from shijhon.delivery.expiry import DeliveredAudio
+from shijhon.delivery.finalform import Handed
 from shijhon.delivery.limits import Limited, UserLimits
-from shijhon.delivery.playback import Deliverer, NoSource, Opened, PinBroken, Track
+from shijhon.delivery.playback import Deliverer
+from shijhon.delivery.plays import Opened, Track
 from shijhon.delivery.quality_gate import refusal
+from shijhon.delivery.signals import NoSource, PinBroken
 from shijhon.locks import KeyedLocks
 from shijhon.music_imports import tagmap
 from shijhon.placeholders.engine import PlaceholderEngine, ReplaceError
@@ -301,6 +304,9 @@ def whole(opened: Opened) -> bool:
 
 def track_of(row: Any) -> Track:
     """A placeholder as delivery sees it."""
+    keys = row.keys()
+    state = row["state"] if "state" in keys else None  # (None: a record of a song taken out)
+    silent = state == "placeholder" and "placeholder_path" in keys
     return Track(
         row["song_id"],
         row["isrc"],
@@ -312,6 +318,10 @@ def track_of(row: Any) -> Track:
         disc=row["disc"],
         number=row["track"],
         version=_advisory(row["tags"]),
+        tags=row["tags"],
+        # (Only a placeholder has a silent file at its path: a song whose audio is in the
+        # library has that audio there.)
+        placeholder=row["placeholder_path"] if silent else None,
     )
 
 
@@ -595,7 +605,7 @@ class DownloadFirst:
         self, song_id: str, row: Any, user: str | None, progress: Progress | None
     ) -> str | None:
         """A background preparation's scheduled fetch. Each attempt's waits - for its slot,
-        and for paused add-ons - come first, heard by ``progress`` (a cancelled batch stops
+        and for paused add-ons - come first, heard by ``progress`` (a canceled batch stops
         them), holding neither a turn of the user's nor the song's lock: no client's request
         waits behind them; and the song put in place by another fetch meanwhile ends them.
         An admitted attempt then takes a turn and the song's lock, each only when free at
@@ -745,7 +755,7 @@ class DownloadFirst:
                 observed if caller.progress is not None else None,
             )
         except ProgressError:
-            # Progress belongs to this caller: a cancelled batch or revoked authorization
+            # Progress belongs to this caller: a canceled batch or revoked authorization
             # says nothing about another caller's acquisition. Its waiters elect a new
             # leader with their own observer, retaining ordinary fetch failure sharing.
             if turn.waiting is not None:
@@ -784,7 +794,7 @@ class DownloadFirst:
         progress: Progress | None = None,
         now: bool = False,
     ) -> AsyncIterator[Turn]:
-        """A caller's turn and interest; leaving or cancelling it withdraws that interest."""
+        """A caller's turn and interest; leaving or canceling it withdraws that interest."""
         interest = _Interest(progress)
         try:
             async with self._turn(
@@ -841,7 +851,7 @@ class DownloadFirst:
                     return
                 if not waiting.held:
                     waiting = self._waiting.get((user, key))
-                    continue  # cancelled in the queue: a new leader must take its turn
+                    continue  # canceled in the queue: a new leader must take its turn
                 at_once = True  # it fetched nothing: this one goes on, without queueing again
                 break
         if playing or at_once:
@@ -952,7 +962,9 @@ class DownloadFirst:
         silent file before its row says so). ``used``: delivered audio a verified caller
         asked for - its use is recorded before the song's lock is released, so that a revert
         due now cannot slip in between and leave the request the silent file."""
-        async with self.engine.lock_for(f"song:{song_id}"):
+        # (The song's lock without the backup fence: a play never waits for a backup. Putting
+        # an interrupted swap right enters the fence itself, in ``settle_song``.)
+        async with self.engine.lock_for(f"song:{song_id}", fence=False):
             # A swap of its file a stop interrupted is put right first: until then its row
             # can say "delivered" over the silent file.
             if not await self.engine.settle_song(song_id):
@@ -1079,6 +1091,8 @@ class DownloadFirst:
         progress: Progress | None = None,
         length: bool = False,
         every: bool = False,
+        prepared: Handed | None = None,
+        expected: str | None = None,
     ) -> str | None:
         """The whole audio in ``partial`` (a file of the work folder, gone afterwards) put in
         place of the placeholder: a DASH link's file served at once (``remux``) copied out
@@ -1086,7 +1100,13 @@ class DownloadFirst:
         reads no length from copied into one that tells it (``_one_piece``) - and with
         ``length``, its length the catalog's (within the length tolerance), where its
         container tells one. A failure reason, or None. ``every``: any container of
-        ``_EVERY`` (tagged as ``placeholders/tags.write_delivered`` does)."""
+        ``_EVERY`` (tagged as ``placeholders/tags.write_delivered`` does). ``prepared``:
+        the file is in its final form already (``delivery/finalform.py``: what its plays
+        were sent) and goes in as it is - through every check here, none of which changes
+        it; one that had to copy it into another file leaves it an ordinary delivery.
+        ``expected``: the catalog track the audio is of, as whoever fetched it knows it
+        (default: ``row``'s) - the placeholder it goes in place of must be that track's
+        still when the swap has the song's lock."""
         final: Path | None = None
         try:
             await report(progress, "verifying")
@@ -1094,6 +1114,7 @@ class DownloadFirst:
                 failure = await self._copied_out(partial, remux, row["duration_ms"])
                 if failure is not None:
                     return failure
+            before = (await anyio.Path(partial).stat()).st_ino
             inspect = kept_suffix if every else audio_suffix
             suffix = await anyio.to_thread.run_sync(inspect, partial)
             if suffix == ".aac":  # (raw ADTS: into an M4A, which tells its length)
@@ -1135,6 +1156,8 @@ class DownloadFirst:
                 )
                 if failure is not None:
                     return failure
+            if remux is not None or (await anyio.Path(partial).stat()).st_ino != before:
+                prepared = None  # (copied into another file: not the one that was served)
             final = partial.with_name(f"{uuid.uuid4().hex}{suffix}")
             await anyio.Path(partial).rename(final)
             audio = final
@@ -1145,6 +1168,12 @@ class DownloadFirst:
                 accepted for the length before, and is the song's only if it is within the
                 tolerance of the corrected one too - asked under the song's lock, of the
                 row as it is then."""
+                if str(current["track_ref"]) != (expected or str(row["track_ref"])):
+                    # (Another catalog song's placeholder under this ID by now: checked
+                    # here, where nothing can come between the look and the swap, against
+                    # the track the audio was fetched for - not against a row read on the
+                    # way, which may be the other song's already.)
+                    return "another catalog song now has its ID"
                 if current["duration_ms"] == row["duration_ms"]:
                     return None
                 return await anyio.to_thread.run_sync(
@@ -1155,14 +1184,16 @@ class DownloadFirst:
                 # Inspection and local conversion can take time. A surviving caller must
                 # still accept placement once they finish, before the engine starts its write.
                 await report(progress, "verifying")
-                await self.engine.replace_with_delivered(row["song_id"], final, fits=fits)
+                await self.engine.replace_with_delivered(
+                    row["song_id"], final, fits=fits, prepared=prepared
+                )
             except ReplaceError as exc:
                 return str(exc)
             # (A play going on keeps its link: its later ranges stay on its file.)
             self.deliverer.in_library(track_of(row))
             return None
         finally:
-            with anyio.CancelScope(shield=True):  # (also when cancelled)
+            with anyio.CancelScope(shield=True):  # (also when canceled)
                 await anyio.Path(partial).unlink(missing_ok=True)
                 if final is not None:
                     await anyio.Path(final).unlink(missing_ok=True)
@@ -1183,14 +1214,19 @@ class DownloadFirst:
                 length = None
         return self._another_length(float(length or 0), duration_ms)
 
-    async def keep_streamed(self, track: Track, path: Path, remux: str | None) -> str | None:
+    async def keep_streamed(
+        self, track: Track, path: Path, remux: str | None, prepared: Handed | None = None
+    ) -> str | None:
         """Audio a client was streamed in full (``delivery/retain.py``), in ``path`` (a file
         of the work folder, gone afterwards), put in place of the song's placeholder as a
         download's is - under the song's lock, its row looked at again there: only while
         it is a placeholder of this catalog track, never over audio another fetch put in
         place meanwhile. Nothing is asked of the add-ons. ``NOT_YET``: the song has no
         placeholder (yet: a catalog song played before it is in the library; the file is
-        left as it is). Else a failure reason, or None."""
+        left as it is). Else a failure reason, or None. ``prepared``: the file is the
+        song's final form as its plays were sent it, and exactly its bytes go into the
+        library (``PlaceholderEngine.replace_with_delivered``, which tells back how it
+        went in)."""
         row = await self.store.fetchone(
             "SELECT * FROM placeholders WHERE song_id = ?", [track.song_id]
         )
@@ -1210,12 +1246,18 @@ class DownloadFirst:
                 return "an interrupted swap of its file is not put right yet"
             if row is None:
                 return "not a placeholder any more"
+            if track.ref is not None and str(row["track_ref"]) != track.ref:
+                # (While this waited for the song's turn, its ID became another song's.)
+                return "another catalog song now has its ID"
             if row["state"] != "placeholder":
                 return "its audio is in place already"
             if refused := await self.engine.refused():
                 return refused
             # (Every container Navidrome reads Shijhon's tags in: the add-on's format kept.)
-            failure = await self._put_in_place(row, path, remux, length=True, every=True)
+            failure = await self._put_in_place(
+                row, path, remux, length=True, every=True, prepared=prepared,
+                expected=track.ref,
+            )  # fmt: skip
             if failure is None and self.expiry is not None:
                 done = await self.settled(song_id)
                 self.expiry.delivered(self._size(done["path"]) if done else 0)

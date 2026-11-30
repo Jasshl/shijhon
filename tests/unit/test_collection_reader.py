@@ -257,7 +257,7 @@ async def test_import_lookup_uses_exact_caller_evidence_and_rechecks_grants():
             200,
             headers={"x-total-count": "2"},
             json=[
-                {"id": "prefix-neighbour", "libraryId": 1, "path": path + ".other", "size": 23},
+                {"id": "prefix-neighbor", "libraryId": 1, "path": path + ".other", "size": 23},
                 {"id": "imported", "libraryId": 1, "path": path, "size": 123},
             ],
         )
@@ -320,7 +320,7 @@ async def test_import_lookup_refuses_ambiguous_or_foreign_native_evidence(rows, 
 
 
 @pytest.mark.parametrize("missing", [False, True])
-async def test_import_absence_includes_missing_rows_and_exact_prefix_neighbours(missing):
+async def test_import_absence_includes_missing_rows_and_exact_prefix_neighbors(missing):
     source = reader()
     path = "_imports/Song.flac"
     seen = []

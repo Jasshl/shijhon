@@ -17,7 +17,7 @@ from shijhon.access import Principal
 from shijhon.agents import admin as admin_module
 from shijhon.agents.admin import KEY_SECONDS, KEYS_KEPT, AdminTools
 from shijhon.agents.oauth import ELEVATED, SCOPES
-from shijhon.dashboard.app import _plain_page
+from shijhon.dashboard.library_pages import _plain_page
 from shijhon.playlists.model import PlaylistError, UpstreamUnavailable
 from shijhon.playlists.requests import RequestError
 from tests.harness.agents import callback_target
@@ -26,8 +26,11 @@ from tests.unit.test_agents import app_at, begin, call, finish
 
 EVERYTHING = " ".join(SCOPES)
 ADMIN_TOOLS: list[tuple[str, dict[str, Any]]] = [
-    ("get_review_list", {}),
-    ("settle_review_album", {"album_id": "album", "action": "keep", "idempotency_key": "k" * 8}),
+    ("get_album_completion", {}),
+    (
+        "change_album_completion",
+        {"album_id": "album", "action": "dont_complete", "idempotency_key": "k" * 8},
+    ),
     ("get_server_status", {}),
 ]
 ADD_TOOLS: list[tuple[str, dict[str, Any]]] = [
@@ -167,7 +170,7 @@ def test_the_tools_need_their_permission_and_administration_an_administrator_now
                 assert refused["error"]["missing_permissions"] == ["add"], name
 
             # With the permission, an administrator gets past the check (this stand-in
-            # installation has no review list and no catalog: said as missing setup).
+            # installation completes no albums and has no catalog: said as missing setup).
             for name, arguments in ADMIN_TOOLS[:2]:
                 answer = await call(http, manager, name, arguments)
                 assert answer["error"]["code"] == "setup_required", (name, answer)
@@ -202,7 +205,7 @@ def test_the_tools_need_their_permission_and_administration_an_administrator_now
                 assert away["error"]["code"] == "temporarily_unavailable", name
             # Promoted again: the same token works again.
             account(app, admin=True)
-            answer = await call(http, manager, "get_review_list")
+            answer = await call(http, manager, "get_album_completion")
             assert answer["error"]["code"] == "setup_required"
             assert await app.oauth.administrator("nobody") is False
 
@@ -277,41 +280,51 @@ def test_a_grant_authorizes_work_only_while_its_oauth_client_is_registered(tmp_p
     anyio.run(run)
 
 
-def test_review_action_keys_are_taken_at_once_and_kept_within_their_bounds(
+def test_album_action_keys_are_taken_at_once_and_kept_within_their_bounds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def run() -> None:
         tools = AdminTools(None, None)  # type: ignore[arg-type]
         now = [1_000_000.0]
         monkeypatch.setattr(admin_module.time, "time", lambda: now[0])
-        entry, first = tools._reserve("owner", "key-one-1", "input", "album", "keep")
+        entry, first = tools._reserve("owner", "key-one-1", "input", "album", "dont_complete")
         assert first and not entry.done.is_set()
         # Taken before the action starts: the same input joins, other input is refused,
         # another account's same key is its own.
-        assert tools._reserve("owner", "key-one-1", "input", "album", "keep") == (entry, False)
+        assert tools._reserve("owner", "key-one-1", "input", "album", "dont_complete") == (
+            entry,
+            False,
+        )
         with pytest.raises(RequestError) as conflict:
-            tools._reserve("owner", "key-one-1", "other", "album", "keep")
+            tools._reserve("owner", "key-one-1", "other", "album", "dont_complete")
         assert conflict.value.status == 409
-        assert tools._reserve("other", "key-one-1", "other", "album", "keep")[1] is True
+        assert tools._reserve("other", "key-one-1", "other", "album", "dont_complete")[1] is True
         # An action under way is never forgotten, however old; a finished one after an hour.
         now[0] += KEY_SECONDS + 1
-        assert tools._reserve("owner", "key-one-1", "input", "album", "keep") == (entry, False)
+        assert tools._reserve("owner", "key-one-1", "input", "album", "dont_complete") == (
+            entry,
+            False,
+        )
         entry.done.set()
-        assert tools._reserve("owner", "key-one-1", "input", "album", "keep")[0] is not entry
+        assert (
+            tools._reserve("owner", "key-one-1", "input", "album", "dont_complete")[0] is not entry
+        )
         # The newest keys are kept: a new one takes the oldest finished one's place.
         tools._asked.clear()
         for number in range(KEYS_KEPT):
-            kept, _ = tools._reserve("owner", f"key-{number:05d}", "input", "album", "keep")
+            kept, _ = tools._reserve(
+                "owner", f"key-{number:05d}", "input", "album", "dont_complete"
+            )
             if number:  # the oldest is still under way
                 kept.done.set()
-        assert tools._reserve("owner", "key-newest", "input", "album", "keep")[1] is True
+        assert tools._reserve("owner", "key-newest", "input", "album", "dont_complete")[1] is True
         assert len(tools._asked) == KEYS_KEPT
         assert ("owner", "key-00000") in tools._asked and ("owner", "key-00001") not in tools._asked
         # All of them under way: no room is made by forgetting one.
         for kept in tools._asked.values():
             kept.done = anyio.Event()
         with pytest.raises(RequestError):
-            tools._reserve("owner", "key-too-many", "input", "album", "keep")
+            tools._reserve("owner", "key-too-many", "input", "album", "dont_complete")
         assert len(tools._asked) == KEYS_KEPT
 
     anyio.run(run)

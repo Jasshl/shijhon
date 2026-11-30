@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% set title = "New releases" %}
 {% set on = status is not none and status.enabled %}
+{% set live = on and (status.checking or not status.checked_at) %}
 {% block main %}
 <div class="page-head">
   <div class="page-title">
@@ -23,12 +24,13 @@
 {% elif on and status.state == "unavailable" %}
 <div class="notice notice-info" role="status"><p>The last check did not finish because Navidrome or the catalog did not answer. It is tried again within the hour, and your list stays as it was.</p></div>
 {% endif %}
+<div class="page-part" id="releases-progress" data-live{% if live %} data-running data-live-every="10000"{% endif %}>
 {% if available or on %}
 <section class="group" aria-labelledby="follow-title">
   <div class="group-head">
     <h2 id="follow-title">Your artists</h2>
 {% if on %}
-    <p class="group-meta">{% if status.checking %}Checking your artists now.{% elif status.checked_at %}Last checked {{ status.checked_at|when }}.{% else %}The first check starts within a few minutes.{% endif %} <a href="{{ prefix }}/new-releases">Refresh</a></p>
+    <p class="group-meta">{% if status.checking %}Checking your artists now.{% elif status.checked_at %}Last checked {{ status.checked_at|when }}.{% else %}The first check starts within a few minutes.{% endif %} <a href="{{ prefix }}/new-releases" data-reload-hint>Refresh</a></p>
 {% endif %}
   </div>
   <div class="rows music-card">
@@ -77,4 +79,6 @@
 {% endif %}
 </section>
 {% endif %}
+</div>
+{% if live %}<script src="{{ prefix }}/static/progress.js" defer></script>{% endif %}
 {% endblock %}

@@ -1,5 +1,5 @@
-"""Checked copies of Shijhon's database: the snapshot startup takes before it upgrades the
-schema, and ``shijhon backup``.
+"""Checked copies of a database: the snapshot startup takes before it upgrades the schema,
+and the databases of a backup set (``shijhon.backups``).
 
 A copy is made with SQLite's online backup, also while Shijhon runs: it is the database as
 of one commit, never a file copy that could catch a write half done. It is written under a
@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import logging
 import os
 import re
@@ -36,7 +35,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from shijhon import __version__
 from shijhon.placeholders import durable
 
 log = logging.getLogger(__name__)
@@ -48,11 +46,10 @@ BACKUPS = "backups"
 MARGIN = 64 * 2**20
 SNAPSHOT_NAME = re.compile(r"^shijhon-schema(\d+)-(\d{8}T\d{6}Z)-(\d+)\.sqlite3$")
 # What a stop leaves while a copy is written: exactly these names, nothing else is touched.
-# A snapshot's temporary file (with SQLite's journal of it), and a backup's folder.
+# A snapshot's temporary file (with SQLite's journal of it).
 _SNAPSHOT_PARTIAL = re.compile(
     r"^\.shijhon-schema\d+-\d{8}T\d{6}Z-\d+\.sqlite3\.partial(-journal)?$"
 )
-_BACKUP_PARTIAL = re.compile(r"^\.shijhon-backup-\d{8}T\d{6}Z(-\d+)?\.partial$")
 
 
 class CopyError(RuntimeError):
@@ -102,7 +99,7 @@ def megabytes(size: int) -> str:
     return f"{size / 2**20:.1f} MB"
 
 
-def _reason(exc: OSError) -> str:
+def reason(exc: OSError) -> str:
     return exc.strerror or type(exc).__name__
 
 
@@ -124,7 +121,7 @@ def make_dirs(folder: Path) -> None:
         durable.sync_dir(made.parent)
 
 
-def _clear(folder: Path, pattern: re.Pattern[str], *, folders: bool) -> None:
+def clear_partials(folder: Path, pattern: re.Pattern[str], *, folders: bool) -> None:
     """Remove what stopped copies left in ``folder``: entries named in Shijhon's own
     temporary format ``pattern`` (folders, or files), nothing else. The caller makes sure
     no copy into the folder is under way."""
@@ -141,7 +138,7 @@ def _clear(folder: Path, pattern: re.Pattern[str], *, folders: bool) -> None:
             entry.unlink(missing_ok=True)
 
 
-def _writable(database: Path) -> None:
+def writable(database: Path) -> None:
     """A database in WAL mode is read through files SQLite makes beside it (its WAL index
     and WAL): without them no consistent read of a database that may be written, so the
     folder must be writable for whoever copies it."""
@@ -162,22 +159,32 @@ def copy_database(
     margin: int = MARGIN,
     free: Callable[[Path], int] | None = None,
     checked: Callable[[Path], None] | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> Copy:
     """Write a checked copy of the database ``source`` as the new file ``target`` (in an
     existing folder; :class:`CopyError` when ``target`` exists - nothing is replaced).
     ``free``: the free bytes of a folder (tests); ``checked``: called with the temporary
-    file once it passed the check, before it gets its name (tests stop there)."""
+    file once it passed the check, before it gets its name (tests stop there). ``conn``:
+    the caller's own connection to ``source``, left open: one that holds a read
+    transaction gives the copy that transaction's state of the database (SQLite's online
+    backup reads through the transaction its source connection has open), whatever was
+    written since."""
     folder = target.parent
     partial = target.with_name(f".{target.name}.partial")
     journal = partial.with_name(partial.name + "-journal")
-    _writable(source)
-    try:
-        conn = sqlite3.connect(source, isolation_level=None)
-    except sqlite3.Error as exc:
-        raise CopyError(f"the database {source} cannot be opened ({exc})", "unreadable") from None
+    own = conn is None
+    if conn is None:
+        writable(source)
+        try:
+            conn = sqlite3.connect(source, isolation_level=None)
+        except sqlite3.Error as exc:
+            raise CopyError(
+                f"the database {source} cannot be opened ({exc})", "unreadable"
+            ) from None
     try:
         try:
-            conn.execute("PRAGMA busy_timeout = 5000")
+            if own:
+                conn.execute("PRAGMA busy_timeout = 5000")
             pages = conn.execute("PRAGMA page_count").fetchone()[0]
             page_size = conn.execute("PRAGMA page_size").fetchone()[0]
         except sqlite3.Error as exc:
@@ -186,7 +193,7 @@ def copy_database(
         try:
             available = free(folder) if free is not None else shutil.disk_usage(folder).free
         except OSError as exc:
-            raise CopyError(f"{folder}: {_reason(exc)}", code=exc.errno) from None
+            raise CopyError(f"{folder}: {reason(exc)}", code=exc.errno) from None
 
         def no_room(said: str) -> CopyError:
             return CopyError(
@@ -204,7 +211,7 @@ def copy_database(
                 leftover.unlink(missing_ok=True)
             os.close(os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         except OSError as exc:
-            raise _unwritable(folder, exc) from None
+            raise unwritable(folder, exc) from None
         try:
             schema = _write(conn, source, partial, no_room)
             if checked is not None:
@@ -218,16 +225,17 @@ def copy_database(
                     leftover.unlink(missing_ok=True)
             if isinstance(exc, OSError):
                 if exc.errno in _FULL:
-                    raise no_room(f"and the disk filled up ({_reason(exc)})") from None
-                raise _unwritable(folder, exc) from None
+                    raise no_room(f"and the disk filled up ({reason(exc)})") from None
+                raise unwritable(folder, exc) from None
             raise
     finally:
-        conn.close()
+        if own:
+            conn.close()
     return Copy(target, schema, target.stat().st_size)
 
 
-def _unwritable(folder: Path, exc: OSError) -> CopyError:
-    return CopyError(f"{folder} cannot be written ({_reason(exc)})", "unwritable", code=exc.errno)
+def unwritable(folder: Path, exc: OSError) -> CopyError:
+    return CopyError(f"{folder} cannot be written ({reason(exc)})", "unwritable", code=exc.errno)
 
 
 def _name(partial: Path, target: Path) -> None:
@@ -266,7 +274,7 @@ def _write(
         except sqlite3.Error as exc:
             reason = str(exc)
             if "readonly" in reason.lower():
-                _writable(source)  # (says why, when it is the folder)
+                writable(source)  # (says why, when it is the folder)
             if "full" in reason.lower():
                 raise no_room(f"and the disk filled up ({reason})") from None
             if "disk i/o" in reason.lower():
@@ -360,9 +368,9 @@ def snapshot_before_upgrade(
     folder = database.parent / SNAPSHOTS
     try:
         make_dirs(folder)
-        _clear(folder, _SNAPSHOT_PARTIAL, folders=False)
+        clear_partials(folder, _SNAPSHOT_PARTIAL, folders=False)
     except OSError as exc:
-        raise _unwritable(folder, exc) from None
+        raise unwritable(folder, exc) from None
     found = snapshots(folder)
     number = max((s.number for s in found), default=0) + 1
     while True:
@@ -398,161 +406,9 @@ def snapshot_before_upgrade(
                 log.warning(
                     "startup: an earlier database snapshot could not be removed: %s (%s)",
                     old.path.name,
-                    _reason(exc),
+                    reason(exc),
                 )
             else:
                 log.info("startup: an earlier database snapshot removed: %s", old.path.name)
     durable.sync_dir(folder)
     return made
-
-
-# ``shijhon backup``: a folder of its own for each backup, with these files.
-DATABASE = "shijhon.sqlite3"
-CONFIGURATION = "shijhon.toml"
-SERVICE_ACCOUNT = "navidrome-password"
-README = "README.txt"
-NOT_COVERED = (
-    "Navidrome's database",
-    "the music folder with the placeholder folder",
-    "the music imports folder",
-    "settings given in the environment or an environment file",
-    "caches Shijhon fills again by itself (catalog covers, DASH audio, downloads under way,"
-    " the collection's query index)",
-)
-
-
-@dataclass(frozen=True)
-class Backup:
-    path: Path
-    database: Copy
-    # (file name, what it is) of the files beside the database, and what was left out.
-    files: tuple[tuple[str, str], ...]
-    left_out: tuple[str, ...]
-
-
-def make_backup(
-    database: Path,
-    folder: Path,
-    *,
-    configuration: Path | None = None,
-    password_file: Path | None = None,
-    now: Callable[[], float] = time.time,
-    free: Callable[[Path], int] | None = None,
-) -> Backup:
-    """``shijhon backup``: a folder ``shijhon-backup-<UTC time>`` in ``folder`` with a
-    checked copy of ``database``, the configuration file and the service account's
-    password file when given, and a README that says what it holds and what not. Written
-    as ``.<name>.partial`` and renamed when complete; readable by its owner only.
-    :class:`CopyError` when it cannot be made, also when a file it is to hold cannot be
-    read (nothing of it is left)."""
-    if not database.is_file():
-        raise CopyError(f"no database at {database}")
-    files: list[tuple[str, str, bytes]] = []  # (name, what, contents), read first
-    for source, name, what in (
-        (configuration, CONFIGURATION, "the configuration file"),
-        (password_file, SERVICE_ACCOUNT, "the service account's password file"),
-    ):
-        if source is None:
-            continue
-        try:
-            files.append((name, f"{what} ({source})", source.read_bytes()))
-        except OSError as exc:
-            raise CopyError(f"{what} {source} cannot be read ({_reason(exc)})") from None
-    left_out = () if configuration else ("the configuration file (none was given with --config)",)
-    _writable(database)
-    try:
-        make_dirs(folder)
-        lock = os.open(folder / ".backup.lock", os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError as exc:
-        raise CopyError(f"{folder} cannot be written ({_reason(exc)})") from None
-    try:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
-                raise CopyError(f"another backup is being written into {folder}") from None
-            raise CopyError(f"{folder} cannot hold a lock ({_reason(exc)})") from None
-        return _backup(database, folder, files, left_out, now(), free)
-    finally:
-        os.close(lock)
-
-
-def _backup(
-    database: Path,
-    folder: Path,
-    files: list[tuple[str, str, bytes]],
-    left_out: tuple[str, ...],
-    at: float,
-    free: Callable[[Path], int] | None,
-) -> Backup:
-    try:
-        _clear(folder, _BACKUP_PARTIAL, folders=True)
-    except OSError as exc:
-        raise CopyError(f"{folder}: {_reason(exc)}") from None
-    name = f"shijhon-backup-{stamp(at)}"
-    taken = 1
-    while (folder / name).exists() or (folder / f".{name}.partial").exists():
-        taken += 1
-        name = f"shijhon-backup-{stamp(at)}-{taken}"
-    final, partial = folder / name, folder / f".{name}.partial"
-    try:
-        partial.mkdir(mode=0o700)
-    except OSError as exc:
-        raise CopyError(f"{folder} cannot be written ({_reason(exc)})") from None
-    try:
-        copied = copy_database(database, partial / DATABASE, free=free)
-        for file_name, _, data in files:
-            _write_private(partial / file_name, data)
-        held = [(file_name, what) for file_name, what, _ in files]
-        _write_private(partial / README, _readme(copied, held, left_out, at).encode())
-        durable.sync_dir(partial)
-        os.rename(partial, final)  # (final did not exist: under the lock, checked above)
-        durable.sync_dir(folder)
-    except BaseException as exc:
-        with contextlib.suppress(OSError):
-            shutil.rmtree(partial)
-        if isinstance(exc, OSError):
-            raise CopyError(f"the backup could not be written ({_reason(exc)})") from None
-        raise
-    return Backup(final, Copy(final / DATABASE, copied.schema, copied.size), tuple(held), left_out)
-
-
-def _write_private(target: Path, data: bytes) -> None:
-    """A new file readable by its owner only, on disk before it counts."""
-    fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view) :]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _readme(
-    copied: Copy, files: list[tuple[str, str]], left_out: tuple[str, ...], at: float
-) -> str:
-    made = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(at))
-    lines = [
-        f"A backup of Shijhon's own state, made by Shijhon {__version__} on {made}.",
-        "",
-        f"{DATABASE}: Shijhon's database at schema {copied.schema}, a consistent copy made"
-        " with SQLite's online backup and checked with its integrity check. It holds the"
-        " settings saved on the dashboard, secrets included.",
-    ]
-    lines += [f"{name}: {what}." for name, what in files]
-    lines += ["", "Not in it:"]
-    lines += [f"- {item}" for item in (*left_out, *NOT_COVERED)]
-    lines += [
-        "",
-        "Keep it private: it holds secrets.",
-        "",
-        "To restore it, stop Shijhon. Copy this shijhon.sqlite3 into the state folder"
-        " under a temporary name, such as restored.sqlite3. Only once that copy is"
-        " complete, remove shijhon.sqlite3-wal and shijhon.sqlite3-shm there (they belong"
-        " to the database being replaced) and rename restored.sqlite3 to shijhon.sqlite3."
-        " Restore what is not in it (above) from the same time too, and only then start"
-        " this Shijhon version or a later one"
-        ' (docs/reference/advanced-deployment.md, "Restoring a backup").',
-    ]
-    return "\n".join(lines) + "\n"

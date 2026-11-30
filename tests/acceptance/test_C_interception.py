@@ -96,9 +96,9 @@ def test_stream_is_intercepted(
     key = "c-stream-" + "-".join(f"{k}{v}" for k, v in kwargs.items())
     song, _, audio = world.placeholder_track(key, [addon])
     response = world.client().request("stream", {"id": song}, **kwargs)
-    assert response.content == audio.read_bytes()
+    assert response.content == world.final_form(song, audio)
     head = world.client().request("stream", {"id": song}, http_method="HEAD")
-    assert head.headers["content-length"] == str(audio.stat().st_size)
+    assert head.headers["content-length"] == str(len(world.final_form(song, audio)))
 
 
 def _pieces(data: bytes, size: int = 64 * 1024) -> Iterator[bytes]:
@@ -164,7 +164,8 @@ def test_interception_does_not_depend_on_the_body_or_its_header(
         timeout=60,
     )
     if method == "stream":
-        assert response.status_code == 200 and response.content == audio.read_bytes()
+        assert response.status_code == 200
+        assert response.content == world.final_form(song, audio)
         return
     assert state(world, song) == "delivered"  # fetched first, whatever became of the body
     if in_body or response.status_code == 200:
@@ -197,7 +198,7 @@ def test_a_method_in_small_letters_is_the_method_navidrome_gets(
         while chunk := connection.recv(65536):
             answer += chunk
     assert answer.startswith(b"HTTP/1.1 200")
-    assert answer.endswith(audio.read_bytes())
+    assert answer.endswith(world.final_form(song, audio))
 
 
 @pytest.mark.parametrize("method", ["stream", "download"])
@@ -235,7 +236,7 @@ def test_a_form_is_read_as_far_as_navidrome_reads_it(
         assert addon.requests() == [] and state(world, song) == "placeholder"
     at_limit = post(world.server.base_url, limit, False)
     if method == "stream":
-        assert at_limit.content == audio.read_bytes()
+        assert at_limit.content == world.final_form(song, audio)
     else:
         assert state(world, song) == "delivered"
         assert at_limit.content == library_bytes(world, song)
@@ -264,7 +265,7 @@ def test_a_form_of_more_parameters_than_navidrome_reads_is_its_refusal(
     assert refused.status_code == direct.status_code == 200
     assert refused.content == direct.content and "exceeded limit" in refused.text
     assert addon.requests() == [] and state(world, song) == "placeholder"
-    assert post(world.server.base_url, 10_000).content == audio.read_bytes()
+    assert post(world.server.base_url, 10_000).content == world.final_form(song, audio)
 
 
 def test_a_request_navidrome_refuses_as_a_whole_gets_no_work_done(
@@ -385,12 +386,12 @@ def test_a_transcode_decision_at_original_quality_is_a_plain_stream(
         assert found is not None
         token = found.group(1).decode()
     assert state(world, song) == "placeholder"
-    assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+    assert world.client().request("stream", {"id": song}).content == world.final_form(song, audio)
     streamed = world.client().request(
         "getTranscodeStream",
         {"mediaId": song, "mediaType": "song", "transcodeParams": token, "offset": "0"},
     )
-    assert streamed.status_code == 200 and streamed.content == audio.read_bytes()
+    assert streamed.status_code == 200 and streamed.content == world.final_form(song, audio)
     assert state(world, song) == "placeholder"
 
 
@@ -433,7 +434,7 @@ def test_a_transcode_stream_with_its_parameters_in_a_form_is_a_plain_stream_too(
         params=client.auth_params(),
         data={"mediaId": song, "mediaType": "song", "transcodeParams": token},
     )
-    assert streamed.status_code == 200 and streamed.content == audio.read_bytes()
+    assert streamed.status_code == 200 and streamed.content == world.final_form(song, audio)
     assert state(world, song) == "placeholder"
 
 

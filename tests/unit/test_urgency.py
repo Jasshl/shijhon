@@ -12,7 +12,8 @@ import pytest
 
 from shijhon.delivery import pacing
 from shijhon.delivery.download_first import Turn, _Waiting
-from shijhon.delivery.playback import Deliverer, Track
+from shijhon.delivery.playback import Deliverer
+from shijhon.delivery.plays import Track
 
 
 def track(name: str = "song") -> Track:
@@ -132,7 +133,7 @@ def test_a_probe_or_a_later_range_of_a_song_never_played_is_no_play() -> None:
     from shijhon.delivery.ahead import AheadGate
     from shijhon.delivery.intercept import Interceptor
     from shijhon.delivery.listening import Listening
-    from shijhon.delivery.playback import Known
+    from shijhon.delivery.plays import Known
 
     listening = Listening()
     interceptor = Interceptor.__new__(Interceptor)
@@ -171,7 +172,8 @@ async def test_a_redirected_audio_request_stops_at_the_hop_once_the_audio_is_lef
     import httpx
 
     from shijhon.delivery.addon import StreamInfo
-    from shijhon.delivery.playback import Pin, _Cooling
+    from shijhon.delivery.plays import Pin
+    from shijhon.delivery.signals import _Cooling
 
     pace = pacing.AddonPace(pacing.Limits(0, 1, 1))
     seen: list[str] = []
@@ -223,7 +225,7 @@ async def test_only_audio_sent_to_a_client_makes_a_song_played() -> None:
     import httpx
 
     from shijhon.delivery.addon import StreamInfo
-    from shijhon.delivery.playback import Pin
+    from shijhon.delivery.plays import Pin
 
     async def handle(request: httpx.Request) -> httpx.Response:
         total = {"content-range": "bytes 0-0/5", "content-length": "1"}

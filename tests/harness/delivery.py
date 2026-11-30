@@ -17,9 +17,11 @@ from shijhon.catalog.base import Catalog
 from shijhon.catalog.model import CatalogRelease
 from shijhon.collection.origins import Origins
 from shijhon.config import load_settings
+from shijhon.delivery import finalform, mpd, native
 from shijhon.delivery.netpolicy import Reach
 from shijhon.placeholders.engine import MaterializeResult
 from shijhon.store import Store
+from shijhon.views.ids import CatalogId
 from tests.harness.engine import PLACEHOLDER_FOLDER, catalog_release
 from tests.harness.fake_addon import FakeAddon, FakeTrack, fake_resolver
 from tests.harness.library import Format, frequency_for, tone
@@ -60,6 +62,8 @@ class DeliveryWorld:
     tmp: Path
     dns: dict[str, str]
     addons: list[FakeAddon] = field(default_factory=list)
+    # Each placeholder's silent file's size as it was written (``final_form``).
+    silent: dict[str, int | None] = field(default_factory=dict)
 
     @property
     def services(self) -> Services:
@@ -109,7 +113,141 @@ class DeliveryWorld:
         self.server.call(clear)
 
     def materialize(self, release: CatalogRelease, **kwargs: Any) -> MaterializeResult:
-        return self.server.call(lambda: self.services.engine.materialize(release, **kwargs))
+        result: MaterializeResult = self.server.call(
+            lambda: self.services.engine.materialize(release, **kwargs)
+        )
+        for song_id in result.created.values():
+            self._silent_size(song_id)
+        return result
+
+    def _row(self, song_id: str) -> Any:
+        """The song's placeholder row - or, for the old ID of a release taken out, the row
+        its record keeps (a plain stream of it plays with that row's tags)."""
+
+        async def find() -> Any:
+            row = await self.services.store.fetchone(
+                "SELECT tags, placeholder_path, state FROM placeholders WHERE song_id = ?",
+                [song_id],
+            )
+            if row is not None:
+                return row
+            kept = await self.services.engine.removed_row(song_id)
+            return None if kept is None else {**kept, "state": "removed"}
+
+        return self.server.call(find)
+
+    def _silent_size(self, song_id: str) -> int | None:
+        """The placeholder's silent file's size, noted while it is there."""
+        if song_id not in self.silent:
+            row = self._row(song_id)
+            path = self.nd.music / row["placeholder_path"] if row is not None else None
+            silent = row is not None and row["state"] == "placeholder"
+            self.silent[song_id] = path.stat().st_size if path and silent else None
+        if self._row(song_id)["state"] == "removed":
+            return None  # (its silent file is gone: no size to avoid)
+        return self.silent[song_id]
+
+    def final_form(self, song_id: str, audio: Path | bytes, *, tags: str | None = None) -> bytes:
+        """What a client is sent of the placeholder ``song_id`` whose add-on has ``audio``:
+        the song's final library file - the audio with the placeholder's tags (``tags``:
+        those it had when its link first answered, when they changed since) written in
+        (``delivery/finalform.py``). Audio that is not served so is sent as it is."""
+        source = audio if isinstance(audio, bytes) else audio.read_bytes()
+        row = self._row(song_id)
+        recipe = finalform.Recipe(tags or row["tags"])
+        try:
+            plan = finalform.run(
+                finalform.planning(len(source), recipe),
+                lambda offset, size: source[offset : offset + size],
+                self._silent_size(song_id),
+            )
+        except finalform.Unplanned:
+            return source
+        return finalform.whole(plan, source)
+
+    def dash_form(
+        self,
+        song_id: str | None,
+        folder: Path,
+        quality: tuple[str, str] = ("any", "lossless"),
+        *,
+        tags: str | None = None,
+    ) -> bytes:
+        """``dash_native``'s file."""
+        return self.dash_native(song_id, folder, quality, tags=tags)[0]
+
+    def dash_native(
+        self,
+        song_id: str | None,
+        folder: Path,
+        quality: tuple[str, str] = ("any", "lossless"),
+        *,
+        tags: str | None = None,
+    ) -> tuple[bytes, native.Native]:
+        """What a client is sent of a DASH song served at once whose add-on's manifest is
+        ``folder``'s (the representation ``quality`` chooses): its audio as a native file
+        (``delivery.native``) with the placeholder ``song_id``'s tags (``tags``: those it
+        had when its link first answered; ``song_id`` None: no tags)."""
+        plan = mpd.plan((folder / "out.mpd").read_bytes(), "http://x.invalid/d/out.mpd", quality)
+
+        def read(part: mpd.Part) -> bytes:
+            data = (folder / part.url.rsplit("/", 1)[1]).read_bytes()
+            return data if part.first is None else data[part.first : (part.last or 0) + 1]
+
+        assert plan.init is not None
+        info = native.read_init(read(plan.init), plan.kind)
+        segments = [read(part) for part in plan.media]
+        scans = []
+        for number, segment in enumerate(segments):
+            first = 4 if plan.kind == "mp3" and number == 0 else 0
+            scan = native.Scan(info, prefix=len(segment), first=first)
+            scan.feed(0, segment, len(segment))
+            scans.append(scan.result())
+        recipe = None
+        not_size = None
+        if song_id is not None:
+            recipe = finalform.Recipe(tags or self._row(song_id)["tags"])
+            not_size = self._silent_size(song_id)
+        made = native.assemble(info, scans, recipe, not_size=not_size)
+        data = made.head + b"".join(made.payload(n, s) for n, s in enumerate(segments))
+        return data, made
+
+    def coming_form(self, catalog_song: str, audio: Path | bytes) -> bytes:
+        """What a play of a catalog song (its catalog ID) that begins before its commit is
+        sent: the audio in the form its placeholder's file will have - with the tags the
+        commit will write (``PlaceholderEngine.coming_tags``)."""
+        source = audio if isinstance(audio, bytes) else audio.read_bytes()
+        cid = CatalogId.parse(catalog_song)
+        assert cid is not None and cid.kind == "tr"
+        services = self.services
+
+        async def tags() -> str | None:
+            catalog = services.catalog
+            assert catalog is not None
+            track = await catalog.song(cid.ref.id)
+            assert track.album is not None
+            release = await catalog.album(track.album.id)
+            return await services.engine.coming_tags(release, cid.ref)
+
+        found = self.server.call(tags)
+        assert found is not None
+        try:
+            plan = finalform.run(
+                finalform.planning(len(source), finalform.Recipe(found)),
+                lambda offset, size: source[offset : offset + size],
+            )
+        except finalform.Unplanned:
+            return source
+        return finalform.whole(plan, source)
+
+    def catalog_play(self, answer: Any, catalog_song: str, audio: Path | bytes) -> bytes:
+        """What a play of a catalog song before its commit was to be sent, by its answer: its
+        final form when the answer says it is in it (Shijhon's own ETag), else the add-on's
+        file - a play whose tags were not to be had (no album named, not in time)."""
+        source = audio if isinstance(audio, bytes) else audio.read_bytes()
+        if str(answer.headers.get("etag", "")).startswith('"sf-'):
+            return self.coming_form(catalog_song, source)
+        return source
 
     def audio(self, seed: str, fmt: Format = "flac", seconds: float = 3) -> Path:
         path = self.tmp / f"{seed}-{uuid.uuid4().hex[:6]}.{fmt}"
@@ -177,6 +315,8 @@ def delivery_world(
     real_audio_accounts: Sequence[str] = (),
     audiomuse: dict[str, Any] | None = None,
     music_imports: dict[str, Any] | None = None,
+    server: dict[str, Any] | None = None,
+    public_url: str = "",
     **delivery: Any,
 ) -> Iterator[DeliveryWorld]:
     """``fill``: match and fill partially owned albums (off by default: its background
@@ -190,7 +330,9 @@ def delivery_world(
     ``audiomuse``: the ``[audiomuse]`` settings, so that the app connects to a sound
     analyzer (a fake one) as it does in an installation. ``music_imports``: the
     ``[music_imports]`` settings; enabled, the library's personal import policy is set up
-    first, as a new installation's is."""
+    first, as a new installation's is. ``server``: the
+    ``[server]`` settings (a path prefix); ``public_url``: with ``agents``, the agent
+    address (a reverse proxy's in front of this Shijhon) instead of Shijhon's own."""
     dns = {"private.fake.test": "10.20.30.40", "metadata.fake.test": "169.254.169.254"}
     settings = load_settings(
         None,
@@ -213,6 +355,7 @@ def delivery_world(
         catalog={"prefetch_covers": 0, **(covers or {}), **(catalog_settings or {})},
         audiomuse=audiomuse or {},
         music_imports=music_imports or {},
+        server=server or {},
     )
     if settings.music_imports.enabled:
 
@@ -226,14 +369,14 @@ def delivery_world(
         anyio.run(personal)
     resolver = {} if real_dns else {"resolver": fake_resolver(dns)}
     app = ShijhonApp(settings, catalog=catalog, **resolver)
-    server = RunningServer(app)
+    running = RunningServer(app)
     if agents:
-        settings.agents.public_url = server.base_url
-    server.start()
+        settings.agents.public_url = public_url or running.base_url
+    running.start()
     if agents:
         assert app.agents
         app.agents.login_attempts.limit = 1000
-    world = DeliveryWorld(nd, app, server, tmp, dns)
+    world = DeliveryWorld(nd, app, running, tmp, dns)
     try:
         yield world
     finally:

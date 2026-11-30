@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import anyio.to_thread
 
-from shijhon.catalog.model import release_from_data
+from shijhon.catalog.model import CatalogRef, release_from_data
 from shijhon.collection.retention import KEPT_RELEASE
 from shijhon.navidrome.export import Snapshot
 from shijhon.navidrome.usage import (
@@ -1039,13 +1039,38 @@ class OldIds:
         adds: list[str] = []
         if self.commits is not None:
             adds = await self.commits.new_releases(self.commits.would_add(call.name, call))
+        # (Songs that complete an owned album count for nobody: no place for them.)
+        counted = [ref for ref in due if not await self._completes(ref)]
         try:
-            places = await cap.reserve_all([*due, *adds])
+            places = await cap.reserve_all([*counted, *adds])
         except DailyLimitReached:
-            return False
+            if self.commits is None or not adds:
+                return False
+            # Without room: those of its catalog items that complete an owned album of the
+            # person's after all take none (the background check may not have saved it).
+            adds = [r for r in adds if not await self.commits.completes_own(CatalogRef.parse(r))]
+            try:
+                places = await cap.reserve_all([*counted, *adds])
+            except DailyLimitReached:
+                return False
         cap.keep(places)
         ctx.closing.callback(cap.give_back, places)
         return True
+
+    async def _completes(self, ref: str) -> bool:
+        """Whether the removed release completed an owned album (it comes back through the
+        album's plan, for nobody)."""
+        stored = await self.engine.removed_record(ref)
+        return bool(stored is not None and stored["owned_album_id"] and self.fills is not None)
+
+    async def _not_completed(self, album_id: str) -> bool:
+        """Whether an administrator chose not to complete the owned album (in any catalog's
+        matches: completing albums is off, and no scope is current)."""
+        row = await self.engine.store.fetchone(
+            "SELECT 1 FROM album_matches WHERE album_id = ? AND outcome = 'kept' LIMIT 1",
+            [album_id],
+        )
+        return row is not None
 
     def _not_added_back(self, ref: str, method: str, exc: Exception) -> None:
         reason = getattr(exc, "reason", None) or type(exc).__name__
@@ -1086,11 +1111,22 @@ class OldIds:
             return  # added back meanwhile
         name = f"{stored['artist']} - {stored['title']}"
         owned = stored["owned_album_id"]
-        if self.engine.daily_cap is not None and self.engine.daily_cap.on:
+        filling = bool(owned and self.fills is not None)
+        if owned and not filling and await self._not_completed(str(owned)):
+            # Completing albums is off, and an administrator chose not to complete this one:
+            # its old IDs add nothing back.
+            self.engine.restore_failed(ref)
+            log.info("an old ID of %s (%s): not added back: its album is left with its own"
+                     " songs by an administrator's choice", name, method)  # fmt: skip
+            return
+        if self.engine.daily_cap is not None and self.engine.daily_cap.on and not filling:
             # The account's daily cap, looked at before any work (the write asks again).
+            # (Songs that complete an owned album count for nobody: ``Fills.fill_album``.)
             await self.engine.daily_cap.check([ref])
-        if owned and self.fills is not None:
-            await self.fills.fill_album(str(owned), f"an old ID ({method})")
+        if filling:
+            assert self.fills is not None
+            # (Only this release, while it is the album's plan: never another edition.)
+            await self.fills.fill_album(str(owned), f"an old ID ({method})", release_ref=ref)
             if await self.engine.removed_record(ref) is not None:
                 self.engine.restore_failed(ref)
                 log.info("an old ID of %s (%s): its album is not filled with it now", name, method)

@@ -42,8 +42,8 @@ SCOPES = {
     "settings": "Choose your playlist AI model from administrator-approved models",
     "downloads": "Prepare playlist audio on the server",
     "add": "Add catalog albums and artists' releases to your library",
-    "admin": "Administer this installation: settle the Library's review list and read "
-    "the server's status",
+    "admin": "Administer this installation: decide how partly owned albums are completed "
+    "and read the server's status",
 }
 # Permissions that change the library or act for the whole installation. Consent offers
 # them cleared unless the connection already has them, so that none is granted merely

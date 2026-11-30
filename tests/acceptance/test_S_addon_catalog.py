@@ -341,13 +341,16 @@ def test_a_catalog_song_plays_from_its_own_add_on_by_its_id_and_from_another(
     main.clear()
     other.clear()
     played = client.request("stream", {"id": ident("tr", "t102")})
-    assert played.status_code == 200 and played.content == own_audio.read_bytes()
+    assert played.status_code == 200
+    assert played.content == world.catalog_play(played, ident("tr", "t102"), own_audio)
     played = client.request("stream", {"id": ident("tr", "t104")})  # "Slow Thaw": no ISRC
-    assert played.status_code == 200 and played.content == bare.read_bytes()
+    assert played.status_code == 200
+    assert played.content == world.catalog_play(played, ident("tr", "t104"), bare)
     assert [r["key"] for r in main.requests("stream")] == ["lib:t102", "lib:t104"]
     assert main.requests("resolve-isrc") == [] and other.requests() == []  # no lookup
     played = client.request("stream", {"id": ident("tr", "t103")})
-    assert played.status_code == 200 and played.content == others.read_bytes()
+    assert played.status_code == 200
+    assert played.content == world.catalog_play(played, ident("tr", "t103"), others)
     # Its own ID was asked for first, then - not there - the recording was looked up.
     assert [r["key"] for r in main.requests("stream")][2:] == ["lib:t103"]
     assert [r["isrc"] for r in main.requests("resolve-isrc")] == ["ZZSHA0000103"]
@@ -358,7 +361,8 @@ def test_a_catalog_song_plays_from_its_own_add_on_by_its_id_and_from_another(
     main.add(FakeTrack(isrc="ZZSHA0000101", audio=moved, track_id="moved-101"))
     main.clear()
     played = client.request("stream", {"id": ident("tr", "t101")})
-    assert played.status_code == 200 and played.content == moved.read_bytes()
+    assert played.status_code == 200
+    assert played.content == world.catalog_play(played, ident("tr", "t101"), moved)
     assert [r["key"] for r in main.requests("stream")] == ["lib:t101", "moved-101"]
 
 
@@ -374,7 +378,7 @@ def test_a_song_in_the_library_still_plays_by_the_add_on_s_own_id(
     assert not song["id"].startswith("sh.") and song["title"] == "Tin Roof"
     main.clear()
     played = client.request("stream", {"id": song["id"]})
-    assert played.status_code == 200 and played.content == audio.read_bytes()
+    assert played.status_code == 200 and played.content == world.final_form(song["id"], audio)
     assert [r["key"] for r in main.requests("stream")] == ["lib:t601"]
     assert main.requests("resolve-isrc") == []
 
@@ -535,7 +539,7 @@ def test_the_dashboard_names_the_add_on_and_checks_it(
         assert f"An add-on's catalog: {NAME}" in diagnostics
         page = browser.get("catalog").text
         assert "Answering, checked" in page
-        assert f'<option value="{NAME}" selected>{NAME}</option>' in page
+        assert f'<option value="addon:{NAME}" selected>{NAME}</option>' in page
         # "Check now" reads the add-on's manifest again; one that lost its catalog says so.
         before = len(main.requests("manifest"))
         main.resources = ("stream", "isrc")
@@ -583,7 +587,7 @@ def test_a_renamed_add_on_keeps_its_catalog(
         assert saved() == {"addon": '"Fake Renamed"', "(adapter)": '"addon"'}
         (stored,) = [s for s in world.server.call(sources.stored) if s.id == fake.id]
         assert (stored.name, stored.key) == ("Fake Renamed", KEY)
-        assert '<option value="Fake Renamed" selected>' in browser.get("catalog").text
+        assert '<option value="addon:Fake Renamed" selected>' in browser.get("catalog").text
         diagnostics = html.unescape(browser.get("diagnostics").text)
         assert "An add-on's catalog: Fake Renamed" in diagnostics
         # The same catalog: its items keep their IDs, and play by the add-on's own ID.
@@ -594,7 +598,8 @@ def test_a_renamed_add_on_keeps_its_catalog(
         main.add(FakeTrack(isrc="ZZSHA0000102", audio=audio, track_id="lib:t102"))
         main.clear()
         played = client.request("stream", {"id": ident("tr", "t102")})
-        assert played.status_code == 200 and played.content == audio.read_bytes()
+        assert played.status_code == 200
+        assert played.content == world.catalog_play(played, ident("tr", "t102"), audio)
         assert [r["key"] for r in main.requests("stream")] == ["lib:t102"]
         assert main.requests("resolve-isrc") == []
     finally:

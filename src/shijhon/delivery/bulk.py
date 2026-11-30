@@ -22,18 +22,22 @@ import anyio
 
 from shijhon.delivery import pacing
 from shijhon.delivery.addon import BULK_API_GUARD, AddonError, Availability, CachedAvailability
-from shijhon.delivery.playback import (
+from shijhon.delivery.playback import Deliverer
+from shijhon.delivery.plays import (
     _BULK_LEASE,
     _BULK_REUSE,
     _LIBRARY_ACQUISITION,
     Accept,
-    ByteRange,
-    Deliverer,
     Known,
-    NoSource,
     Opened,
     Pin,
     Track,
+    known_of,
+)
+from shijhon.delivery.plays import log as playback_log
+from shijhon.delivery.ranges import ByteRange
+from shijhon.delivery.signals import (
+    NoSource,
     _Changed,
     _Cooling,
     _Failed,
@@ -43,10 +47,6 @@ from shijhon.delivery.playback import (
     _Reacquire,
     _Refused,
     _SignIn,
-    known_of,
-)
-from shijhon.delivery.playback import (
-    log as playback_log,
 )
 from shijhon.delivery.sources import Source, StoredSource
 
@@ -57,7 +57,7 @@ type CapacitySource = Source | StoredSource
 # longest "Retry-After" honored. A single pause of that length is waited out once.
 PAUSED_WAIT = pacing.MAX_RETRY_AFTER
 # While a background song waits, its observer hears "waiting" this often (seconds): a
-# cancelled batch stops it without waiting for its turn.
+# canceled batch stops it without waiting for its turn.
 HEARD_EVERY = 5.0
 _LOOK_AGAIN = 0.5  # how often a song waiting for a paused add-on looks again (seconds)
 
@@ -254,7 +254,7 @@ class _Waiting:
 class _Patience:
     """A background song's waits: for its turn without a limit, for paused add-ons up to
     ``PAUSED_WAIT`` in all. Every ``HEARD_EVERY`` seconds meanwhile its observer hears
-    "waiting" - a cancelled batch stops it - and ``in_place`` is asked whether another
+    "waiting" - a canceled batch stops it - and ``in_place`` is asked whether another
     fetch put its audio in place (``InPlace``: nothing left to wait for)."""
 
     title: str
@@ -765,7 +765,7 @@ class BulkAcquisition:
                 reuse is not None
                 and plan.allow_reuse
                 and choice is not None
-                and reuse[0].info.transport == "dash"
+                and reuse[0].info.joined
                 and reuse[1].references > 0
                 and reuse[1].active
                 and self.deliverer._continuing_dash(reuse[0], reuse[1])
@@ -936,7 +936,7 @@ class BulkAcquisition:
             ):
                 pin = published
             reused = pin is not None
-            if pin is not None and pin.info.transport != "dash":
+            if pin is not None and not pin.info.joined:
                 # A bulk fetch may validate its own response without changing the play's
                 # representation or inheriting a previous request's pacing wait.
                 pin = replace(pin, checked=False, waited=0.0, first_byte_by=None, own_by=None)
@@ -952,10 +952,9 @@ class BulkAcquisition:
                                 info = await source.addon.cached_stream(choice.cached.selector)
                         except TimeoutError:
                             raise self.deliverer._timed_out("timeout", waits) from None
-                    if info.transport == "hls":
-                        raise _Failed("HLS streams are not supported")
-                    if info.transport == "dash" and self.deliverer.dash is None:
-                        raise _Failed(f"DASH is off ({self.deliverer.dash_off})")
+                    off = self.deliverer.joined_off(info.transport) if info.joined else None
+                    if off is not None:
+                        raise _Failed(f"{info.transport.upper()} is off ({off})")
                     pin = Pin(
                         track.song_id,
                         source,

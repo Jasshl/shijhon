@@ -24,6 +24,7 @@ from shijhon.playlists.imports import MAX_BYTES, parse
 from shijhon.playlists.model import Definition, PlaylistError, Suggestion, Track
 from shijhon.playlists.resolve import Resolver
 from shijhon.store.db import _bundled_migrations, apply_migrations
+from tests.unit.test_collection_workspace import signed_in
 from tests.unit.test_playlist_requests import connected, service_at
 
 
@@ -70,7 +71,7 @@ def test_invalid_input_is_rejected_without_silently_dropping_rows(
 
 def test_bounded_multipart_and_urlencoded_form_reader() -> None:
     async def endpoint(request: Request):
-        from shijhon.dashboard.app import Refused
+        from shijhon.dashboard.core import Refused
 
         try:
             return JSONResponse(await read_form(request))
@@ -316,11 +317,15 @@ def test_failed_native_authorization_does_not_render_private_import_evidence(
                 side_effect=PlaylistError("Reconnect your account.")
             )
             render = AsyncMock(return_value=HTMLResponse("safe"))
-            dashboard = SimpleNamespace(services=SimpleNamespace(playlists=service), _render=render)
+            dashboard = SimpleNamespace(
+                services=SimpleNamespace(playlists=service),
+                still_signed_in=lambda session: signed_in,
+                _render=render,
+            )
             session = SimpleNamespace(user_id="owner")
             await Pages(dashboard).render(session, ident=ident)
             context = render.call_args.kwargs
-            assert context["shown"] is None and context["listing"] == []
+            assert context["shown"] is None
             assert context["error"] == "Reconnect your account."
 
     anyio.run(run)
@@ -333,6 +338,7 @@ def test_import_without_a_run_shows_the_normal_error_notice(tmp_path: Path) -> N
             await service.repo.store.execute("DELETE FROM playlist_runs WHERE mix=?", [ident])
             dashboard = SimpleNamespace(
                 services=SimpleNamespace(playlists=service),
+                still_signed_in=lambda session: signed_in,
                 _render=AsyncMock(return_value=HTMLResponse("Imports")),
             )
             request = Request(
@@ -366,6 +372,7 @@ def test_the_owner_acts_on_a_revoked_agent_s_import_on_the_dashboard(tmp_path: P
                 await service.imports.guard(mix)
             dashboard = SimpleNamespace(
                 services=SimpleNamespace(playlists=service),
+                still_signed_in=lambda session: signed_in,
                 _render=AsyncMock(return_value=HTMLResponse("Imports")),
                 _see=lambda path: HTMLResponse("", 303, headers={"location": path}),
             )

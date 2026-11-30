@@ -437,7 +437,7 @@ def test_idempotent_replay_recovers_after_ai_is_removed(tmp_path: Path) -> None:
 def test_new_agent_connection_defaults_to_shared_ai_even_for_admin(tmp_path: Path) -> None:
     async def run() -> None:
         async with app_at(tmp_path / "db") as (app, http):
-            await app.service.repo.disconnect("owner")
+            await app.service.repo.disconnect("owner", "owner")
             tokens = await finish(http, await begin(http), "create status library")
             assert tokens["access_token"]
             saved = await app.service.connection("owner")
@@ -534,6 +534,43 @@ def test_mcp_settings_only_change_personal_approved_model(tmp_path: Path) -> Non
                 dict(r) for r in await store.fetchall("SELECT * FROM playlist_listens")
             ] == listens
             assert [dict(r) for r in await store.fetchall("SELECT * FROM playlist_mixes")] == mixes
+
+    anyio.run(run)
+
+
+def test_an_agent_sign_in_after_a_password_change_ends_dashboard_sessions(
+    tmp_path: Path,
+) -> None:
+    """An agent's sign-in renews the account's saved sign-in like a dashboard sign-in. With
+    the same password (the same token epoch) the person's dashboard sessions stay; once
+    Navidrome's epoch has risen (a password change), it ends them, and nobody else's. The
+    grants of connected agents stay: they are revoked on their own."""
+    from shijhon.dashboard.auth import Sessions
+    from tests.unit.test_sign_in_epochs import native_token
+
+    async def run() -> None:
+        async with app_at(tmp_path / "db") as (app, http):
+            login = app.service.client.login
+            answer = dict(login.return_value)
+            login.return_value = {**answer, "token": native_token({"uid": "owner"})}
+            first = await finish(http, await begin(http), "create status library")
+            sessions = Sessions(app.service.repo.store)
+            browser, _ = await sessions.create("owner", "owner")
+            other, _ = await sessions.create("someone", "someone-id")
+            await finish(http, await begin(http), "create status library")
+            assert await sessions.get(browser) is not None
+            login.return_value = {
+                **answer,
+                "subsonicToken": "after-change",
+                "token": native_token({"uid": "owner", "ep": 1}),
+            }
+            await finish(http, await begin(http), "create status library")
+            assert await sessions.get(browser) is None
+            assert await sessions.get(other) is not None
+            saved = await app.service.repo.connection("owner")
+            assert saved is not None and saved.epoch == 1
+            assert saved.token.get_secret_value() == "after-change"
+            assert (await call(http, first["access_token"], "get_capabilities"))["features"]
 
     anyio.run(run)
 

@@ -159,7 +159,7 @@ async function main() {
   assert.equal(uploads.length,before+1,'Reauthentication must not replay or approve uploads.');
   context.fetch=allowedFetch; savedError='';
   // A discarded batch has no resume action.
-  state='cancelled';
+  state='canceled';
   vm.runInNewContext(fs.readFileSync(process.argv[2],'utf8'),context);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(element('reselect').hidden,true);

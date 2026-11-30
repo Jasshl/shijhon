@@ -7,8 +7,11 @@ says whose it is around the calls that may add a release, and the engine asks he
 two places a release's row is written - a release added (``_materialize``) and one added
 back from its record (``_restore_held``). So every path to those writes is counted, also
 the ones that go through a fill of an owned album. Work nobody is named for is the
-installation's own (the fill policy, the library pass, repairs) and is never counted;
-background tasks start that way (``installation``), whoever's request started them.
+installation's own (repairs, an administrator's edition change) and is never counted;
+background tasks start that way (``installation``), whoever's request started them. So are
+the songs added to complete an owned album on its first use (owner's decision 2026-11-26):
+``Fills.first_use`` and ``Fills.fill_album`` add them for nobody, and the requests that
+use such an album take no place for its release.
 
 What counts: a release whose first files are written for a named account that is not an
 administrator. Each needs a place among the account's cap - unless the same account

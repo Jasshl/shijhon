@@ -28,21 +28,25 @@ async def discovery(tmp_path):
     owner = connection()
     await repo.connect(owner)
 
-    async def connected(owner_id):
+    async def connected(owner_id, guard=None):
         return await repo.connection(owner_id)
 
     async def choices(owner_id):
         return SimpleNamespace(model="", default_model="", allowed_models=[])
 
+    async def describing(connection, *, is_admin):
+        return "missing"  # (no server AI)
+
     service = SimpleNamespace(
         repo=repo,
         connection=connected,
         ai_choices=choices,
+        describing=describing,
         changes=anyio.Lock(),
         notify=lambda: None,
         settings=SimpleNamespace(allow_cli=False, history_days=90),
         oauth=None,
-        requests=SimpleNamespace(tokens=AsyncMock(return_value=[])),
+        requests=SimpleNamespace(tokens=AsyncMock(return_value=[]), library="1"),
     )
     dashboard = Dashboard(None)
     dashboard.services.playlists = service

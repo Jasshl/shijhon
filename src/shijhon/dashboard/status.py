@@ -33,7 +33,6 @@ class NavidromeStatus:
     songs: int | None = None
     albums: int | None = None
     last_scan: float | None = None  # wall clock
-    purge_missing: str | None = None
 
 
 async def navidrome_status(navidrome: NavidromeService | None) -> NavidromeStatus:
@@ -60,13 +59,10 @@ async def navidrome_status(navidrome: NavidromeService | None) -> NavidromeStatu
             albums = await navidrome.native("GET", "album", params={"_start": 0, "_end": 1})
             total = albums.headers.get("x-total-count")
             status.albums = int(total) if total and total.isdigit() else None
-            config = await navidrome.config()
     except (TimeoutError, NavidromeError, KeyError, TypeError, ValueError):
         return status  # the rest is optional
-    values = config.get("config") if isinstance(config, dict) else None
-    scanner = values.get("Scanner") if isinstance(values, dict) else None
-    purge = scanner.get("PurgeMissing") if isinstance(scanner, dict) else None
-    status.purge_missing = str(purge) if purge is not None else None
+    # (Whether Navidrome keeps missing files is the write gate's decision: the readiness
+    # check's "writes", not asked again here.)
     return status
 
 

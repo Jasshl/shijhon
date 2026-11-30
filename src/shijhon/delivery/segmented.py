@@ -1,6 +1,9 @@
-"""A DASH link's audio served as one MP4 file from its first segments on.
+"""A DASH link's audio served as one file from its first segments on: the segments' audio
+as a native file (``delivery.native`` writes its head and tells each segment's audio
+size), or, where that cannot be, one MP4 file as below. ``Layout`` and ``Served`` are the
+same for both: a head, then a part for each media segment.
 
-The file is the chosen representation's init segment, an index of its media segments,
+The MP4 file is the chosen representation's init segment, an index of its media segments,
 then the media segments in their order:
 
 - the index is a ``sidx`` box as DASH's on-demand profile has one: a reference for each
@@ -28,10 +31,14 @@ import struct
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import anyio
 import anyio.to_thread
 from anyio import AsyncFile
+
+if TYPE_CHECKING:
+    from shijhon.delivery.finalform import Prepared
 
 READ_AHEAD = 3  # segments fetched first after the one a reader is at
 CHUNK = 256 * 1024  # what a reader sends at a time
@@ -132,13 +139,18 @@ def _unindexed(data: bytes) -> tuple[bytes, set[bytes]]:
     return (bytes(edited) if edited is not None else data), kinds
 
 
-def served_etag(head: bytes, validators: Sequence[str | None]) -> str:
-    """The file's strong ETag, known before its media segments are: of its first bytes (the
-    init segment and the index, which holds every segment's size and duration) and the
-    segments' own ETags (those they have). A representation planned again - after a new
-    link, or a restart - has the same ETag exactly when it is the same."""
-    digest = hashlib.sha256(b"shijhon dash file 1\n")
-    digest.update(head)
+def served_etag(
+    head: bytes, validators: Sequence[str | None], scope: str = "", link: str | None = None
+) -> str:
+    """The file's strong ETag, known before its media segments are: of the add-on's track
+    (``scope``), its first bytes (the init segment and the index, which holds every
+    segment's size and duration) and the segments' own strong ETags - and, when a segment
+    has none, of the exact ``link`` (the same link and size are one file). A representation
+    planned again - after a new link, or a restart - has the same ETag exactly when it is
+    shown to be the same."""
+    digest = hashlib.sha256(b"shijhon dash file 2\n")
+    for part in (scope.encode(), head, (link or "").encode("utf-8", "surrogatepass")):
+        digest.update(len(part).to_bytes(8, "big") + part)
     for validator in validators:
         digest.update(b"\n" + (validator or "").encode("utf-8", "replace"))
     return f'"{digest.hexdigest()[:32]}"'
@@ -187,7 +199,9 @@ class Layout:
 
 
 class Served:
-    """A DASH representation's file, served while its media segments are fetched.
+    """A DASH representation's file, served while its media segments are fetched: today's
+    MP4 of them, or their audio as a native file (``delivery.native``: the head is the
+    native file's, and each "segment" written is that segment's audio).
 
     ``path`` is a file of the whole size with the head written; each media segment is
     written at its place when it is fetched (``fill``). Readers wait for the segments they
@@ -196,7 +210,16 @@ class Served:
     there."""
 
     def __init__(
-        self, layout: Layout, *, path: Path, etag: str, kind: str, validators: Sequence[str | None]
+        self,
+        layout: Layout,
+        *,
+        path: Path,
+        etag: str,
+        kind: str,
+        validators: Sequence[str | None],
+        content_type: str = CONTENT_TYPE,
+        native: bool = False,
+        form: Prepared | None = None,
     ) -> None:
         self.layout = layout
         self.path = path
@@ -204,7 +227,12 @@ class Served:
         self.kind = kind  # the audio's ("flac", "aac", "alac", "mp3"): what it is copied out as
         self.validators = tuple(validators)
         self.size = layout.total
-        self.content_type = CONTENT_TYPE
+        self.content_type = content_type
+        # A native file (FLAC, MP3, M4A): the library's file as it is, never copied out.
+        self.native = native
+        # What the keep is told of it (``finalform.Prepared``): a native file with the
+        # placeholder's tags written in. None: without them (or today's MP4).
+        self.form = form
         self.readers = 0
         self.gone = False  # no longer kept: removed once its last reader is done
         self.kept_at = 0.0  # (its keeper's clock)

@@ -69,6 +69,42 @@ class UpstreamUnavailable(PlaylistError):
     """Native authorization could not be checked due to an upstream failure."""
 
 
+SIGN_IN_AGAIN = (
+    "Navidrome no longer accepts your saved sign-in, for example after a password change."
+    " Sign in again to continue."
+)
+# Navidrome's answer to a token it refuses is also its answer while its login limit holds
+# (5 failed logins in 20 seconds from one address, the right password included), so a
+# refusal alone never proves that the token is stale.
+REFUSED_FOR_NOW = (
+    "Navidrome turned down your saved sign-in just now. Try again in a minute, or sign in"
+    " again if you changed your Navidrome password."
+)
+# No saved sign-in: the account forgot its playlist settings since it signed in.
+NO_SAVED_SIGN_IN = "Shijhon has no saved sign-in for your account. Sign in again to continue."
+# The Downloads copy is from before a password change (its token epoch is lower than the
+# saved sign-in's): the worker pauses rather than offer Navidrome a stale token.
+NEWER_SIGN_IN = (
+    "Your Navidrome password changed after Downloads took their copy of your sign-in."
+    " Resume to continue with your newer sign-in."
+)
+# The messages a "Sign in again" link goes with.
+SIGN_IN_MESSAGES = (SIGN_IN_AGAIN, REFUSED_FOR_NOW, NO_SAVED_SIGN_IN)
+DOWNLOADS_DISCONNECTED = (
+    "Downloads are disconnected. Connect them on the Downloads page to continue."
+)
+
+
+class SignInRefused(PlaylistError):
+    """Navidrome refused the account's saved salted token (Subsonic error 40). Navidrome
+    answers so for a token of an earlier password, and for any token while its login limit
+    holds, so the message stays conditional: only a higher token epoch at a sign-in shows
+    that the password changed."""
+
+    def __init__(self) -> None:
+        super().__init__(REFUSED_FOR_NOW)
+
+
 class Model(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, allow_inf_nan=False)
 
@@ -86,6 +122,10 @@ class Connection(Model):
     model: str = Field(default="", max_length=100)
     api_key: SecretStr = SecretStr("")
     use_shared_ai: bool = False
+    # Navidrome's token epoch at the sign-in that saved ``token`` and ``salt`` (it rises
+    # with each password change); None when unknown, as for a sign-in saved before it was
+    # recorded.
+    epoch: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def runner_model(self) -> Connection:
@@ -114,8 +154,9 @@ class Connection(Model):
         Navidrome accepts earlier token/salt pairs after login, so in-flight work can
         keep its pair. Every native call still verifies credentials and current grants.
         """
-        return other is not None and self.model_dump(exclude={"token", "salt"}) == other.model_dump(
-            exclude={"token", "salt"}
+        fresh = {"token", "salt", "epoch"}
+        return other is not None and self.model_dump(exclude=fresh) == other.model_dump(
+            exclude=fresh
         )
 
     def stored(self) -> str:

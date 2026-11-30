@@ -22,7 +22,10 @@ An add-on's answer that goes to a client is held in a file of the work folder as
   download's audio is put in place - its real format read from its content, its length the
   catalog's, tagged, confirmed by Navidrome under the same song ID - only while the song is
   a placeholder of the same catalog track, so audio another fetch put in place meanwhile,
-  an import's own audio and owned files are never replaced. A catalog song played before it
+  an import's own audio and owned files are never replaced. An answer in final form
+  (``delivery/finalform.py``) is held as it is sent - the output, in the output's own
+  ranges - and goes into the library as it is: no byte of it changes on the way, unless
+  the song's tags did, which are then written into its tag space. A catalog song played before it
   is in the library is put in place once it is, within ``WAIT_SECONDS``. Without the
   setting nothing goes into the library, and the file goes like the others.
 - **Direct links**: the answers of one representation fill one file together - a play's
@@ -67,16 +70,18 @@ import httpx
 
 from shijhon.delivery.dash import Dash, Joined
 from shijhon.delivery.download_first import NOT_YET
+from shijhon.delivery.finalform import Handed
+from shijhon.delivery.formed import Final
 from shijhon.delivery.length import PEEK_BYTES
-from shijhon.delivery.playback import Pin, Track
+from shijhon.delivery.plays import Pin, Track
 from shijhon.delivery.segmented import Served
 
 log = logging.getLogger(__name__)
 
-ENTRIES = 16  # songs being kept at once
+ENTRIES = 64  # songs held at once (an app may hold part of any of them)
 BUFFER_BYTES = 2 * PEEK_BYTES  # an answer's bytes held before it is known to go to a client
 QUEUE_BYTES = 32 * 2**20  # bytes waiting to be written, for all songs together
-IDLE_SECONDS = 3600.0  # a song none of whose bytes came for this long is not kept
+IDLE_SECONDS = 86400.0  # a song none of whose bytes came or went for this long is let go
 WAIT_SECONDS = 1800.0  # a whole song waits this long for its placeholder ...
 RECHECK_SECONDS = 30.0  # ... looked for this often
 HELD = 8  # whole files being copied, put in place or waiting for their placeholder
@@ -93,18 +98,28 @@ SLOW_BYTES = 8 * 2**20
 MEMORY_BYTES = 2 * 2**20
 
 Spawn = Callable[[Callable[[], Coroutine[Any, Any, None]]], Any]
-Keep = Callable[[Track, Path, str | None], Awaitable[str | None]]
+# Puts a whole file in place: the song, the file, what a DASH file served at once is copied
+# out as, and - for a file in final form (``delivery/finalform.py``) whose preparation
+# succeeded - what it was made of, with how it went into the library told back
+# (``finalform.Handed``).
+Keep = Callable[[Track, Path, str | None, Handed | None], Awaitable[str | None]]
+# Told that a song's library file is, byte for byte, the file in final form its plays were
+# sent: the song, and what names that file (``Final.validator``).
+Exact = Callable[[Track, str], None]
 
 
 @dataclass(frozen=True)
 class Representation:
     """One file at an add-on: its track there, its size (None: not told) and what tells
-    its answers apart from another file's - its strong ETag, else its link."""
+    its answers apart from another file's - its strong ETag, else its link. ``form``: the
+    file as clients are sent it in final form (``delivery/finalform.py``) - then the size
+    and what tells it apart are that output's own, and the file held is the output."""
 
     source: int
     track_id: str
     total: int | None
     validator: str
+    form: Final | None = field(default=None, compare=False, repr=False)
 
 
 class _Conflict(Exception):
@@ -176,6 +191,10 @@ Close = Callable[[], Awaitable[None]]
 class Capture:
     """What an opened answer's audio is kept by, once it goes to a client."""
 
+    # Why the add-on's answer broke off while it was read on (its error's kind; None: it
+    # did not), for Diagnostics: the client may have been sent what came as if whole.
+    broke: str | None = None
+
     def accept(self, track: Track) -> None:
         """The answer goes to a client playing ``track``."""
         raise NotImplementedError
@@ -191,6 +210,11 @@ class Capture:
     @property
     def representation(self) -> Representation | None:
         """The file held that the answer fills (accepted), or None."""
+        return None
+
+    @property
+    def dash_file(self) -> Joined | Served | None:
+        """The DASH file Shijhon keeps that the answer is read from, or None."""
         return None
 
 
@@ -317,6 +341,7 @@ class _ReadOn:
         self.read_to = first  # the next byte from the add-on
         self.sent_to = first  # the next byte for the client
         self.done = False  # the add-on's answer is over (read to its end, or broke off)
+        self.broken = False  # ... it broke off before its end
         self.taken: anyio.Event | None = None  # set when the client took bytes
         self.scope = anyio.CancelScope()
         self._released = False
@@ -356,6 +381,8 @@ class _ReadOn:
                         await self.taken.wait()
                         self._trim()
         except Exception as exc:  # the add-on's answer broke off: what came is there
+            self.broken = True
+            self.answer.broke = type(exc).__name__
             log.debug("reading on %r stopped: %s", entry.track.title, type(exc).__name__)
         finally:
             with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
@@ -399,6 +426,8 @@ class _ReadOn:
                     yield data
                     continue
                 if self.done and self._from_memory(at) is None and entry.written_to(at) <= at:
+                    if self.broken:  # (as the add-on's answer did: never a clean end)
+                        raise httpx.ReadError("the add-on's answer broke off")
                     return  # nothing more comes: the client asks again from here
                 await woken.wait()
         finally:
@@ -424,6 +453,10 @@ class _DashFile(Capture):
 
     def __init__(self, retention: Retention, kept: Joined | Served, dash: Dash) -> None:
         self._retention, self._kept, self._dash = retention, kept, dash
+
+    @property
+    def dash_file(self) -> Joined | Served | None:
+        return self._kept
 
     def accept(self, track: Track) -> None:
         try:
@@ -455,6 +488,7 @@ class Retention:
         self.max_bytes = max_bytes  # a song's file at most, as a download's
         self.clock = clock
         self.spawn: Spawn | None = None  # background work, outliving the request
+        self.exact: Exact | None = None  # (``Deliverer.kept_exactly``)
         self.kept = 0  # songs put in place (observable)
         self._entries: OrderedDict[tuple[str, Representation], _Entry] = OrderedDict()
         # Files dropped while an answer still reads them: on disk until their last lease
@@ -505,6 +539,34 @@ class Retention:
             validator = etag or f"link {pin.info.url}"
         return _Answer(self, Representation(pin.source.id, pin.track_id, total, validator), first)
 
+    def formed(
+        self, pin: Pin, final: Final, response: httpx.Response, framed: bool = False
+    ) -> _Answer | None:
+        """A direct link's answer in final form (``response``: in the output's
+        coordinates) to be kept once it goes to a client: the output's bytes are held, as
+        they are sent - and they are what is put in the library. An output of a size not
+        told is kept as an answer of one is (``capture``): whole, from its start, and only
+        when the add-on's own answer tells its end by its framing (``framed``)."""
+        if response.status_code == 200:
+            first = 0
+        elif response.status_code == 206:
+            spans = response.headers.get("content-range", "").removeprefix("bytes ")
+            begin = spans.split("-", 1)[0]
+            if not begin.isdigit():
+                return None
+            first = int(begin)
+        else:
+            return None
+        validator = final.validator
+        if final.total is None:
+            if response.status_code != 200 or not framed:
+                return None
+            validator = uuid.uuid4().hex  # (this answer alone)
+        elif not 0 < final.total <= self.max_bytes:
+            return None
+        representation = Representation(pin.source.id, pin.track_id, final.total, validator, final)
+        return _Answer(self, representation, first)
+
     def lease(self, entry: _Entry) -> None:
         """The file is read (or written, copied) for someone: never evicted nor removed
         until ``release``."""
@@ -523,7 +585,8 @@ class Retention:
     ) -> tuple[_Entry, int] | None:  # fmt: skip
         """A file held for one of the song's names, of a representation ``same`` accepts,
         whose written bytes cover ``first`` to ``last`` (None: its end): it (leased: the
-        caller releases it, or ``serve`` does) and the last byte."""
+        caller releases it, or ``serve`` does) and the last byte. Its use makes it the most
+        recently used: the last to make room for others."""
         for (key, representation), entry in reversed(self._entries.items()):
             if key not in names or entry.over or not entry.total:
                 continue
@@ -533,6 +596,7 @@ class Retention:
             if same(representation):
                 entry.used = self.clock()
                 self.lease(entry)
+                self._entries.move_to_end((key, representation))
                 return entry, end
         return None
 
@@ -599,7 +663,7 @@ class Retention:
             return
         _, dash, tracks = waiting
         for track in tracks:
-            self._copy(track, served, dash, served.kind)
+            self._copy(track, served, dash, _remux(served))
 
     # --- the songs' files ---------------------------------------------------------------
 
@@ -779,8 +843,15 @@ class Retention:
                 return
             finally:
                 self.release(entry)
-            if not await self._placed(entry.track, path, None, held):
+            # (In final form, its tags written in: put in place as it is - what its plays
+            # were sent. Only a file whose preparation is known to have succeeded.)
+            form = entry.representation.form
+            prepared = form.prepared if form is not None else None
+            handed = Handed(prepared) if prepared is not None else None
+            if not await self._placed(entry.track, path, None, held, handed):
                 failed()
+            elif form is not None and handed is not None and handed.how == "as served":
+                self._exactly(entry.track, form.validator, handed)
 
         if self.spawn is None or self.spawn(copied) is False:
             failed()
@@ -897,11 +968,13 @@ class Retention:
             while len(self._dash) > DASH_WAITING:
                 self._dash.popitem(last=False)
             return
-        self._copy(track, kept, dash, kept.kind if isinstance(kept, Served) else None)
+        self._copy(track, kept, dash, _remux(kept))
 
     def _copy(self, track: Track, kept: Joined | Served, dash: Dash, remux: str | None) -> None:
         """A kept DASH file, copied out of the DASH folder (held meanwhile: never removed
-        under the copy), put in place for ``track``."""
+        under the copy), put in place for ``track`` - as it is when it is a native file (a
+        joined file, or a native file served at once: handed over as prepared when its tags
+        are written in, ``form``), else its audio copied out of today's MP4 (``remux``)."""
         if not self.enabled or self._recent(track.key):
             return
         held = self._hold(kept.size)
@@ -932,13 +1005,23 @@ class Retention:
                     exc.strerror or type(exc).__name__,
                 )
                 return
-            await self._placed(track, path, remux, held)
+            prepared = getattr(kept, "form", None)
+            handed = Handed(prepared) if prepared is not None else None
+            if not await self._placed(track, path, remux, held, handed):
+                return
+            if handed is not None and handed.how == "as served":
+                self._exactly(track, kept.etag, handed)
 
         if self.spawn is None or self.spawn(copied) is False:
             release()
             held()
 
     # --- into the library ---------------------------------------------------------------
+
+    def _exactly(self, track: Track, validator: str, handed: Handed) -> None:
+        """The song's library file is the file its plays were sent, not a byte changed."""
+        if self.exact is not None:
+            self.exact(track, validator)
 
     def _background(
         self, track: Track, path: Path, remux: str | None, held: Callable[[], None]
@@ -952,7 +1035,12 @@ class Retention:
             held()
 
     async def _placed(
-        self, track: Track, path: Path, remux: str | None, held: Callable[[], None]
+        self,
+        track: Track,
+        path: Path,
+        remux: str | None,
+        held: Callable[[], None],
+        prepared: Handed | None = None,
     ) -> bool:
         """The whole file in place of the song's placeholder - a catalog song played before
         it is in the library once it is (``WAIT_SECONDS``); ``path`` goes in any case, and
@@ -965,7 +1053,7 @@ class Retention:
                 if not self.enabled:
                     failure = "keeping streamed songs was switched off"
                     break
-                failure = await self.keep(track, path, remux)
+                failure = await self.keep(track, path, remux, prepared)
                 if failure != NOT_YET:
                     break
                 if track.song_id != track.ref or self.clock() > until:
@@ -988,3 +1076,10 @@ class Retention:
                     await anyio.Path(path).unlink(missing_ok=True)
                 held()
         return False
+
+
+def _remux(kept: Joined | Served) -> str | None:
+    """What a kept DASH file's audio is copied out as before it goes into the library: a
+    file served at once as today's MP4 of its segments (its kind); None for a native file -
+    a joined file, or a native file served at once - which goes in as it is."""
+    return kept.kind if isinstance(kept, Served) and not kept.native else None

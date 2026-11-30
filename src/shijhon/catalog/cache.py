@@ -39,10 +39,16 @@ from shijhon.catalog.model import (
     CatalogTrack,
     parse_item_artist,
 )
+from shijhon.delivery import pacing
 
 log = logging.getLogger(__name__)
 SHOWN_SONGS = 5000  # songs of recent answers remembered for a catalog failure
 SHOWN_WAIT = 2.0  # seconds a remembered song's lookup may take before it is used instead
+
+
+# A cached call shared by its callers at the most urgent one's urgency (``pacing.shared``):
+# a listener asking for what a radio's lookup is fetching never waits at the radio's rank.
+_one = pacing.shared
 
 
 def _noting[T](
@@ -97,23 +103,25 @@ class CachedCatalog:
             index.releases([release])
             self._keep(release.tracks)
 
-        self.search = _noting(alru_cache(maxsize=maxsize, ttl=ttl)(inner.search), searched)
-        self.album = _noting(alru_cache(maxsize=maxsize, ttl=ttl)(inner.album), released)
+        self.search = _noting(_one(alru_cache(maxsize=maxsize, ttl=ttl)(inner.search)), searched)
+        self.album = _noting(_one(alru_cache(maxsize=maxsize, ttl=ttl)(inner.album)), released)
         self._song = _noting(
-            alru_cache(maxsize=maxsize, ttl=ttl)(inner.song), lambda t: index.tracks([t])
+            _one(alru_cache(maxsize=maxsize, ttl=ttl)(inner.song)), lambda t: index.tracks([t])
         )
-        self.songs_by_isrc = alru_cache(maxsize=maxsize, ttl=ttl)(inner.songs_by_isrc)
+        self.songs_by_isrc = _one(alru_cache(maxsize=maxsize, ttl=ttl)(inner.songs_by_isrc))
         self.artist = _noting(
-            alru_cache(maxsize=maxsize, ttl=ttl)(self._artist), lambda a: index.artists([a])
+            _one(alru_cache(maxsize=maxsize, ttl=ttl)(self._artist)), lambda a: index.artists([a])
         )
         self.artist_releases = _noting(
-            alru_cache(maxsize=maxsize, ttl=ttl)(self._artist_releases), index.releases
+            _one(alru_cache(maxsize=maxsize, ttl=ttl)(self._artist_releases)), index.releases
         )
-        self.top_songs = _noting(alru_cache(maxsize=maxsize, ttl=ttl)(self._top_songs), listed)
+        self.top_songs = _noting(
+            _one(alru_cache(maxsize=maxsize, ttl=ttl)(self._top_songs)), listed
+        )
         # Failures are not cached: a later search asks again.
-        self.artists_of = alru_cache(maxsize=maxsize, ttl=ttl)(self._artists_of)
+        self.artists_of = _one(alru_cache(maxsize=maxsize, ttl=ttl)(self._artists_of))
         # Images are larger: fewer are kept (clients' covers are kept on disk).
-        self.artwork = alru_cache(maxsize=64, ttl=ttl)(self._artwork)
+        self.artwork = _one(alru_cache(maxsize=64, ttl=ttl)(self._artwork))
         guard = getattr(inner, "validate_identity", None)
         if guard is not None:
             for name in (
@@ -154,6 +162,11 @@ class CachedCatalog:
         guard = getattr(self.inner, "validate_identity", None)
         if guard is not None:
             await guard()
+
+    async def requests_at_once(self) -> int | None:
+        """The wrapped catalog's own limit on requests at once, when it declares one."""
+        declared = getattr(self.inner, "requests_at_once", None)
+        return await declared() if declared is not None else None
 
     async def fresh_album(self, ident: str) -> CatalogRelease:
         """The album as the catalog answers it now, past the cache, which then keeps

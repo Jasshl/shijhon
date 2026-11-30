@@ -174,6 +174,19 @@ class CollectionRequests:
                 offset += len(rows)
         return list(found.values())
 
+    async def _recordable(self, values: Sequence[tuple[str, str]]) -> list[CatalogTrack] | None:
+        """The recordings the values name that can be recorded (``recordable``), as an
+        action kept to record later records them (``_record_kept``); None: too many. One
+        whose saved metadata cannot be (a catalog ID of another form, no title or length)
+        is never recorded - not a failure to record it again from the ledger."""
+        tracks = await self._tracks(values)
+        if tracks is None:
+            return None
+        kept = [track for track in tracks if recordable(track)]
+        if len(kept) < len(tracks):
+            log.debug("%d recordings cannot be recorded", len(tracks) - len(kept))
+        return kept
+
     def _read_call(self, original: RestCall, ident: str) -> RestCall:
         params = [(k, v) for k, v in original.params if k in CREDENTIAL_PARAMS or k in ("v", "c")]
         params += [("f", "json"), ("id", ident)]
@@ -305,7 +318,7 @@ class CollectionRequests:
             return result
         # Up to 500 recordings are confirmed with the request itself; more are kept to
         # record from the ledger (``drain``), as one accepted action.
-        tracks = await self._tracks(values) if len(values) <= _MAX_TRACKS else None
+        tracks = await self._recordable(values) if len(values) <= _MAX_TRACKS else None
         if tracks == [] or await ctx.caller() is None:
             return result
         principal = self._principal(ctx)
@@ -429,7 +442,7 @@ class CollectionRequests:
         if await ctx.caller() is None or (principal := self._principal(ctx)) is None:
             return result
         values = list(dict.fromkeys((k, v) for k, v in call.params if k in keys))[:MAX_PENDING]
-        tracks = await self._tracks(values) if 0 < len(values) <= _MAX_TRACKS else None
+        tracks = await self._recordable(values) if 0 < len(values) <= _MAX_TRACKS else None
         forwarded = result.call if isinstance(result, Forward) else call
         answer = await self._answer(forwarded, result)
         if answer is None:

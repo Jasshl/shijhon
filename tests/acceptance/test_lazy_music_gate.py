@@ -55,7 +55,7 @@ def world(
         nd,
         tmp_path_factory.mktemp("lazy-music-gate"),
         catalog=replay.catalog(),
-        fill={"enabled": True, "library_pass": "off"},
+        fill={"enabled": True, "pass_start_seconds": 3600},  # (no background check)
     ) as delivery:
         yield World(delivery, replay, foreign, song["id"], song["albumId"])
 

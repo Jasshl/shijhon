@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+# Actions are pinned to full commit hashes, with the release in a comment. To update one,
+# take the commit of its new release tag (git ls-remote https://github.com/<action> <tag>,
+# the "^{}" line for an annotated tag) and change both.
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -16,14 +19,16 @@ jobs:
       matrix:
         python: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: ${{ matrix.python }}
       - name: System tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Cache Navidrome binary and generated audio
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/shijhon
           key: shijhon-test-cache-${{ runner.os }}-navidrome-0.64.2
@@ -32,3 +37,61 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy
       - run: uv run pytest -n auto
+
+  # The image, built natively on both platforms a release publishes, with what it must hold.
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t shijhon:ci .
+      - name: The image runs and lists its packages
+        run: |
+          docker run --rm shijhon:ci version
+          docker run --rm --entrypoint sh shijhon:ci -c '
+            set -eu
+            cd /usr/share/doc/shijhon
+            grep -q "^mutagen==" python-packages.txt
+            grep -q "^ffmpeg[[:space:]]" debian-packages.txt
+            wc -l python-packages.txt debian-packages.txt'
+
+  # A new installation with Docker Compose on Linux, as the quick start makes it: setup.sh
+  # without questions, invented music, then through Shijhon's address a ping, a search that
+  # finds the song and the song's stream.
+  setup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Invented music and an account's password
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          music=$RUNNER_TEMP/music/Smoke Test Artist/Smoke Test Album
+          mkdir -p "$music"
+          ffmpeg -loglevel error -f lavfi -i sine=frequency=440:duration=8 \
+            -metadata title="Invented Smoke Song" -metadata artist="Smoke Test Artist" \
+            -metadata album="Smoke Test Album" -metadata track=1 -c:a flac \
+            "$music/01 Invented Smoke Song.flac"
+          (umask 077 && openssl rand -hex 16 > "$RUNNER_TEMP/password")
+      - name: setup.sh
+        run: |
+          ./setup.sh --no-questions --build --music "$RUNNER_TEMP/music" --user smoke \
+            --password-file "$RUNNER_TEMP/password"
+      - name: Through Shijhon's address
+        run: |
+          python3 tools/smoke.py --url http://127.0.0.1:4533 --user smoke \
+            --password-file "$RUNNER_TEMP/password" --query "Invented Smoke Song"
+      - name: A second run changes nothing and starts again
+        run: ./setup.sh --no-questions
+      - name: Logs
+        if: failure()
+        working-directory: packaging
+        run: docker compose logs --no-color

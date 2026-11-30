@@ -49,6 +49,9 @@ def world(
         user_routings=2,
         budget_seconds=6.0,
         max_wait_seconds=20.0,
+        # (Download-first's turns and allowance: conversions streamed as they arrive have
+        # tests of their own, test_K_streamed_conversion.py.)
+        stream_conversions=0,
     ) as w:
         yield w
 
@@ -376,7 +379,12 @@ def test_a_report_takes_a_lookup_out_of_its_wait_for_a_turn(
     song as playing, it goes on at once, as the song being played; so does one that comes
     just after the report."""
     with delivery_world(
-        navidrome_factory(), tmp_path, warm_ahead_depth=1, user_routings=1, budget_seconds=12.0
+        navidrome_factory(),
+        tmp_path,
+        warm_ahead_depth=1,
+        user_routings=1,
+        budget_seconds=12.0,
+        stream_conversions=0,
     ) as world:
         addon = world.addon("Source")
         world.add_source(addon)
@@ -671,9 +679,9 @@ def test_a_new_link_that_does_not_work_counts_a_stale_one_does_not(
     [stored] = [s for s in world.server.call(registry.stored) if s.name == "Source"]
     song, fakes, audio = world.placeholder_track("k-stale-link", [addon])
     fakes[addon].expire_after = 1  # each link serves one audio request, then answers 410
-    assert world.client().request("stream", {"id": song}).content == audio.read_bytes()
+    assert world.client().request("stream", {"id": song}).content == world.final_form(song, audio)
     seek = world.client().request("stream", {"id": song}, headers={"range": "bytes=100-199"})
-    assert seek.status_code == 206 and seek.content == audio.read_bytes()[100:200]
+    assert seek.status_code == 206 and seek.content == world.final_form(song, audio)[100:200]
     stats = registry.stats(stored.id)
     assert stats is not None and stats.failures == 0 and stats.failures_since_success == 0
     fresh, other, _ = world.placeholder_track("k-fresh-410", [addon])

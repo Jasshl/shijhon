@@ -56,9 +56,7 @@ def world(
         browser = Browser(w.server.base_url)
         assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
         assert (
-            browser.submit(
-                "playlists", {"password": ADMIN_PASSWORD, "backend": "none"}, "playlists/connection"
-            ).status_code
+            browser.submit("playlists", {"backend": "none"}, "playlists/connection").status_code
             == 303
         )
         yield w, browser
@@ -147,7 +145,7 @@ def test_an_entry_only_an_add_on_s_catalog_has_is_published_and_plays_from_it(
         played = client.request("stream", {"id": added["id"]})
     finally:
         client.close()
-    assert played.status_code == 200 and played.content == audio.read_bytes()
+    assert played.status_code == 200 and played.content == w.final_form(added["id"], audio)
     assert [r["key"] for r in fake.requests("stream")] == ["lib:t1202"]
     assert fake.requests("resolve-isrc") == []
 

@@ -11,7 +11,7 @@ import anyio
 import pytest
 
 from shijhon.catalog.base import CatalogError, SearchResults
-from shijhon.catalog.editions import LibraryAlbum, dedupe_editions, merge_twins
+from shijhon.catalog.editions import LibraryAlbum, dedupe_editions, held_by_library, merge_twins
 from shijhon.catalog.model import (
     CatalogArtist,
     CatalogRef,
@@ -27,6 +27,8 @@ from shijhon.views.additions import (
     _same_song,
     _term,
     _wanted,
+    as_library,
+    excluding,
     library_album,
 )
 
@@ -343,3 +345,93 @@ def test_search_counts_use_navidrome_defaults_for_unreadable_numbers(value: str)
         "artist": 20,
         "album": 20,
     }
+
+
+def test_an_album_not_completed_by_choice_excludes_every_edition_of_its_name() -> None:
+    """Apps never show two albums of one name: every catalog release of the name and artist
+    of an album an administrator chose not to complete goes before edition rules apply -
+    several of one year with other sizes, clean and explicit ones - while another name, or
+    another artist's album of that name, stays."""
+    standard = release("a", "Harbor Lights", "2010-01-01", 9)
+    shorter = release("b", "Harbor Lights", "2010-01-01", 5)
+    clean = dataclasses.replace(release("c", "Harbor Lights", "2010-01-01", 9), clean=True)
+    deluxe = release("d", "Harbor Lights (Deluxe Edition)", "2010-01-01", 30)
+    other = dataclasses.replace(release("e", "Harbor Lights", "2010-01-01", 9), artist="Ida Noor")
+    found = [standard, shorter, clean, deluxe, other]
+    left = LibraryAlbum("harbor  lights", "Mara Vance feat. Oli Brandt", 2010)
+    assert excluding(found, [left]) == [deluxe, other]
+    # An owned clean edition (Navidrome names it "... (Clean)") excludes the same releases.
+    assert excluding(found, [LibraryAlbum("Harbor Lights (Clean)", "Mara Vance")]) == [
+        deluxe,
+        other,
+    ]
+    assert excluding(found, []) == found
+    # Without the exclusion, the edition rules would keep the shorter edition's card.
+    kept = dedupe_editions(found[:3], [LibraryAlbum("Harbor Lights", "Mara Vance", 2010)])
+    assert kept
+
+
+def test_the_releases_held_by_library_albums_are_those_of_their_cards() -> None:
+    """``held_by_library``: the releases ``dedupe_editions`` leaves out for a library album -
+    its card's editions, not the cards of other years or another album, nor a card left out
+    for another edition of the catalog's own."""
+    first = release("a", "Harbor Lights", "2010-01-01", 9)
+    clean = dataclasses.replace(release("b", "Harbor Lights", "2010-01-01", 9), clean=True)
+    later = release("c", "Harbor Lights", "2024-01-01", 12)
+    other = release("d", "Night Tides", "2010-01-01", 10)
+    found = [first, clean, later, other]
+    owned = LibraryAlbum("Harbor Lights", "Mara Vance", 2010)
+    assert held_by_library(found, [owned]) == [first, clean]
+    assert cards(found, owned) == ["c", "d"]
+    # The release an album is shown complete from holds its own card too.
+    assert held_by_library(found, [owned, as_library(later)]) == [first, clean, later]
+    assert held_by_library(found, []) == []
+    # Clean editions on cards of their own ("both"): only a clean library album holds one.
+    assert held_by_library(found, [owned], twins=Twins.BOTH) == [first]
+
+
+@pytest.mark.anyio
+async def test_a_song_s_album_hidden_beside_an_owned_album_takes_the_song_along() -> None:
+    """A search's catalog songs whose album an owned album of the answer hides go - the
+    album known from the search's albums or only from what the song says of it (a song-only
+    search) -, but the songs of the release the album is shown complete from (its own
+    missing songs), songs linked to a library song and songs of other albums stay."""
+    owned = LibraryAlbum("Harbor Lights", "Mara Vance", 2010)
+
+    def track(ident: str, album: str, title: str, date: str) -> CatalogTrack:
+        return CatalogTrack(
+            CatalogRef("demo", ident), f"Song {ident}", "Mara Vance", 200_000,
+            album=CatalogRef("demo", album), album_title=title, release_date=date,
+        )  # fmt: skip
+
+    old = track("1", "a", "Harbor Lights", "2010-01-01")  # the edition of the owned year
+    new = track("2", "c", "Harbor Lights", "2024-01-01")  # the release it is completed from
+    linked = track("3", "a", "Harbor Lights", "2010-01-01")
+    elsewhere = track("4", "d", "Night Tides", "2010-01-01")
+    views = additions(Stub())
+    states: dict[str, str] = {"o1": "demo:c"}
+
+    async def completing(albums: Any, refs: Any) -> dict[str, str]:
+        albums, refs = set(albums), set(refs)
+        return {a: r for a, r in states.items() if a in albums or r in refs}
+
+    async def links(refs: list[str]) -> dict[str, tuple[str, ...]]:
+        return {"demo:3": ("n3",)} if "demo:3" in refs else {}
+
+    views.completing = completing
+    views._linked = links  # type: ignore[method-assign]
+    songs = [old, new, linked, elsewhere]
+    for albums in ((), (release("a", "Harbor Lights", "2010-01-01", 9),)):
+        found = SearchResults(albums=albums, songs=tuple(songs))
+        hidden = await views._hidden_albums(found, [("o1", owned)], set())
+        assert hidden == {"demo:a"}
+        kept = await views._missing_songs(songs, [], hidden_albums=hidden)
+        assert [t.ref.id for t in kept] == ["2", "4"]
+    # Not completed by choice: every album of its name goes, and its songs with it.
+    states.clear()
+    found = SearchResults(songs=tuple(songs))
+    hidden = await views._hidden_albums(found, [("o1", owned)], {"o1"})
+    assert hidden == {"demo:a", "demo:c"}
+    # Neither: nothing goes, and nothing is asked without owned albums.
+    assert await views._hidden_albums(found, [("o1", owned)], set()) == set()
+    assert await views._hidden_albums(found, [], set()) == set()

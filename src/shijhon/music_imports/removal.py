@@ -14,9 +14,11 @@ import anyio
 
 from shijhon.collection.contracts import CollectionError
 from shijhon.collection.origins import sync_link_credit
+from shijhon.locks import fenced
+from shijhon.music_imports.intake import _RELEASE_UNPLACED, _key
 from shijhon.music_imports.model import ImportError, NativeFile
 from shijhon.music_imports.removal_storage import quarantine, restore, same_file, verified
-from shijhon.music_imports.service import _RELEASE_UNPLACED, MusicImports, _key
+from shijhon.music_imports.service import MusicImports
 from shijhon.navidrome.usage import Usage, UsageSource, _albums, _artists, current
 
 BATCH = 100
@@ -99,7 +101,7 @@ class ImportRemovals:
 
     async def _authorize(self, owner: str, job_id: str, *, include_used: bool = False) -> None:
         job = await self._job(owner, job_id)
-        if job["state"] not in ("done", "cancelled"):
+        if job["state"] not in ("done", "canceled"):
             raise ImportError("active", "Stop this import before reviewing its removal.")
         if include_used and not await self.administrator(owner):
             raise ImportError("access", "An administrator must approve removing music in use.")
@@ -213,7 +215,7 @@ class ImportRemovals:
         await self._job(actor, job_id)
         async with self.store.transaction() as conn:
             await conn.execute(
-                "UPDATE music_import_jobs SET state='cancelled',error=''"
+                "UPDATE music_import_jobs SET state='canceled',error=''"
                 " WHERE id=? AND state<>'done'",
                 [job_id],
             )
@@ -946,10 +948,13 @@ class ImportRemovals:
                         item["job_id"],
                         include_used=bool(item["include_used"]) and item["state"] != "restoring",
                     )
-                    if item["state"] == "reviewing":
-                        await self._review(item)
-                    else:
-                        await self._batch(item)
+                    # Files removed or put back, scans and records span both databases:
+                    # never while a backup notes the stores (``locks.Pause``).
+                    async with fenced(self.imports.fence):
+                        if item["state"] == "reviewing":
+                            await self._review(item)
+                        else:
+                            await self._batch(item)
                 except Exception as exc:
                     message = (
                         str(exc)

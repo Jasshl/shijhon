@@ -2,23 +2,29 @@
 
 ## The image
 
+Each release's image is `ghcr.io/jasshl/shijhon:<version>`, for `linux/amd64` and
+`linux/arm64`; `latest` is the newest release that is not a pre-release. To build one from
+a checkout:
+
 ```sh
 docker build -t shijhon .                                     # this machine's platform
 docker buildx build --platform linux/amd64 --load -t shijhon:amd64 .   # for another one
 ```
 
 The image runs as a non-root user, needs no capabilities and works with a read-only root
-filesystem and a temporary `/tmp`. The Compose file builds it with the Compose project's
-name, as `shijhon:local` by default, or `<name>:local` with another `COMPOSE_PROJECT_NAME`,
-so that each installation on a machine has its own image. A one-shot `data-owner` service
-gives new volumes to the user the containers run as at each start.
+filesystem and a temporary `/tmp`. The Compose file pulls the published image of its
+release. With `compose.build.yaml` ([building the image](../deployment.md#shijhons-image))
+it builds one with the Compose project's name instead, as `shijhon:local` by default, or
+`<name>:local` with another `COMPOSE_PROJECT_NAME`, so that each installation on a machine
+has its own. A one-shot `data-owner` service gives new volumes to the user the containers
+run as at each start.
 
 ## Catalog adapters in detail
 
 The `.env` line is the build argument `ADAPTERS`: requirement specifiers separated by
 spaces, each the URL of a source archive or a wheel, or a package's name on the Python
 package index (`name==1.2`). A folder of wheels, with Compose, goes in the `shijhon`
-service's build:
+service's build, in `packaging/compose.build.yaml`:
 
 ```yaml
     build:
@@ -98,7 +104,9 @@ Cleanup page says why.
 Instead of the `usage-export` service (not both for one file), a timer on the host can run
 one export a minute. Here the data is in folders (`NAVIDROME_DATA=/srv/data/navidrome`,
 `USAGE_EXPORT_DATA=/srv/data/usage`), the containers run as 1000:1000 (your `PUID:PGID`)
-and the image is `shijhon:local` (`<name>:local` with another `COMPOSE_PROJECT_NAME`):
+and the image is the release's, here `ghcr.io/jasshl/shijhon:<version>` (one built with
+`compose.build.yaml` is `shijhon:local`, or `<name>:local` with another
+`COMPOSE_PROJECT_NAME`):
 
 ```ini
 # /etc/systemd/system/shijhon-usage-export.service
@@ -106,7 +114,7 @@ and the image is `shijhon:local` (`<name>:local` with another `COMPOSE_PROJECT_N
 Type=oneshot
 ExecStart=/usr/bin/docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
     --user 1000:1000 -v /srv/data/navidrome:/navidrome-data:ro -v /srv/data/usage:/usage \
-    shijhon:local usage-export --navidrome-db /navidrome-data/navidrome.db \
+    ghcr.io/jasshl/shijhon:<version> usage-export --navidrome-db /navidrome-data/navidrome.db \
     --out /usage/usage.sqlite3
 
 # /etc/systemd/system/shijhon-usage-export.timer
@@ -172,7 +180,7 @@ folder's line out of `.env`, then, also in `packaging/`, copy the folder into th
 and give it to your `PUID:PGID` (on macOS usually `501:20`, which `.env` has). The volume
 is named for the Compose project, `shijhon_navidrome-data` by default; `docker volume ls`
 lists them. `docker compose up --no-start` creates the volumes and containers without
-starting them (and builds the image if there is none yet). For Navidrome's data:
+starting them (and pulls or builds the image if there is none yet). For Navidrome's data:
 
 ```sh
 docker compose up --no-start &&
@@ -233,31 +241,46 @@ it in a moment even on a large library. Older versions refuse this schema, so go
 means the coordinated recovery below. `collection-queries/` beside the database is a cache:
 its old lists are replaced as they are used.
 
-This release's database is at schema 45. Up to schema 31, playlists, collections, music
+This release's database is at schema 47. Up to schema 31, playlists, collections, music
 imports and agent access add tables, discovery mixes remember their creation requests,
 agents' playlist requests keep the permissions they were made with, discarded import
 uploads are deleted through recorded steps, placeholders and track links gain release
 indexes, and cached album matches gain a matching revision and an owned-metadata
 fingerprint, so existing negative matches are checked again when an album is next
-considered by a view or the library pass. Schema 32 stores each add-on's fixed key, so
-that renaming an add-on keeps its catalog. Schema 33 is described above. Schemas 34 and
-35 turn the add-ons' earlier routing settings into the add-on plan, with its steps and step times.
-Schema 36 records the artist pictures Shijhon sets, schema 37 the artist lists it
-finds and writes, with what undoes them, schema 38 which agent started a discovery mix
-or a playlist import, so that revoking the agent stops that work. Schemas 39 to 45 add
-the states that notifications report, the artists and releases of the accounts that follow
-new releases, when each added release's track list was last read, the additions a daily
-cap counts, the albums filled from another release with the song IDs of the release they
-had, the albums agents were asked to add, and the record of an upgrade that went on
-without its snapshot. The first start's
-snapshot keeps Shijhon's database from before the upgrade. Keep a backup of Navidrome's
-database from the same time and, with music imports enabled, the complete imports
-directory, including private retained originals. Older application versions refuse the
-newer schema; rollback requires coordinated recovery and review of activity since the
-backup ([restoring a backup](advanced-deployment.md#restoring-a-backup)). To
-undo an import's removal, use its **Restore** instead. A pre-upgrade backup is a rollback
-option only before newer library, playlist, import or history activity; after that,
-reconcile the current data instead of restoring an older snapshot over it.
+considered by a view or the background check. Schema 32 stores each add-on's fixed key,
+so that renaming an add-on keeps its catalog. Schema 33 is described above. Schemas 34
+and 35 turn the add-ons' earlier routing settings into the add-on plan, with its steps
+and step times. Schema 36 records the artist pictures Shijhon sets, schema 37 the artist
+lists it finds and writes, with what undoes them, schema 38 which agent started a
+discovery mix or a playlist import, so that revoking the agent stops that work. Schemas
+39 to 45 add the states that notifications report, the artists and releases of the
+accounts that follow new releases, when each added release's track list was last read,
+the additions a daily cap counts, the albums completed from another release with the song
+IDs of the release they had, the albums agents were asked to add, and the record of an
+upgrade that went on without its snapshot. Schema 46 spells the stored states of a
+canceled audio preparation or music import in American English (`canceling`, `canceled`).
+Schema 47 converts the album matches to completing albums when they are used: an album a
+dry run planned to fill is shown complete, review reasons that need nobody's decision are
+sorted into picks (matched again), albums not completed, complete albums and matches
+tried again by themselves, albums kept as they are become albums an administrator chose
+not to complete, track lists a dry run found changes in are read again, and the values
+the dashboard saved for the removed `[fill]` settings are deleted. Library files are not
+touched by the conversion itself: songs written ahead of use that nobody used stay, and the
+cleanup takes them out when it is on. Shijhon writes after the start, though, also with
+nobody using it: the background check's first runs read track lists again and apply what
+earlier dry runs only counted, and an edition change an earlier version left unfinished is
+finished. The first start's snapshot keeps Shijhon's database from before the upgrade only
+when it could be written (above: a start goes on without one, and `upgrade_snapshots =
+false` takes none), so make the recovery points yourself before the upgrade: with Shijhon
+and Navidrome stopped, a backup set (`shijhon backup`: Shijhon's database, Navidrome's
+database and the placeholder folder from the same moment) - and, with music imports enabled, the complete imports
+directory, including private retained originals. A rollback then restores all of them together, which
+also undoes what Shijhon wrote after the start. Older application versions refuse the newer
+schema; rollback requires that coordinated recovery and review of activity since the
+backup ([restoring a snapshot](advanced-deployment.md#restoring-a-snapshot)). To undo an import's removal, use its
+**Restore** instead. A pre-upgrade backup is a rollback option only before newer library,
+playlist, import or history activity; after that, reconcile the current data instead of
+restoring an older snapshot over it.
 
 On first start, import jobs are rebound using their verified library and imports root,
 including jobs blocked by earlier limit or local mount-path changes. Frozen reviews
@@ -280,21 +303,109 @@ Upgrading from 0.1.0b1: apps show each account's **All**
 
 The overview is in [the deployment guide](../deployment.md#backups).
 
-`shijhon backup` copies the database with SQLite's online backup, so that the copy is
-consistent even while Shijhon writes, and checks it with SQLite's integrity check. Run the
-command as the user Shijhon runs as (in the container it is). That user must be able to
-write to the database's folder, also when the backup goes elsewhere: SQLite makes the files
-it needs to read a database in WAL mode consistently beside the database. The command
-refuses to run as root on a database another user owns.
+**Who does what.** The backup job (`shijhon backup`) is a process of its own: the `backup`
+container in Compose, the `shijhon-backup` unit on NixOS. It reads Shijhon's state,
+Navidrome's data and the placeholder folder, read-only, and writes only its backups folder.
+Shijhon's service never reads Navidrome's database or a set. It listens on `backup.sock` in
+its state folder (its user and group), where it offers two things: a pause of its library
+writes, and a place for the job's outcome (whether it worked, when, the set's name, size and
+manifest checksum, how long writes were paused, a message without secrets), which it keeps
+in `last-backup.json` for the Diagnostics page.
 
-## Restoring a backup
+**Why a set agrees with itself.** Every write that changes the placeholder folder together
+with Shijhon's records and Navidrome's - an album added or taken out, a song's audio put in
+place or taken back, a placeholder's tags corrected, the sweep of covers left aside, an
+import placed and published, removed again or given better audio (and their recovery), a
+playlist published to Navidrome (also an imported one: its intent, the playlist and its
+identity together), an artist's picture uploaded or removed with its record, an artist
+list written into a file or taken back, the startup's repairs - runs inside one pause
+(`locks.Pause`). Playing audio that is already in place is not a write and never waits for
+it. The job copies the folder's files first, while everything runs, and catches up with
+them once more. Then it asks for the pause: Shijhon waits until none of those writes is
+under way (new ones start meanwhile as usual, so the pause never queues work behind a long
+write; after 60 s the job is told no, and tries again later), then holds new ones back and
+names the pause. While they are held the job looks at the whole folder again - a file new
+or no longer as it was when copied (its size, modification time, inode and change time)
+is copied again, one that is gone is dropped - and opens Shijhon's database and
+Navidrome's in read transactions, which hold each at that moment. An observer connection
+on Shijhon's database must show that nothing was committed to it from before its pin until
+Navidrome's pin was in place, on the very file pinned (the same device and inode before
+and after); a database nobody has open (Shijhon stopped, read without locks) counts only
+when it stays exactly so - no WAL or journal appearing, the same file, size and time.
+Anything else, an observer that cannot read included, makes the attempt not count; after
+three attempts the backup fails and says why. Then the job
+tells Shijhon to go on, and counts the set only when the same pause answers: one that ran
+out (after 30 s), a dropped connection, or a Shijhon or listener that started again
+meanwhile all make the attempt not count. Both databases are copied afterwards with
+SQLite's online backup from their read transactions, so each is as it was at the set's
+moment, and checked with SQLite's integrity check. With Shijhon stopped, the job holds
+Shijhon's writer lock for the moment instead. A state folder without the lock file (one
+restored from a set has none) is refused, since a Shijhon starting meanwhile would make a
+new one and not see the job: start Shijhon once, or create the empty file as Shijhon's
+user. A Shijhon that runs but does not answer on its channel gets no set.
 
-A snapshot taken before an upgrade and a backup made with `shijhon backup` are restored the
-same way. A snapshot belongs to the version before the upgrade. A backup belongs to the
-version its `README.txt` names; a later version migrates it again, after a new snapshot
-when one can be written ([upgrades](../deployment.md#upgrades)).
-Neither holds Navidrome's database, the placeholder folder or the imports directory, so
-restore those from the same time too, when they changed since.
+**What is not paused.** Navidrome's own scans (its schedule, or a scan you start) do not
+wait; they keep the IDs of files that did not change, and what they change is checked below.
+Commands that change only Shijhon's database (`shijhon saved --clear`, `shijhon carry-over`)
+do not wait either; they touch neither the library nor Navidrome. Ordinary database writes
+that do not change the library (a play's last-used time, settings, sessions) go on during
+the pause. The placeholder folder is Shijhon's alone: another program changing files there is
+not held by the pause, and a set made meanwhile may hold its change or not.
+
+**When a set counts.** Before a set gets its name, it is checked as a practice restore
+checks it: every file against the manifest, and each recorded placeholder against its file
+(the recorded catalog track's markers, silent or delivered) and against Navidrome's
+database (its song ID at its path, present, in the library Shijhon serves), with no
+unrecorded audio file or song in the placeholder folder. Files without a row that
+Shijhon's next start takes out again - those of new placeholders a stop left half written,
+or of a release being added back from its record - are recorded in the manifest and the set
+still counts, as are favorites of songs Navidrome's database no longer has (its own
+leftovers, counted). Anything else - also a recorded song whose file is missing or wrong,
+whatever a start might do about it - means the moment did not hold or the folder is not
+whole: the set is made again (twice at most), then the job fails with what disagreed. A
+database the job cannot read (another Navidrome version's schema) is a failure, said as
+such. Only a set that counts
+moves the schedule's clock, and older automatic sets are removed only after a new one is in
+place. Sets made by hand are never removed by the job.
+
+**Reusing the set before.** A placeholder file with the size and modification time of its
+copy in the newest set is linked from there only after both are read and their checksums
+agree; on any doubt it is copied again from the source. Linked files are one file on the
+disk: damage to it is damage to every set that shares it. Keep copies on another device.
+
+**Space and places.** Before anything is copied, the job adds up what the set needs - both
+databases and the placeholder files not shared with the newest set - and does not begin
+when the backups folder has less free space, plus 256 MB to spare; before each further copy
+it asks again, so a link that cannot be made never eats into that margin. The backups folder
+must be outside Shijhon's state, Navidrome's data and the music folder: the job refuses one
+that overlaps them.
+
+**A stop.** A backup that fails or is stopped leaves no folder under a set's name, and
+nothing of the installation is changed: it only reads. What it leaves under a temporary
+name (`.shijhon-backup-...partial`) is removed by the next backup. Everything the job writes
+is readable by its account only from the moment it is made.
+
+**The practice restore** installs a set in a scratch folder exactly as the restore steps
+do, opens and migrates Shijhon's database there, makes the checks above on the installed
+copies, and starts a throwaway Navidrome on them, tied to the practice: it ends with it,
+also when the practice is killed outright. Its libraries point into the scratch copy (the
+set's at the scratch music folder, any other at an empty folder), never at the original
+music. It runs on Linux only: there it trusts a reverse proxy's user header from its own
+Unix socket alone, so the practice asks as each account without a password: a favorite as its owner, a
+playlist as its owner with its songs in order, a placeholder's audio as an administrator.
+Your own songs are checked by their metadata only, since your music is not in a set. When
+the installation encrypts Navidrome's passwords with its own key
+(`ND_PASSWORDENCRYPTIONKEY`), give the practice the same variable.
+
+## Restoring a snapshot
+
+A snapshot taken before an upgrade holds Shijhon's database alone, as did backups made by
+Shijhon 0.10 and earlier (a folder without `manifest.json`); both are restored by hand, this way.
+A backup set is restored with the steps in [restoring](../deployment.md#restoring). A
+snapshot belongs to the version before the upgrade; a later version migrates it again, after
+a new snapshot when one can be written ([upgrades](../deployment.md#upgrades)). It holds
+neither Navidrome's database, the placeholder folder nor the imports directory, so restore
+those from the same time too, when they changed since.
 
 Do every step before you start anything again:
 
@@ -337,8 +448,9 @@ Do every step before you start anything again:
    written to files or undone since then count too: restore the music folder, or Shijhon
    can no longer undo the changes it made to those files.
 
-4. Start again. To go back to an earlier version, check out its tag and build it
-   (`docker compose up -d --build`); otherwise `docker compose start`.
+4. Start again. To go back to an earlier version, check out its tag and start it
+   (`docker compose up -d`, which pulls its image, or `docker compose up -d --build` when
+   the image is built here); otherwise `docker compose start`.
 
 Restore an older backup or snapshot only if nothing was played, added, imported or
 published since it was taken; otherwise later work is lost or no longer matches the files.
@@ -358,23 +470,6 @@ If it fails, start nothing: an unreadable archive leaves the volume as it was, a
 while unpacking leaves part of it. Into an installation with another `PUID:PGID`, add
 `&& chown -R <PUID>:<PGID> /data` at the end of the quoted command, with the two numbers
 from `.env`.
-
-## Undoing automatic fills
-
-`shijhon fills-undo` lists the automatic fills the fill policy would not make now; with
-`--apply` it undoes those nobody ever used, by the cleanup's rules. It writes into the
-library, so it works only with Shijhon stopped. From `packaging/`:
-
-```sh
-docker compose run --rm shijhon --config /config/shijhon.toml fills-undo   # the list, and its digest
-docker compose stop shijhon
-docker compose run --rm shijhon --config /config/shijhon.toml fills-undo --apply --expect <the digest>
-docker compose start shijhon
-```
-
-Keep the `usage-export` service running meanwhile. After a stop that was not clean, start
-Shijhon once first: the command runs no startup repairs, and refuses until they are done.
-An undone fill's old IDs still play, and a use of one fills the album again.
 
 ## Hiding placeholders from other programs
 

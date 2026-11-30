@@ -821,7 +821,7 @@ def test_status_hides_library_outcomes_from_a_requester_without_library_permissi
 def test_a_track_the_library_refuses_for_its_album_is_left_out_at_publication(
     tmp_path: Path,
 ) -> None:
-    """An owned album with a settled Library decision refuses a catalog song: that
+    """An owned album that is not completed refuses a catalog song: that
     track is left out and reported, and the others publish."""
     from contextlib import nullcontext
 
@@ -886,8 +886,8 @@ def test_a_track_the_library_refuses_for_its_album_is_left_out_at_publication(
 
             async def call(connection: Any, method: str, params: Any = ()) -> Any:
                 if method == "getSong" and dict(params)["id"] == "n3":
-                    grey = by_title["Grey Tide"].model_copy(update={"id": "n3", "release": ""})
-                    return {"song": grey.model_dump()}
+                    tide = by_title["Grey Tide"].model_copy(update={"id": "n3", "release": ""})
+                    return {"song": tide.model_dump()}
                 return await original(connection, method, params)
 
             service.client.call = call  # type: ignore[method-assign]
@@ -907,7 +907,8 @@ def test_a_track_the_library_refuses_for_its_album_is_left_out_at_publication(
             assert asked == [{refused_id, other_id}, {other_id}]
             first = status["tracks"][0]
             assert first["outcome"] == "unresolved" and first["reason"] == "library_refused"
-            assert "settled Library decision" in first["detail"] and "song" not in first
+            assert "album that is not completed" in first["detail"] and "song" not in first
+            assert "Library" not in first["detail"]  # (never sending anyone to that page)
             assert status["resolution"] == {
                 "requested": 3,
                 "library": 1,
@@ -953,7 +954,7 @@ def test_a_refused_track_still_fails_the_selection_when_nothing_else_would_stay(
                 id=refused_id, artist=ARTIST, title="Night Bloom", duration=200, release="demo:al1"
             )
             left: dict[str, str] = {}
-            with pytest.raises(PlaylistError, match="settled Library decision"):
+            with pytest.raises(PlaylistError, match="album that is not completed"):
                 await service.check_tracks(connected(), [only], {}, leave_out=left)
             assert left == {}
 

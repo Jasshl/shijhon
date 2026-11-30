@@ -77,7 +77,7 @@ ALPHA_STEPS = [1.0, 2.0, 3.0, 5.0, 10.0]  # config.py: CLAP_SAE_ALPHA_STEPS
 class FakeSong:
     """A song AudioMuse-AI analyzed. ``ids``: its ID on each media server (by server name)
     - Navidrome's, for the server that is Shijhon's. ``vector``: where it lies, to rank
-    neighbours by distance."""
+    neighbors by distance."""
 
     ids: dict[str, str]
     title: str = "Song"
@@ -368,11 +368,11 @@ class FakeAudioMuse:
             if not seeds:
                 return JSONResponse({"results": [], "filtered_out": []})
             away = [s for s in (self._provider(str(i["id"]), server) for i in sub) if s]
-            centre = _centroid([s.vector for s in seeds])
+            center = _centroid([s.vector for s in seeds])
             avoid = _centroid([s.vector for s in away]) if away else None
             skip = {s.canonical for s in seeds + away}
             kept, filtered = [], []
-            for song, distance in self._nearest(centre, server, skip=skip):
+            for song, distance in self._nearest(center, server, skip=skip):
                 near = avoid is not None and self._distance(song.vector, avoid) < 0.2
                 (filtered if near else kept).append((song, distance))
             if float(data.get("temperature", 1.0)) > 0:
@@ -384,7 +384,7 @@ class FakeAudioMuse:
                     "filtered_out": [self._row(s, server) for s, _ in filtered],
                     "add_points": [],
                     "sub_points": [],
-                    "centroid_2d": list(centre),
+                    "centroid_2d": list(center),
                     "ignored_anchors": [],
                 }
             )

@@ -76,7 +76,7 @@ def test_first_source_that_can_deliver_now_is_used(
     song, fakes, audio = world.placeholder_track("r-ready", list(sources.values()))
     fakes[sources["a"]].ready = False
     fakes[sources["b"]].ready = True
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert sources["b"].requests("audio")
     assert not sources["b"].requests("resolve-isrc")  # the check's ID was used
     for name in ("a", "unknown", "reliable"):
@@ -93,7 +93,7 @@ def test_a_check_s_id_that_is_refused_is_looked_up_and_asked_for_again(
     fakes[sources["a"]].ready = False
     fakes[sources["b"]].ready = True
     fakes[sources["b"]].gone_streams = 1
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert len(sources["b"].requests("stream")) == 2 and sources["b"].requests("audio")
     assert len(sources["b"].requests("resolve-isrc")) == 1
     for name in ("a", "unknown", "reliable"):
@@ -106,7 +106,7 @@ def test_nobody_ready_leaves_those_that_said_no_last(
     song, fakes, audio = world.placeholder_track("r-none", list(sources.values()))
     fakes[sources["a"]].ready = False
     fakes[sources["b"]].ready = False
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     # The first in the plan that did not say no: the one that cannot tell.
     assert sources["unknown"].requests("audio")
     for name in ("a", "b", "reliable"):
@@ -125,7 +125,7 @@ def test_sources_that_cannot_tell_are_fallbacks(
         "r-fallback", [sources["unknown"], sources["reliable"]]
     )
     fakes[sources["reliable"]].available = False  # the reliable source does not have it
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert sources["unknown"].requests("audio")
 
 
@@ -137,7 +137,7 @@ def test_a_slow_check_does_not_hold_up_playback(
     fakes[sources["a"]].availability_delay = 3.0  # longer than the 1 s check timeout
     fakes[sources["b"]].ready = False
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert time.monotonic() - started < 2.5
     # Its check did not answer in time: it keeps its place in the plan (the first).
     assert sources["a"].requests("audio")

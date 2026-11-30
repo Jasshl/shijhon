@@ -10,11 +10,17 @@ from starlette.routing import Route
 
 from shijhon.dashboard.auth import Session
 from shijhon.downloads import Preparation
-from shijhon.downloads.model import ConnectionRequired, PreparationError
+from shijhon.downloads.model import ConnectionRequired, PreparationError, SignInRequired
 from shijhon.playlists.model import PlaylistError
 
 if TYPE_CHECKING:
     from shijhon.dashboard.app import Dashboard
+
+# A disconnect refused while songs are being prepared (``Pages.disconnect``).
+DISCONNECT_REFUSED = (
+    "Downloads stay connected while songs are being prepared. Cancel preparation, wait for"
+    " the current songs to finish, then disconnect."
+)
 
 
 class Pages:
@@ -31,72 +37,139 @@ class Pages:
     def routes(self) -> list[Route]:
         page = self.dashboard._personal_page
         return [
-            Route("/downloads", page(self.index), methods=["GET"]),
+            Route("/downloads", page(self.index, unverified=self.outage), methods=["GET"]),
             Route("/downloads/connection", page(self.connect), methods=["POST"]),
-            Route("/downloads/disconnect", page(self.disconnect), methods=["POST"]),
+            # A disconnect only takes access away: the session is enough (``disconnect``).
+            Route("/downloads/disconnect", page(self.disconnect, verify=False), methods=["POST"]),
             Route("/downloads/prepare", page(self.prepare), methods=["POST"]),
             Route("/downloads/{batch}/action", page(self.action), methods=["POST"]),
         ]
 
-    async def render(self, session: Session, error: str = "") -> Response:
-        connected, playlists, batches = False, [], []
+    async def render(
+        self,
+        session: Session,
+        error: str = "",
+        *,
+        sign_in_again: bool = False,
+        live: bool = False,
+    ) -> Response:
+        """The page, read only: a page load, also after a refused form, saves nothing and
+        changes no preparation. A saved sign-in Downloads may take up is used to show the
+        playlists, and saved at the next **Prepare**, **Resume** or **Retry**. Each of them
+        takes up the saved sign-in only while the session is still signed in
+        (``Dashboard.still_signed_in``). ``live``: only the progress is read again
+        (``progress.js``), so the playlists are not asked of Navidrome; whether Downloads
+        hold a copy of the sign-in says whether the account is connected."""
+        connected, disconnected, copy, busy = False, False, False, False
+        playlists: list[dict[str, object]] = []
+        batches: list[dict[str, object]] = []
         try:
             service = self.service
             batches = await service.repo.batches(session.user_id)
-            playlists = await service.playlists_for(session.user_id, session.username)
-            connected = True
+            copy = await service.has_copy(session.user_id)
+            busy = service.busy(session.user_id)
+            if live:
+                connected = copy
+            else:
+                playlists = await service.playlists_for(
+                    session.user_id,
+                    session.username,
+                    guard=self.dashboard.still_signed_in(session),
+                )
+                connected = True
         except ConnectionRequired:
-            pass
+            disconnected = True
         except (PreparationError, PlaylistError) as exc:
             if not error:
                 error = (
                     str(exc)
                     if isinstance(exc, PreparationError)
-                    else "Your authorization could not be verified."
+                    else "Navidrome could not check your saved sign-in. Try again in a moment."
                 )
+                sign_in_again = isinstance(exc, SignInRequired)
         return await self.dashboard._render(
             "downloads.html",
             session=session,
             current="downloads",
             error=error,
+            sign_in_again=sign_in_again,
             connected=connected,
+            disconnected=disconnected,
+            copy=copy,
+            busy=busy,
             playlists=playlists,
             batches=batches,
         )
 
     async def index(self, request: Request, session: Session) -> Response:
-        return await self.render(session)
+        refused = request.query_params.get("disconnect") == "refused"
+        return await self.render(
+            session,
+            DISCONNECT_REFUSED if refused else "",
+            live=request.query_params.get("part") == "progress",
+        )
+
+    async def outage(self, request: Request, session: Session) -> Response:
+        """The page while Navidrome can't confirm the account (``unverified``): it says so
+        and, when Downloads hold a copy of the sign-in, offers to disconnect them with the
+        signed-in session alone (``disconnect``). Nothing else of the account is shown: no
+        playlists and no preparation."""
+        copy = False
+        busy = False
+        try:
+            service = self.service
+            copy = await service.has_copy(session.user_id)
+            busy = service.busy(session.user_id)
+        except PreparationError:  # (starting)
+            pass
+        return await self.dashboard._render(
+            "unverified.html",
+            session=None,
+            status_code=503,
+            title="Account access can't be checked",
+            disconnect_csrf=session.csrf if copy else "",
+            disconnect_note=(
+                DISCONNECT_REFUSED
+                if busy or request.query_params.get("disconnect") == "refused"
+                else ""
+            ),
+        )
 
     async def connect(self, request: Request, session: Session) -> Response:
+        """Connect downloads again with the saved sign-in: no password is asked."""
         try:
-            password = request.state.form.get("password", "")
-            if not password or len(password) > 1024:
-                raise PreparationError("Enter your Navidrome password to authorize preparation.")
-            peer = request.client.host if request.client else ""
-            address = self.dashboard.forwarding.client(peer, request.headers.raw)
             await self.service.connect(
-                session.user_id, session.username, password, str(address or "127.0.0.1")
+                session.user_id, session.username, guard=self.dashboard.still_signed_in(session)
             )
             return self.dashboard._see("/downloads")
-        except (PreparationError, PlaylistError) as exc:
+        except PreparationError as exc:
             return await self.render(
-                session,
-                str(exc)
-                if isinstance(exc, PreparationError)
-                else "Your authorization could not be verified.",
+                session, str(exc), sign_in_again=isinstance(exc, SignInRequired)
             )
 
     async def disconnect(self, request: Request, session: Session) -> Response:
+        """Delete the Downloads copy. The signed-in session and its form token are the
+        authority (the route is not verified with Navidrome, and this asks Navidrome
+        nothing), so Downloads can be disconnected while Navidrome is down or refuses the
+        copy. So every answer is a redirect to the (verified) page: nothing personal is
+        shown here."""
         try:
-            await self.service.disconnect(session.user_id)
+            service = self.service
+        except PreparationError:  # (starting: the page says so)
             return self.dashboard._see("/downloads")
-        except PreparationError as exc:
-            return await self.render(session, str(exc))
+        try:
+            await service.disconnect(session.user_id)
+        except PreparationError:  # (songs are being prepared)
+            return self.dashboard._see("/downloads?disconnect=refused")
+        return self.dashboard._see("/downloads")
 
     async def prepare(self, request: Request, session: Session) -> Response:
         try:
             await self.service.prepare(
-                session.user_id, session.username, request.state.form.get("playlist", "")
+                session.user_id,
+                session.username,
+                request.state.form.get("playlist", ""),
+                guard=self.dashboard.still_signed_in(session),
             )
             return self.dashboard._see("/downloads")
         except (PreparationError, PlaylistError) as exc:
@@ -105,6 +178,7 @@ class Pages:
                 str(exc)
                 if isinstance(exc, PreparationError)
                 else "The playlist could not be read.",
+                sign_in_again=isinstance(exc, SignInRequired),
             )
 
     async def action(self, request: Request, session: Session) -> Response:
@@ -114,6 +188,7 @@ class Pages:
                 session.username,
                 request.path_params["batch"],
                 request.state.form.get("action", ""),
+                guard=self.dashboard.still_signed_in(session),
             )
             return self.dashboard._see("/downloads")
         except (PreparationError, PlaylistError) as exc:
@@ -121,5 +196,6 @@ class Pages:
                 session,
                 str(exc)
                 if isinstance(exc, PreparationError)
-                else "Your authorization could not be verified.",
+                else "Navidrome could not check your saved sign-in. Try again in a moment.",
+                sign_in_again=isinstance(exc, SignInRequired),
             )

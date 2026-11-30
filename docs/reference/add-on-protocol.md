@@ -98,9 +98,19 @@ limits. Of several tracks that match:
   names none). Other add-ons at its address are asked as before. A later 429 can only make
   that longer. When the audio request answers 429, audio requests
   stop too. The pause is kept in memory, so a restart asks again.
-- The audio link is a file (progressive HTTP, ranges welcome) or a DASH manifest, told by
-  the answer's `"manifest": "dash"`, a path ending in `.mpd`, or `Content-Type:
-  application/dash+xml`. HLS links (`"manifest": "hls"`, `.m3u8`) do not play.
+- The audio link is a file (progressive HTTP, ranges welcome), a DASH manifest or an HLS
+  playlist. A DASH manifest is told by the answer's `"manifest": "dash"`, a path ending in
+  `.mpd`, or `Content-Type: application/dash+xml`. An HLS playlist is told by
+  `"manifest": "hls"`, a path ending in `.m3u8`, an HLS content type
+  (`application/vnd.apple.mpegurl`, `application/x-mpegurl`, `audio/mpegurl`), or, when
+  the content type is a generic one (none, `text/*`, `application/octet-stream`) and the
+  answer is at most 1 MiB, by its first bytes, `#EXTM3U`.
+- A strong `ETag` on a track's audio names that audio's bytes on every link. When a link
+  is renewed, with another query or another path, the same strong ETag and size for the
+  same track ID must mean the same file. The content-hash and version ETags of storage
+  services and CDNs already behave this way. Shijhon uses the rule to let a play go on
+  with a renewed link, and it reads the new link's first bytes as a check. An add-on that
+  cannot keep the rule sends no ETag or a weak one.
 - Every request carries `User-Agent: Shijhon/<version> (+https://github.com/Jasshl/shijhon)`;
   the request for the audio too, unless the link's `headers` set another. Those headers go
   only to the link's own host.
@@ -116,16 +126,42 @@ limits. Of several tracks that match:
   over 1 MiB, more than 3,000 segments, a song over 1 GiB. Audio shorter than the
   catalog's song by more than `length_tolerance_seconds` or `length_tolerance_percent` is
   not played either; the add-on is asked again after a minute.
-- **At once**, the default: Shijhon first asks each segment for one byte, which tells its
-  size (about 60 requests for a four-minute song, 8 at once), then serves the init segment,
-  an index and the segments as one `audio/mp4` file, also for FLAC. A seek waits only for
-  the segments it needs. A segment must keep the size its first byte told; after a new
-  link, a play continues only with the same segments.
+- **At once**, the default: Shijhon first asks each segment for its first bytes, 4 KiB of
+  the first eight and then about twice what those needed (about 60 requests for a
+  four-minute song, 8 at once). They tell its size and its `moof` box. From them Shijhon
+  writes the song's library file: a native FLAC with a seek table, an MP3 with an Info
+  frame, or an M4A with its index first for AAC and ALAC, with the song's tags in it. The
+  file is served from then on, each segment's audio written into it as the segment
+  arrives, and with **Keep streamed songs** on exactly that file goes into the library. A
+  seek waits only for the segments it needs. A segment must keep the size and the `moof`
+  its first bytes told; after a new link, a play continues only with the same segments.
+  An add-on may answer the first range of a segment with fewer bytes than were asked for,
+  such as its boxes before the audio when the audio is not ready yet: that is all Shijhon
+  needs of it before the first byte.
+- **Segments that are byte ranges of one file:** Shijhon asks for the first bytes of all of
+  them, and the init segment, in one request for several ranges, and the server should
+  answer it with `multipart/byteranges`. A server that answers with the whole file or with
+  one range gets the older form for its songs, remembered for an hour: one `audio/mp4` file
+  of the init segment, an index and the segments, also for FLAC, which needs no request
+  before the first byte. So does a stream whose segments each hold several movie
+  fragments. The library then gets a FLAC, M4A or MP3 file copied out of it, which is
+  another file than the one the app was sent. An add-on gets the library file served at
+  once most simply by giving each segment an address of its own.
 - **Joined first** (`dash_start = "complete"`, and always when the segments do not tell
-  their size or the stream is a single file): ffmpeg copies the audio into a FLAC, M4A or
-  MP3 file, served once complete. The library gets such a file either way.
-- **Requests:** each segment request and each one-byte request is one of the add-on's
-  audio requests, up to `dash_segments_at_once` (4) segments at once for one song. Every
+  their size or the stream is a single file): the same library file, made of the segments
+  once all have arrived (ffmpeg copies audio the native file is not written of), served
+  once complete. A joined file and a file served at once of the same segments and tags
+  have the same bytes.
+- **ETags:** a file served at once is named by the add-on's track, its layout and every
+  segment's size and strong ETag, so a strong ETag on a segment must name the same bytes
+  on every link, as for a track's audio. A segment must come with the size and strong ETag
+  it first had, also on a renewed link; otherwise the file is planned anew. Without strong
+  ETags on its segments the file is named by its exact link too, as a direct link's file
+  without one is: a play goes on on the same link only, and a renewed link or a restart
+  begins it anew.
+- **Requests:** each segment request and each request for a segment's first bytes is one
+  of the add-on's audio requests, up to `dash_segments_at_once` (4) segments at once for
+  one song. Every
   address, redirects included, is checked against the add-on's `reach`. A request that
   fails with HTTP 5xx or a broken connection is asked once more. An app's `HEAD` request,
   or its request for the first bytes, starts the whole song being fetched in the
@@ -133,6 +169,64 @@ limits. Of several tracks that match:
 - **Quality:** the highest within `dash_quality_from` and `dash_quality_to`; with none in
   the range, the next add-on plays. Lossless is above every bitrate; a bitrate within 5 %
   of an end counts as at it, because manifests state peak rates.
+
+## HLS links
+
+- **Played:** a playlist that ends (`#EXT-X-ENDLIST`), of segments in fragmented MP4 after
+  an `#EXT-X-MAP`, in MPEG-TS (an `#EXT-X-MAP` of its tables too), or packed audio (ADTS
+  AAC, MP3, AC-3 or E-AC-3, with or without their ID3 timestamps). Segments may be whole
+  files or byte ranges of one (`#EXT-X-BYTERANGE`), and plain or encrypted with AES-128
+  (`METHOD=AES-128`, each segment encrypted on its own with CBC and PKCS7 padding, the IV
+  stated or the segment's media sequence number). An `#EXT-X-MAP` declared while an
+  AES-128 key is in force is encrypted with that key and must state its IV. A key's
+  address may be on another host, or a `data:` address. Addresses resolve against the
+  playlist's whole address after its redirects, its query included.
+- **Master playlists:** the variants that state audio codecs alone (no video codec, no
+  `RESOLUTION`), the audio renditions (`#EXT-X-MEDIA:TYPE=AUDIO` with a `URI`), and the
+  variants that state neither codecs nor a resolution. A rendition's codec counts as known
+  when every variant that uses its group states its codecs and they name the same one
+  audio codec; its bandwidth counts as known when it is its group's only rendition and an
+  audio-only variant uses the group. Of the offers whose codec and rate are known, the
+  highest within `dash_quality_from` and `dash_quality_to` plays, as for DASH: lossless
+  (FLAC, ALAC) above every bitrate, the others by `AVERAGE-BANDWIDTH`, else `BANDWIDTH`.
+  When none of those is in the range, a rendition whose rate is not stated plays (one of a
+  known codec first, then the group's default), and then a variant that states no codecs,
+  by its bandwidth. An offer whose codec is not stated must turn out lossless or not as
+  the range asks, once its audio is read. Variants that state video are never fetched. A
+  media playlist offers no choice and plays whatever its rate.
+- **Not played** (the next add-on is asked): a live playlist (no `#EXT-X-ENDLIST`), a
+  playlist in several parts (an `#EXT-X-DISCONTINUITY`, or a different `#EXT-X-MAP`,
+  after its first segment), `SAMPLE-AES` or any `KEYFORMAT` other than `identity`
+  (FairPlay and other DRM), in a media playlist or as a master playlist's
+  `#EXT-X-SESSION-KEY`, a gap (`#EXT-X-GAP`), a delta playlist (`#EXT-X-SKIP`), variables
+  (`#EXT-X-DEFINE`), an encrypted `#EXT-X-MAP` without its IV, a media sequence number
+  outside 0 to 2^64-1, a playlist that does not follow the grammar (its first line not
+  `#EXTM3U`, a segment without its `#EXTINF` duration, a malformed attribute list or
+  duration, an attribute named twice, a key without its `METHOD`, a media sequence number
+  after the segments, master and media tags in one playlist), a codec other than AAC, MP3,
+  FLAC, ALAC, Opus, AC-3 or E-AC-3, a playlist over 1 MiB, more than 3,000 segments, 512
+  keys or 256 variants and renditions, a song over 1 GiB, and audio shorter than the
+  catalog's song as for DASH.
+- **Joined first**, always: the segments are fetched, decrypted and written in order, and
+  ffmpeg copies the audio without converting it into a FLAC, an MP3, a fast-start M4A
+  (AAC, ALAC, AC-3, E-AC-3) or an Ogg Opus file. From there an HLS song is like a joined
+  DASH song: ranges, final form, **Keep streamed songs**, conversions and the library
+  copy. A catalog song played before its album is added is joined at once, while its tags
+  are computed, and is served with them when they are there by the end of the join (or,
+  for a quicker join, 0.25 seconds from its start for a play from the beginning, a second
+  for a seek). When they are not, the link's file is served without them, to every later
+  request of that play and link too, and the library copy gets its tags when it is kept. ffprobe, which comes with
+  ffmpeg, tells the joined audio's codec; without it, an HLS link's first playlist is read
+  but nothing more of it is asked for. `[delivery] dash = false` turns off DASH links
+  only.
+- **Requests:** the playlists, the keys and the segments are the add-on's audio requests,
+  as DASH segments are: its client, its limits and `reach` for every address and
+  redirect, `dash_segments_at_once` (4) segments at once, one more try after HTTP 5xx or a
+  broken connection, the link's `headers` for its own host only. ffmpeg and ffprobe read
+  only local files. A key must be exactly 16 bytes. For a link of a generic content type,
+  an app's first `HEAD`, short range or seek reads the link's first bytes once (or takes
+  them from the final form's read of them) to tell whether it is a playlist, asking again
+  from where an origin that caps its ranges stopped.
 
 ## `allowDownloads`
 
@@ -245,7 +339,7 @@ track duration still apply, as do the existing alternate names.
 | Item | Additional fields |
 |---|---|
 | Track | `discNumber`, `trackNumber` (integers >= 1); `explicit`, `clean` (booleans); `artists` (`[{"id":"…","name":"…"}]`, either ID or name may be omitted); `album` (`{"id":"…","title":"…"}` or a title string); `releaseDate`; `genres` (strings); `artworkTemplate` |
-| Album | `artists`; `kind` (`album`, `single`, `ep`, `compilation`, otherwise the title rule above); `explicit`, `clean`; `label`, `upc`, `genres`; `artworkTemplate`; `incomplete` (boolean, on album answers) |
+| Album | `artists`; `kind` (`album`, `single`, `ep`, `compilation`, otherwise the title rule above); `explicit`, `clean`; `label`, `upc`, `genres`; `artworkTemplate`; `incomplete` (boolean, on album answers); `license`, `licenseUrl`, `sourceUrl` |
 | Artist | `artworkTemplate` |
 
 A declared `single`, `ep` or `compilation` kind takes precedence over the title.
@@ -276,6 +370,19 @@ This lets a catalog distinguish unread tracks from source tracks unavailable in 
 market. The add-on must set it true when its own bounds or parsing omit tracks that
 make the result incomplete. Absent or non-boolean values keep the count/list rule;
 add-ons without `fullcatalog` ignore this field.
+For music under an open license, an album may name its `license` (a short name such as
+"CC BY 4.0", at most 80 characters), the license's address (`licenseUrl`) and the
+release's own page at its source (`sourceUrl`). Both addresses are HTTP(S) addresses that
+Shijhon shows as links and never fetches. An album with a `license` is listed on the
+dashboard's **Licenses and credits** page while it is in the library, and the files
+Shijhon writes for its songs carry the credit in their tags: `COPYRIGHT` ("<year>
+<artist>. Licensed to the public under <license> verify at <sourceUrl>"), `LICENSE` and
+`COMMENT` as Vorbis comments, and TCOP, TXXX:LICENSE with WCOP, and COMM in ID3, or
+`cprt`, the iTunes `LICENSE` atom and `©cmt` in MP4 for audio that takes a file's place.
+Shijhon's own answers to apps carry no license fields. The fields say
+nothing about which recordings the album holds, so a change in them is no change of the
+release.
+
 An `artworkTemplate` is an HTTP(S) address with `{w}` and `{h}` for dimensions;
 otherwise `artworkURL` is used. Templates remain usable by cover ID after size
 substitution and a restart.
@@ -390,6 +497,162 @@ only when its first bytes are the play's. An add-on that asks not to be used for
 held in full goes into your library; a play's start and its seeks count together when they
 are of the same file at the add-on.
 
+Navidrome serves a song as one file whose bytes, offsets and size never change, and apps
+are built for that: they ask for the rest of a file and join the answers. So for the
+common formats Shijhon sends a placeholder's audio as the file that will be in the library.
+For a direct link to MP3, native FLAC, M4A, Ogg Opus or Ogg Vorbis, the song's tags are
+written in while the audio passes, in place of the file's own tags and pictures, followed
+by 4 KiB of reserved tag space. The answer's size, ranges and ETag are that file's from the
+first answer on, also for a `HEAD` request, and an app's range is mapped to the ranges of
+the add-on's file it is made of. The same file at the add-on and the same tags always give
+the same bytes, so a restart of Shijhon changes nothing for an app that holds part of a
+song. A link has one such file for all its requests, with the tags the song had when the
+link was first asked for. With **Keep streamed songs** on, exactly those bytes go into the
+library. Tags that changed since are written into the reserved space, which leaves the
+file's size and every audio offset as they were.
+
+A catalog song played before its album is in the library is sent the same way, with the
+tags its placeholder will have. Shijhon computes them when the play begins, from the same
+catalog data the commit uses, while it looks for the song's link, and waits for them at
+most a quarter of a second once the add-on's first answer is there. When they are not
+ready by then, or the catalog cannot give the song's album, the add-on's file is sent as
+it is, as before. When the commit then writes other tags, the play goes on with the file
+it began with, and the commit's tags go into the reserved space when the song is kept.
+
+Shijhon reads only a file's first part to do this: 10 bytes of an MP3 and its first frame,
+a FLAC file's metadata blocks without its pictures, an M4A's `moov` box without the `meta`
+box inside its `udta` box, or an Ogg file's header pages, which are written again on as
+many pages as before. With each of these it reads the first 4 KiB of the audio, from the
+audio's first byte: an MP3's first frame, and an M4A's first chunk as its index gives it,
+whatever lies between the index and the audio. The `meta` box holds the file's own tags
+and its cover. Shijhon passes over it by its stated size and writes the song's tags into a
+new one, so a cover in an M4A costs a seek no more than one in an MP3 or a FLAC file.
+Everything else in the `udta` box, such as a chapter list, stays as it is.
+
+An M4A whose `moov` comes after the audio has a size a few kilobytes larger than the
+add-on's file, which Shijhon states before it has read the `moov`. A request whose bytes
+all lie before the `moov` is answered at once. A request that includes bytes of it, which
+a request for the whole file does, first reads the `moov` with a request of its own and
+writes the tags in, so the file is settled before the answer begins. A song that Shijhon
+warmed ahead has had its `moov` read by then. When a `moov` cannot be rewritten, the file
+is the add-on's own with padding up to the stated size, the same for every request, and
+the song is tagged when it is kept. An MP3 that ends with an ID3v1 tag gets one with the
+song's own values in those 128 bytes. A file whose size the add-on does not tell is sent
+in final form too, without a size and without an ETag, except an M4A whose `moov` comes
+last.
+
+A request that starts in the middle of a song Shijhon has not seen yet sends the add-on two
+requests at the same moment: one for the file's first part, and one for the audio from a
+few kilobytes before the place the app asked for, which is as far back as the tags Shijhon
+adds can move it. The app waits for one answer, as it would without the tags. The second
+request is made only when one of the add-on's audio openings is free at once, and it gives
+its opening back as soon as a request the plan needs would wait for one. When the file has
+a tag or a cover of its own, Shijhon asks for the audio again from that much further on as
+soon as the first part tells its size. Where more than 64 KiB lie between an answer and the
+place needed, Shijhon reads on and asks for that place at the same time, and uses the
+answer that has the byte first. When the file's first part already holds the range the app
+asked for, the second answer is not waited for, and in any case it gets about a second
+from when it was asked for. A song Shijhon warmed ahead is planned already, so a first
+seek into it costs one request.
+
+Every request after a file's first one carries `If-Match` with the strong ETag the add-on
+sent, and an answer that names another file, another size or a content encoding is not
+joined to it. The second request of a first seek is used only when the first part's answer
+carries a strong ETag and the second one carries the same. An add-on whose audio comes
+without a strong ETag gets no second request: its seeks take one answer after the other.
+When the first part comes without an ETag and a later range comes with one, Shijhon begins
+the request again by that ETag, and when the first part still names no file, it answers
+from one whole answer of the add-on's, read from the start.
+
+Some servers answer a range with fewer bytes than were asked for and say so. An app still
+gets the whole range it asked for: Shijhon asks the add-on for the missing bytes, piece
+after piece, with `If-Match` and the file's strong ETag, and joins the pieces. For a file
+without an ETag it asks the same link, which has to report the same size. The first part
+that a plan needs is read the same way. When a later piece fails or names another file,
+the answer ends early, as it would when the add-on's connection drops. A partial answer
+whose `Content-Range` and `Content-Length` disagree is never made part of a file in final
+form, and never passed on for a song Shijhon has not decided yet: the request is made once
+more when an add-on opening is free, and otherwise it fails before its answer begins. A
+song already served as the add-on sends it passes such an answer on. An add-on that honors
+`Range` and `If-Match` and sends a strong ETag with all its audio answers gets the fewest
+requests and the fastest seeks.
+
+A link that answers a request for a song in final form as expired, with HTTP 403 or 410,
+is replaced by a new link from the add-on for the same track, and the request is made
+again on it with `If-Match` and the file's strong ETag. This holds before the answer
+begins and after it, for the file's first part, for each missing piece and for the rest of
+the body, so a link that gives only a few answers still serves a whole range. One request
+gets at most 16 new links. When no new link can be had, a later range of the song gets
+HTTP 503 before its answer begins. A file without a strong ETag is not continued on a new
+link within a request, because nothing would show the new link's answer to be of the same
+file; its next request reads the new link's first bytes, as for any renewal.
+
+The ETag of an answer in final form is Shijhon's own and starts with `sf-`. It is made
+from what Shijhon wrote, the output's size, and the file at the add-on: the add-on, its
+track ID there, the file's size, its strong ETag, and a digest of the file's first part as
+Shijhon read it. The link's address is no part of it. A renewed link, with another query
+or another path, therefore keeps the ETag, and so does a restart of Shijhon. Two add-ons
+that happen to use the same ETag never share one of Shijhon's.
+
+This rests on the rule above: for one track, a strong ETag names the same bytes on every
+link. Shijhon checks it on every new link. It reads the file's first part again, with the
+first 4 KiB of its audio, at the same moment as it asks for the audio, so a play that goes
+on with a renewed link waits for one answer as before. A link whose first part differs
+gives another file. That file gets another ETag, a request with `If-Range` gets the whole
+new file, and a later range without a condition does not continue. A difference further
+into a file with the same track, size, strong ETag and first part is not found. An add-on
+that replaces audio under the same strong ETag is outside what Shijhon can promise, as a
+file replaced on disk under a running play is for Navidrome.
+
+An add-on that sends no strong ETag gets none from Shijhon either, because nothing else
+tells that two of its answers are of the same bytes. For such a file, two answers of the
+same exact link that report the same size count as one file. Another link continues a
+play only when the size and the first bytes are the same. A play of a song in final form
+continues only with the same track at the same add-on. A FLAC file whose plan chose one
+byte more padding, so that the file does not have the silent placeholder's size, keeps
+that padding for the play on every new link, and a new play decides its own. A DASH song
+is written as its library file with the tags in it before its size and ETag are told,
+whether it is served at once or joined first.
+
+A request's conditions are answered the same way for every answer, in the order HTTP gives
+them and before the range is looked at: `If-Match` first, then `If-None-Match` (304 when
+the app has that file, 412 for a request that is not a GET or HEAD), then `If-Range`, then
+the range. An `If-Range` that names another file gets the whole file with 200, never a
+refusal. A range that cannot be met gets 416 only when the conditions let the request get
+that far. A request for several ranges at once gets the whole file too.
+
+Once a song is kept exactly as it was streamed, it is a library song like any other, and
+Navidrome answers every request for it, whatever is done to the library's file later. That
+includes a request that still names the ETag Shijhon gave, alone or among others, as a
+strong or a weak tag, also after a restart of Shijhon: Navidrome's files have no ETag, so
+an `If-Range` gets the
+whole library file, which holds the same bytes unless its tags were changed since. Shijhon
+asks no add-on for such a song and makes no file again.
+
+Everything else is sent as the add-on sends it and tagged when it is kept, as before: raw
+ADTS AAC, Matroska, Ogg FLAC, a fragmented MP4, WAVE, AIFF, DSF, WavPack, Monkey's Audio,
+Musepack, WMA and Speex, a DASH song served as one MP4 file of its segments, and every
+download and conversion fetched whole first.
+The library's copy of such a song is another file (tagged, with other offsets), so a play
+that began at the add-on stays on the add-on's file to its end, and only a new play gets
+the library's. The same holds for a song in final form when another file went into the
+library, for example a download's copy. While Shijhon holds the play's file, a range from
+byte zero that the same app asks for continues the play too, because a web player may ask
+for a song's start again and join it to the rest of the file it kept. For an add-on that
+answers with DASH, that file is the one Shijhon made of the segments. A request without a
+range is always a new play and gets the library's file. For songs sent as the add-on sends
+them, Shijhon passes the add-on's strong ETag on with its answers. An app that asks for a
+later range of such a song with the ETag it was given (as a browser's cache does) gets
+that file whatever Shijhon remembers of the app's plays: from the audio it holds, the
+song's link, or a new link whose answer has that tag. A start that names a file Shijhon
+holds is answered from it, with 304 when the app says it has it. A file that Shijhon
+holds whole and that a request names by its ETag is chosen by that name for a `GET` and a
+`HEAD`, whatever range is asked for: the conditions are answered for that file, and then
+the range against that file's size, so a range past its end gets 304 or that file's own
+416 and never bytes of the library's copy. A `HEAD` begins no play. When the file cannot
+be had, the library's copy answers as a last resort. An add-on that sends a strong ETag with
+its audio makes this possible after a restart of Shijhon too.
+
 Requests that nobody waits on never race. An app's fetch ahead goes to the plan's first
 add-on alone, and warm-ahead and downloads ask one add-on at a time in the plan's order, so
 several add-ons are not asked for the same song. Each add-on then has its **Time for a
@@ -404,7 +667,9 @@ app kept reading - and when Shijhon sent the answer's start and its first body b
 (`start sent`, `first body sent`), and when it saw the app disconnect (`disconnect seen`).
 "Sent" means handed to the web server: an app that already closed the connection does not
 get it, and Shijhon notices a disconnect only when it looks, so an app can be gone before
-the line says so.
+the line says so. A request for a part of a file ends with the range it asked for
+(`asked bytes=…`), followed by the conditions it named the file with, for example
+`(if-none-match)`.
 
 ## Limits
 
@@ -522,5 +787,5 @@ request does not reveal offline intent.
   except of the add-on that is the catalog: a search, an album and an artist page cost
   one request each before any full-catalog release paging (kept for `cache_seconds`),
   an artist opened from a song or an album two
-  the first time, and the library pass asks at its own pace. Playlist imports ask the
+  the first time, and the background check asks at its own pace. Playlist imports ask the
   catalogs of add-ons only for entries they match.

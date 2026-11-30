@@ -244,6 +244,28 @@ def test_bad_config_files_are_refused_without_a_traceback_or_values(
     assert restart_problem(config, running) == f"the configuration file cannot be read ({error})"
 
 
+def test_a_removed_fill_setting_left_in_the_file_is_named_at_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``[fill]`` refuses keys it does not have (the settings removed on 2026-11-26 among
+    them), so a leftover is reported by its name instead of being ignored - from the file
+    and from the environment alike."""
+    config = tmp_path / "shijhon.toml"
+    config.write_text('[fill]\nenabled = true\nlibrary_pass = "on"\nauto_min_songs = 3\n')
+    with pytest.raises(SystemExit) as stopped:
+        main(["--config", str(config), "serve"])
+    assert stopped.value.code == 2
+    err = capsys.readouterr().err
+    assert "shijhon: configuration error in fill.library_pass: a setting that does not exist" in err
+    assert "in fill.auto_min_songs: a setting that does not exist" in err
+    config.write_text("[fill]\nenabled = false\nrefresh_track_lists = false\n")
+    settings = load_settings(config)
+    assert not settings.fill.enabled and not settings.fill.refresh_track_lists
+    monkeypatch.setenv("SHIJHON_FILL__AUTO_PICK", "false")
+    with pytest.raises(ValidationError, match=r"fill\.auto_pick"):
+        load_settings(config)
+
+
 def test_given_config_must_exist(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         load_settings(tmp_path / "missing.toml")

@@ -35,6 +35,7 @@ import ipaddress
 import logging
 from collections.abc import MutableMapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 import anyio
 import httpx
@@ -131,6 +132,11 @@ class Forwarding:
         if self._known is not None:
             self._known.set()
 
+    @property
+    def is_settled(self) -> bool:
+        """``settled`` without waiting (the readiness check)."""
+        return self._known is None or self._known.is_set()
+
     async def settled(self) -> bool:
         """Whether Navidrome's own user header is known (or not read at all): waits for it
         at most ``SETTLE_SECONDS``. False: still being read - requests are not forwarded
@@ -151,6 +157,11 @@ class Forwarding:
             return False
         self._dropped.add(header)
         return True
+
+    def from_proxy(self, peer: str) -> bool:
+        """Whether a request comes from one of ``[server] trusted_proxies``: what such a
+        proxy says of the original request (``X-Forwarded-Proto``) is believed."""
+        return _trusted(parse_address(peer), self.trusted)
 
     def client(self, peer: str, headers: Headers) -> Address | None:
         return client_address(peer, headers, self.trusted)
@@ -175,16 +186,54 @@ class Forwarding:
         return {**scope, "headers": self.headers(peer(scope), list(scope.get("headers") or []))}
 
 
+def request_address(headers: Headers) -> str:
+    """The client's address as Shijhon names it to Navidrome (the headers of a request
+    already past ``Forwarding.scope``); empty when it is not known."""
+    for name, value in headers:
+        if name.lower() == b"x-forwarded-for":
+            return value.decode("latin-1").strip()
+    return ""
+
+
 def peer(scope: MutableMapping[str, Any]) -> str:
     client = scope.get("client")
     return str(client[0]) if client else ""
 
 
-async def learn_user_header(forwarding: Forwarding, navidrome: NavidromeService) -> None:
+def prefix_notes(
+    config: dict[str, Any] | Literal[False] | None, public: str, own: str
+) -> list[str]:
+    """What to say at startup about Shijhon's public path (``[server] path_prefix``) and
+    Navidrome's own (its ``BaseURL``, the path of ``[navidrome] url``) when they differ:
+    requests are mapped from the one to the other, but what Navidrome itself writes
+    carries its own. ``config``: Navidrome's configuration, as far as it shows it."""
+    if public == own:
+        return []
+    ours, navidromes = public or "/", own or "/"
+    notes = [
+        f"Shijhon is reached under {ours} and Navidrome under {navidromes}: Navidrome's web"
+        " interface does not work through Shijhon with two different paths (set Navidrome's"
+        " BaseURL to Shijhon's [server] path_prefix to use it)"
+    ]
+    share = config.get("ShareURL") if config else None
+    share_path = urlsplit(share).path.rstrip("/") if isinstance(share, str) and share else None
+    if share_path != public:
+        notes.append(
+            "the image and share addresses Navidrome writes into its answers lead to its own"
+            f" path {navidromes}: set Navidrome's ShareURL to Shijhon's public address, with"
+            f" the path {ours}"
+        )
+    return notes
+
+
+async def learn_user_header(
+    forwarding: Forwarding, navidrome: NavidromeService, *, public_prefix: str = ""
+) -> None:
     """Navidrome's own ``ExtAuth.UserHeader``, from its configuration once it answers (it
     shows it while its ``DevUIShowConfig`` is on, the default): never passed on either, so
     that a name Shijhon's setting does not know cannot sign anyone in. Requests wait
-    for it at startup (``Forwarding.settled``)."""
+    for it at startup (``Forwarding.settled``). The same reading says what to know about
+    Shijhon's and Navidrome's paths when they differ (``prefix_notes``)."""
     try:
         config = await _navidrome_config(navidrome)
         ext = config.get("ExtAuth") if config else None
@@ -192,6 +241,8 @@ async def learn_user_header(forwarding: Forwarding, navidrome: NavidromeService)
         other = isinstance(name, str) and forwarding.navidrome_user_header(name)
     finally:
         forwarding.learned()  # after the header is added: requests go on from here
+    for note in prefix_notes(config, public_prefix, urlsplit(navidrome.base_url).path):
+        log.warning("%s", note)
     if not config:
         log.warning(
             "Navidrome's configuration %s: if its ExtAuth.UserHeader is not Remote-User, set"

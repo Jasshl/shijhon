@@ -18,8 +18,9 @@ from pydantic import SecretStr
 from shijhon.access import Principal
 from shijhon.catalog.base import Catalog, CatalogError
 from shijhon.catalog.cache import CachedCatalog
-from shijhon.catalog.model import CatalogRef, CatalogRelease, release_data
+from shijhon.catalog.model import CREDIT_FIELDS, CatalogRef, CatalogRelease, release_data
 from shijhon.config import PlaylistSettings
+from shijhon.locks import Pause, fenced
 from shijhon.navidrome.client import NavidromeError, NavidromeService
 from shijhon.placeholders.daily_cap import CATEGORY, adding_for
 from shijhon.placeholders.engine import MaterializeError
@@ -33,6 +34,7 @@ from shijhon.playlists.history import History
 from shijhon.playlists.imports import Imports
 from shijhon.playlists.model import (
     EDITED,
+    NO_SAVED_SIGN_IN,
     AIModels,
     AIPreferences,
     Connection,
@@ -62,8 +64,9 @@ if TYPE_CHECKING:
 
 _PREPARATION_ERRORS = {
     "owned_decision": (
-        "A selected album is kept as it is or has a settled Library decision. "
-        "Review that choice in Library, or generate a different selection."
+        "A selected track belongs to an album that is not completed, so its missing songs "
+        "cannot be added. An administrator can look at that album; meanwhile, generate a "
+        "different selection."
     ),
     "owned_ambiguous": (
         "A selected release cannot be linked to one owned album with confidence. "
@@ -74,16 +77,17 @@ _PREPARATION_ERRORS = {
         "Choose a different release or generate again."
     ),
     "owned_plan": (
-        "A selected release conflicts with the owned album's saved match. "
-        "Review its match in Library or generate again."
+        "A selected track's album is completed from another edition. Generate again, or ask "
+        "an administrator to look at that album."
     ),
     "owned_complete": (
         "A selected owned album is complete and will not be expanded. "
         "Choose a different recording or generate again."
     ),
     "owned_retry": (
-        "A previous album fill failed and is waiting before retry. "
-        "Retry this selection later, or review the album in Library."
+        "Adding the missing songs of a selected track's album failed a moment ago and is "
+        "tried again later. Retry this selection later; if it keeps failing, an "
+        "administrator can look at that album."
     ),
     "selection_changed": "A selected release changed after it was saved. Generate again.",
     "daily_limit": (
@@ -122,8 +126,9 @@ class DailyLimit(PlaylistError):
 
 
 COLLISION = (
-    "A selected release conflicts with an existing library album. Check that album in "
-    "Library. For No match, choose Match again, then retry this selection."
+    "A selected release conflicts with an album already in the library, so it could not be "
+    "added. An administrator can look at that album; meanwhile, generate a different "
+    "selection."
 )
 
 
@@ -170,6 +175,8 @@ def _with_track(message: str, track: Track) -> str:
 def release_fingerprint(release: CatalogRelease) -> str:
     data = release_data(release)
     data.pop("artwork_template", None)
+    for name in CREDIT_FIELDS:  # (they credit the release: no part of what it holds)
+        data.pop(name, None)
     for song in data["tracks"]:
         song.pop("artwork_template", None)
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
@@ -187,6 +194,8 @@ class Playlists:
         addons: AddonCatalogs | None = None,
     ) -> None:
         self.repo = Repository(store)
+        # Library writes pause for a backup's moment (``locks.Pause``; set by the app).
+        self.fence: Pause | None = None
         self.client = OwnerClient(native)
         self.history = History(store, settings)
         self.tags = Tags(store, self.history)
@@ -231,10 +240,21 @@ class Playlists:
         await self.history.aclose()
         await self.client.aclose()
 
-    async def connection(self, owner_id: str) -> Connection:
+    async def connection(
+        self,
+        owner_id: str,
+        *,
+        guard: Callable[[aiosqlite.Connection], Awaitable[object]] | None = None,
+    ) -> Connection:
+        """The account's saved sign-in, checked with Navidrome. ``guard`` (a dashboard
+        request's session still signed in) runs in a transaction once the saved sign-in is
+        read and before it is used: a sign-in saved meanwhile ended any session it must."""
         connection = await self.repo.connection(owner_id)
+        if guard is not None:
+            async with self.repo.store.transaction() as db:
+                await guard(db)
         if connection is None:
-            raise PlaylistError("Connect your playlist account first.")
+            raise PlaylistError(NO_SAVED_SIGN_IN)
         await self.client.validate(connection)
         if not connection.same_settings(await self.repo.connection(owner_id)):
             raise PlaylistError("The saved playlist authorization changed.")
@@ -246,12 +266,14 @@ class Playlists:
         *,
         configure_host: bool = False,
         allowed_models: list[str] | None = None,
+        also: Callable[[aiosqlite.Connection], Awaitable[object]] | None = None,
     ) -> None:
         """Save personal data; host AI changes always require a current administrator.
 
         A demoted owner keeps prior data but cannot execute or edit a private host
         connection. Personal model choices never update host configuration.
         Callers serialize this with ``changes``, as with other connection updates.
+        ``also`` joins the save's transaction (``Repository.connect``).
         """
         await self.client.validate(connection)
         principal = await self.client.principal(connection)
@@ -278,7 +300,7 @@ class Playlists:
                 Connection.model_validate({**connection.model_dump(), "model": model})
         if configure_host and connection.use_shared_ai:
             raise PlaylistError("Configure a host connection before sharing it.")
-        await self.repo.connect(connection)
+        await self.repo.connect(connection, also=also)
         if configure_host:
             await self.repo.save_shared_ai(connection, allowed_models=allowed_models)
 
@@ -295,6 +317,28 @@ class Playlists:
             "model": preferences.model,
         }
 
+    async def describing(self, connection: Connection | None, *, is_admin: bool) -> str:
+        """Whether this account can have playlists described now, from saved settings
+        alone (for the pages: no request to Navidrome or a model): "ready", "off" (server
+        AI is usable but the account chose no AI) or "missing" (no usable AI for it).
+        ``_ai_connection`` still checks everything before each request."""
+        config = await self.repo.shared_ai()
+        server = self.curator.usable(
+            str(config.get("backend", "none")),
+            str(config.get("endpoint", "")),
+            str(config.get("model", "")),
+        )
+        if connection is None or connection.use_shared_ai:
+            return "ready" if server else "missing"
+        if connection.backend != "none":  # an older private connection
+            return (
+                "ready"
+                if is_admin
+                and self.curator.usable(connection.backend, connection.endpoint, connection.model)
+                else ("off" if server else "missing")
+            )
+        return "off" if server else "missing"
+
     async def configure_shared_ai(
         self, connection: Connection, *, allowed_models: list[str]
     ) -> None:
@@ -307,9 +351,14 @@ class Playlists:
         await self.repo.save_shared_ai(connection, allowed_models=models)
 
     async def choose_ai_model(
-        self, owner: str, model: str, *, use_shared_ai: bool | None = None
+        self,
+        owner: str,
+        model: str,
+        *,
+        use_shared_ai: bool | None = None,
+        guard: Callable[[aiosqlite.Connection], Awaitable[object]] | None = None,
     ) -> None:
-        connection = await self.connection(owner)
+        connection = await self.connection(owner, guard=guard)
         preferences = AIPreferences(model=model)
         change_service = use_shared_ai is not None and (
             connection.use_shared_ai != use_shared_ai
@@ -1078,25 +1127,21 @@ class Playlists:
                             "the placeholders joined another album"
                         ):
                             category = "album_collision"
-                            error = (
-                                "A selected release conflicts with an existing library album. "
-                                "Check that album in Library. For No match, choose Match again, "
-                                "then retry this selection."
-                            )
+                            error = COLLISION
                         elif exc.category == "owned_fill" or exc.message == (
                             "could not add the album's missing songs"
                         ):
                             category = "owned_fill"
                             error = (
-                                "A selected track belongs to an album whose missing tracks could "
-                                "not be added. Retry this selection later. If Library lists the "
-                                "album under No match, choose Match again before retrying."
+                                "A selected track belongs to an album whose missing songs could "
+                                "not be added now. Retry this selection later; if it keeps "
+                                "failing, an administrator can look at that album."
                             )
                         else:
                             category = "library_preparation"
                             error = (
                                 "Some selected tracks could not be prepared in the library. "
-                                "Retry this selection after checking the catalog and album matches."
+                                "Retry this selection later."
                             )
                         # The original error can contain private adapter details. Log only
                         # our fixed category and retain the frozen selection for recovery.
@@ -1149,16 +1194,36 @@ class Playlists:
                 continue
             if await self.commits.materialized.song(cid.ref) is not None:
                 continue
-            if await self.commits.materialized.album(CatalogRef.parse(song.release)) is None:
+            release = CatalogRef.parse(song.release)
+            if await self.commits.materialized.album(release) is None and (
+                await self.commits.counted(release)
+            ):
                 new.append((song, song.release))
         if not new:
             return None
+        partial = leave_out is not None or partly
+        refs = list(dict.fromkeys(ref for _, ref in new))
+        tried = await taken.enter_async_context(AsyncExitStack())
         try:
-            got = await taken.enter_async_context(
-                cap.places([ref for _, ref in new], partial=leave_out is not None or partly)
-            )
+            got = await tried.enter_async_context(cap.places(refs, partial=partial))
         except MaterializeError:
-            raise DailyLimit(_PREPARATION_ERRORS[CATEGORY]) from None
+            got = None
+        if got is None or got.refused:
+            # Not all fit (also when another request took the room since): those that
+            # complete an owned album of the person's after all - the background check may
+            # not have saved its match - take no place, asked before any song is left out;
+            # then the places are taken again for the others.
+            await tried.aclose()  # (the places taken are given back first)
+            completing = [r for r in refs if await self.commits.completes_own(CatalogRef.parse(r))]
+            new = [(song, ref) for song, ref in new if ref not in completing]
+            if not new:
+                return None
+            try:
+                got = await taken.enter_async_context(
+                    cap.places([ref for _, ref in new], partial=partial)
+                )
+            except MaterializeError:
+                raise DailyLimit(_PREPARATION_ERRORS[CATEGORY]) from None
         over = set(got.refused)
         beyond = [song for song, ref in new if ref in over]
         if not beyond:
@@ -1197,6 +1262,14 @@ class Playlists:
         return native_track(answer)
 
     async def publish(
+        self, connection: Connection, mix: dict[str, Any], ident: str, data: dict[str, Any]
+    ) -> None:
+        """A playlist published: its intent, Navidrome's change and its identity span both
+        databases, so it runs inside the backup fence (``locks.Pause``)."""
+        async with fenced(self.fence):
+            await self._publish_fenced(connection, mix, ident, data)
+
+    async def _publish_fenced(
         self, connection: Connection, mix: dict[str, Any], ident: str, data: dict[str, Any]
     ) -> None:
         await self.client.validate(connection)

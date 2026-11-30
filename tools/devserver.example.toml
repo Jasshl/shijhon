@@ -61,16 +61,13 @@ settings = {}             # values for the add-on's declared settings
 # song_burst_seconds = 0.5         #   within this time: a burst, library answers only
 # song_burst_pause_seconds = 2     #   until the client has been quiet this long
 #
-# Optional: filling partially owned albums (needs [catalog]; defaults shown).
+# Optional: completing partially owned albums (needs [catalog]; defaults shown). Albums are
+# shown complete and their missing songs added when one is used; `shijhon matches
+# --database <state>/shijhon/shijhon.sqlite3` lists the matches.
 # [fill]
 # enabled = true
 # open_budget_seconds = 3
-# library_pass = "dry_run"         # the pass over the whole library: "dry_run" lists what
-#                                  #   it would do (`shijhon matches --database
-#                                  #   <state>/shijhon/shijhon.sqlite3`) and fills nothing
-#                                  #   automatically, "on" fills, "off" stops the pass (views
-#                                  #   and searches still fill albums the policy allows)
-# pass_requests_per_second = 1     # its catalog requests
+# pass_requests_per_second = 1     # the background check's catalog requests
 # pass_start_seconds = 60          # after startup; then every pass_interval_hours (6)
 #
 # Optional: taking unused releases out again (Navidrome's database is read from the
@@ -80,7 +77,7 @@ settings = {}             # values for the add-on's declared settings
 # mode = "off"                     # "dry_run" logs it daily, "on" takes it out
 # unused_days = 30                 # after being added, if nobody used it
 # catalog_albums = true            # catalog albums added by a commit
-# fills = true                     # songs added to partly owned albums
+# fills = true                     # songs added to complete partly owned albums
 #
 # Catalog albums to add at startup, as a client's commit would (needs [catalog]).
 # [commits]

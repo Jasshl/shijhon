@@ -116,15 +116,19 @@ def client(world: DeliveryWorld) -> Iterator[SubsonicClient]:
     c.close()
 
 
-def search(client: SubsonicClient, term: str, fmt: Format = "json") -> dict[str, list[Any]]:
-    """The entries of a search3 answer by kind (XML: each element's attributes)."""
+def search(
+    client: SubsonicClient, term: str, fmt: Format = "json", method: str = "search3"
+) -> dict[str, list[Any]]:
+    """The entries of a search3 (or search2) answer by kind (XML: each element's
+    attributes)."""
+    key = "searchResult" + method[-1]
     if fmt == "json":
-        found: dict[str, list[Any]] = client.ok("search3", {"query": term})["searchResult3"]
+        found: dict[str, list[Any]] = client.ok(method, {"query": term})[key]
         return found
-    answer = client.request("search3", {"query": term}, fmt="xml")
+    answer = client.request(method, {"query": term}, fmt="xml")
     assert answer.status_code == 200 and xsd.valid(answer.content)
     root = ET.fromstring(answer.content)  # noqa: S314 - test data
-    result = root.find(NS + "searchResult3")
+    result = root.find(NS + key)
     assert result is not None
     return {
         kind: [dict(e.attrib) for e in result.findall(NS + kind)]
@@ -193,6 +197,27 @@ def test_a_placeholder_the_selection_hides_is_found_once_as_its_catalog_song(
     assert songs_named(found, SONG) == [f"sh.tr.demo.{SONG_REF}"]
     # A catalog song whose library copy the selection shows (an owned file) stays out.
     assert f"sh.tr.demo.{OWNED_REF}" not in [s["id"] for s in found["song"]]
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_the_folder_search_stands_in_the_same_way(
+    world: DeliveryWorld, client: SubsonicClient, fmt: Format
+) -> None:
+    """``search2``: the same entries stand for the hidden library copies, and the album's
+    opens the library's album as a directory. (Before the tests that star them: a favorite
+    brings its album into the account's library.)"""
+    found = search(client, SONG_TERM, fmt, "search2")
+    assert songs_named(found, SONG) == [f"sh.tr.demo.{SONG_REF}"]
+    assert f"sh.tr.demo.{OWNED_REF}" not in [s["id"] for s in found["song"]]
+    found = search(client, ALBUM_TERM, fmt, "search2")
+    assert albums_named(found, ALBUM, "BrokenMeadow") == [f"sh.al.demo.{ALBUM_REF}"]
+    before = library_rows(world)
+    opened = client.ok("getMusicDirectory", {"id": f"sh.al.demo.{ALBUM_REF}"})["directory"]
+    assert opened["id"] == library_album(world, ALBUM_REF)
+    assert {s["id"] for s in opened["child"]} == {
+        linked(world, t["ref"]["id"]) for t in tracks(OWN)
+    }
+    assert library_rows(world) == before
 
 
 def test_the_catalog_song_opens_and_plays_the_library_s_placeholder(
@@ -281,9 +306,10 @@ def test_an_account_that_gets_real_audio_only_gets_no_catalog_entries(
     try:
         for term in (SONG_TERM, ALBUM_TERM):
             for fmt in FORMATS:
-                found = search(analyzer, term, fmt)
-                ids = [e["id"] for kind in found.values() for e in kind]
-                assert not [i for i in ids if i.startswith("sh.")], (term, fmt)
-                assert linked(world, SONG_REF) not in ids
+                for method in ("search3", "search2"):
+                    found = search(analyzer, term, fmt, method)
+                    ids = [e["id"] for kind in found.values() for e in kind]
+                    assert not [i for i in ids if i.startswith("sh.")], (term, fmt, method)
+                    assert linked(world, SONG_REF) not in ids
     finally:
         analyzer.close()

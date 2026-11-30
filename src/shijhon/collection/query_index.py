@@ -27,8 +27,17 @@ import time
 import zlib
 from array import array
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
@@ -45,6 +54,30 @@ QUERY_REVISION = 4  # facts of the configured library are shared between account
 log = logging.getLogger(__name__)
 FACTS_BYTES_PER_SONG = 1024  # measured: about 700 for a song with several credits and tags
 T = TypeVar("T")
+# The monotonic time by which the request under way must answer (``patience``): one
+# allowance across its list's build and the reads after it. None: each wait has its own
+# budget (an ordinary account's request).
+_DEADLINE: ContextVar[float | None] = ContextVar("query_index_deadline", default=None)
+
+
+@contextmanager
+def patience(seconds: float | None) -> Iterator[None]:
+    """A request allowed ``seconds`` in all for its list and its reads (a real-audio
+    account's, ``Visibility._patience``); None changes nothing."""
+    if seconds is None:
+        yield
+        return
+    token = _DEADLINE.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _DEADLINE.reset(token)
+
+
+def _left() -> float | None:
+    """The seconds the request under way has left (None: no deadline)."""
+    deadline = _DEADLINE.get()
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
 
 
 class IndexPending(Exception):
@@ -71,11 +104,20 @@ class SetupRequired(Exception):
     unset)."""
 
     def __init__(self, message: str = "") -> None:
-        super().__init__(
-            message
-            or "Sign in once at /shijhon/sign-in?next=/shijhon/collection to prepare "
-            "your library view. Your existing music and playlists are preserved."
-        )
+        self.stated = bool(message)  # (else: ``text`` says where to sign in)
+        super().__init__(message or sign_in_first("/shijhon"))
+
+    def text(self, dashboard: str) -> str:
+        """The message, for a dashboard at the path ``dashboard`` of the public address
+        (under ``[server] path_prefix``)."""
+        return str(self) if self.stated else sign_in_first(dashboard)
+
+
+def sign_in_first(dashboard: str) -> str:
+    return (
+        f"Sign in once at {dashboard}/sign-in?next={dashboard}/collection to prepare "
+        "your library view. Your existing music and playlists are preserved."
+    )
 
 
 @dataclass(frozen=True)
@@ -595,7 +637,7 @@ class QueryIndex:
             raise IndexFailed("The library query service is stopping.")
         await self.open()
         key = binding.key(query)
-        async with self.scheduling:
+        async with self._turn(self.scheduling):  # (within the deadline)
             row = await anyio.to_thread.run_sync(self._state, key)
             if row is None and time.monotonic() - self.failed.get(key, -10000) < 5:
                 raise IndexFailed("The private library index is unavailable. Retry shortly.")
@@ -631,6 +673,7 @@ class QueryIndex:
                 if len(self.jobs) >= self.budgets.workers * 4:
                     if row is not None and row["state"] == "ready":
                         return key  # retain the complete view even when refresh cannot queue
+                    log.debug("indexing: %d list builds queued already, none more", len(self.jobs))
                     raise IndexPending()
                 event, scope = anyio.Event(), anyio.CancelScope()
                 self.jobs[key] = (event, scope)
@@ -652,22 +695,41 @@ class QueryIndex:
                 return key  # same principal/grants/source: refresh in background
             if wait:
                 self.waiting.setdefault(key, []).append(lane)
+        left = _left()
+        allowance = (
+            self.budgets.stale_wait_seconds
+            if outdated and left is None
+            else min(self.budgets.stale_wait_seconds, left)
+            if outdated and left is not None
+            else self.budgets.wait_seconds
+            if patience is None
+            else patience
+            if left is None
+            else min(patience, left)  # (the request's one deadline)
+        )
         if wait:
             try:
-                with anyio.move_on_after(
-                    self.budgets.stale_wait_seconds
-                    if outdated
-                    else self.budgets.wait_seconds
-                    if patience is None
-                    else patience
-                ):
+                with anyio.move_on_after(allowance) as waited:
                     await event.wait()
+                if waited.cancelled_caught:
+                    log.debug(
+                        "indexing: the list build was not done within its allowance of %gs (%s)",
+                        allowance,
+                        "an outdated list"
+                        if outdated
+                        else "the request's patience"
+                        if patience is not None
+                        else "the usual wait",
+                    )
             finally:
                 waiting = self.waiting[key]
                 waiting.remove(lane)
                 if not waiting:
                     del self.waiting[key]
                     self._abandon(key)
+        left = _left()
+        if left is not None and left <= 0:  # (the wait used it up: no read after it)
+            raise IndexPending()
         row = await anyio.to_thread.run_sync(self._state, key)
         if (
             row is not None
@@ -693,7 +755,7 @@ class QueryIndex:
 
     def _supersede(self, lane: str, key: str) -> None:
         """The lane's search is now ``key``, which it builds: the listener typed on, so
-        the build of its previous search is cancelled - unless a request of another lane
+        the build of its previous search is canceled - unless a request of another lane
         (or of none) is waiting for that build too; then it stops once none does."""
         previous = self.lanes.get(lane)
         if previous and previous != key:
@@ -1237,26 +1299,41 @@ class QueryIndex:
             return generation
         await self.open()
 
-        def ready() -> list[str]:
-            with closing(self._connect()) as conn:
-                rows = conn.execute(
-                    "SELECT facts,generation FROM fact_libraries WHERE library_id=? "
-                    "ORDER BY rowid DESC",
-                    (library,),
-                ).fetchall()
-            return [
-                str(row["generation"])
-                for row in rows
-                if row["facts"]
-                == Binding("", frozenset({library}), ((library, row["generation"]),)).facts
-            ]
-
-        complete = await anyio.to_thread.run_sync(ready)
+        complete = await anyio.to_thread.run_sync(self._complete, library)
         if generation in complete:
             self.prepared[library] = generation
             return generation
         self._write_facts_once(Binding("", frozenset({library}), ((library, generation),)))
         return complete[0] if complete else generation
+
+    def _complete(self, library: str) -> list[str]:
+        """The library's snapshots whose facts are written whole, the newest first."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT facts,generation FROM fact_libraries WHERE library_id=? "
+                "ORDER BY rowid DESC",
+                (library,),
+            ).fetchall()
+        return [
+            str(row["generation"])
+            for row in rows
+            if row["facts"]
+            == Binding("", frozenset({library}), ((library, row["generation"]),)).facts
+        ]
+
+    async def usable(self, library: str) -> bool:
+        """Whether reads of the library have a snapshot to use (``usable_generation``): its
+        facts written whole, this snapshot's or an earlier one's. Read only: nothing is
+        written or built for it (the readiness check asks). Always the committed rows, not
+        ``prepared`` (a hint for reads, which a list's eviction can outdate: its facts
+        pruned while a new snapshot's are not written yet)."""
+        if self.closed:
+            return False
+
+        def complete() -> bool:  # (the file's look too in the worker: never on the loop)
+            return self.path.exists() and bool(self._complete(library))
+
+        return await anyio.to_thread.run_sync(complete)
 
     def _write_facts_once(self, binding: Binding) -> anyio.Event:
         """The event of these facts' writing, beside the requests that wait for it."""
@@ -1476,7 +1553,8 @@ class QueryIndex:
         documents = [rows[ordinal] for ordinal in ordinals]
         whole: set[str] = set()
         originals: dict[str, frozenset[str]] | None = None
-        if whole_albums and kind == "album":
+        # (A directory's rows that are albums: its songs have no album edges.)
+        if whole_albums and kind in ("album", "directory"):
             whole, originals = (
                 self._whole_albums(
                     conn, binding, [str(row["item_id"]) for row in documents], selected, params
@@ -1487,7 +1565,8 @@ class QueryIndex:
         items = [json.loads(zlib.decompress(row["document"])) for row in documents]
         counted = [
             kind != "song"
-            and not (kind == "album" and (preserve_album_metadata or row["item_id"] in whole))
+            and not (kind == "album" and preserve_album_metadata)
+            and row["item_id"] not in whole
             for row in documents
         ]
         wanted: dict[str, list[str]] = {}
@@ -1614,14 +1693,24 @@ class QueryIndex:
                     extra_params.append(year)
             genre = song_filters.get("genre")
             if genre:
-                # Navidrome resolves genre names with SQLite LIKE. Materialize
-                # matching song/library pairs once before selection and shuffle.
-                extra += (
-                    " AND (e.song_id,e.library_id) IN ("
-                    "SELECT eg.song_id,eg.library_id FROM edges eg "
-                    "WHERE eg.facts=? AND eg.kind='genre' AND eg.item_id LIKE ?)"
+                # Navidrome resolves genre names with SQLite LIKE: the matching names are
+                # found first (in this read), then each song is looked up by them in the
+                # edges' key. (A LIKE inside the song's filter made SQLite go through every
+                # genre edge for every song: seconds for a large library.)
+                names = sorted(
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT DISTINCT item_id FROM edges WHERE facts=? AND kind='genre'"
+                        " AND item_id LIKE ?",
+                        (binding.facts, genre),
+                    )
                 )
-                extra_params.extend((binding.facts, genre))
+                extra += (
+                    " AND EXISTS (SELECT 1 FROM edges eg WHERE eg.facts=? AND eg.kind='genre'"
+                    " AND eg.item_id IN (SELECT value FROM json_each(?))"
+                    " AND eg.library_id=e.library_id AND eg.song_id=e.song_id)"
+                )
+                extra_params.extend((binding.facts, json.dumps(names)))
         relation_kind = "genre" if kind == "genre" else kind
         relation = "e.item_id=r.item_id"
         if kind == "genre":
@@ -1784,8 +1873,10 @@ class QueryIndex:
         *,
         direct_album: str = "",
         artist_count_role: str = "",
+        whole_albums: bool = False,
     ) -> Page:
         """Apply the same SQL to one complete bounded, fresh caller detail answer.
+        ``whole_albums``: as for a list (``page``), for the albums of an artist's directory.
 
         This is never a paginated-library shortcut. Direct albums/directories already
         arrive whole under the transport byte cap. Temporary tables keep annotations
@@ -1807,6 +1898,7 @@ class QueryIndex:
                 len(source.rows),
                 direct_album=direct_album,
                 artist_count_role=artist_count_role,
+                whole_albums=whole_albums,
                 schema="temp",
             )
 
@@ -1910,6 +2002,22 @@ class QueryIndex:
                 (binding.facts, kind, json.dumps(wanted), *view.params),
             ).fetchall()
             return frozenset(str(row[0]) for row in rows)
+
+        return await self._read(binding, mode, read)
+
+    async def originals(
+        self, binding: Binding, mode: Selection | None, albums: Sequence[str]
+    ) -> dict[str, frozenset[str]]:
+        """Of these albums, those the selection lists with every original song, each with
+        its original songs (as a ``whole_albums`` page tells them). One local read."""
+        wanted = list(dict.fromkeys(albums))
+        if not wanted:
+            return {}
+        if len(wanted) > self.budgets.page_size:
+            raise IndexFailed("The answer exceeds its selection budget.")
+
+        def read(conn: sqlite3.Connection, view: _View) -> dict[str, frozenset[str]]:
+            return self._whole_albums(conn, binding, wanted, view.selected, view.params)[1]
 
         return await self._read(binding, mode, read)
 
@@ -2025,18 +2133,33 @@ class QueryIndex:
         itself after a moment rather than wait long."""
         await self.open()
         live = False
-        for _ in range(4):
+        for round in range(4):
+            left = _left()
+            if round and left is not None and left <= 0:
+                log.debug("indexing: the read's deadline passed after %d rounds", round)
+                raise IndexPending()
             try:
-                return await anyio.to_thread.run_sync(
-                    self._in_snapshot, binding, mode, work, live, limiter=self.reads
+                return await self._bounded(
+                    lambda live=live: anyio.to_thread.run_sync(  # type: ignore[misc]
+                        self._in_snapshot, binding, mode, work, live, limiter=self.reads
+                    )
                 )
             except _FactsBehind:
-                with anyio.move_on_after(self.budgets.wait_seconds) as waited:
+                # The request's deadline where it has one (the time its list's build left
+                # it), else the usual wait.
+                wait = self.budgets.wait_seconds if left is None else _left() or 0.0
+                with anyio.move_on_after(wait) as waited:
                     await self._write_facts_once(binding).wait()
                 if waited.cancelled_caught:
+                    log.debug(
+                        "indexing: the read's facts were not written within %gs (%s)",
+                        wait,
+                        "the usual wait" if left is None else "the request's deadline",
+                    )
                     raise IndexPending() from None
             except _SelectionBehind:
                 live = await self._keep_selection(binding, mode)
+        log.debug("indexing: the read's facts or selection were still behind after 4 rounds")
         raise IndexPending()
 
     def _in_snapshot(
@@ -2137,10 +2260,12 @@ class QueryIndex:
 
     async def _keep_selection(self, binding: Binding, mode: Selection | None) -> bool:
         """Keep the selection's songs as of now. Whether the read should rather work the
-        selection out itself: the writer is busy, or the cache cannot take them."""
+        selection out itself: the writer is busy, or the cache cannot take them. A request
+        with a deadline waits for its turn only while time is left (``_bounded``)."""
         if self.writing_facts:
             return True  # a pass over the whole library, one transaction
-        with anyio.move_on_after(self.budgets.selection_wait_seconds):
+
+        async def keep() -> bool:
             async with self.lock:
                 try:
                     await anyio.to_thread.run_sync(self._write_selection, binding, mode)
@@ -2148,7 +2273,56 @@ class QueryIndex:
                     log.warning("an account's selection could not be kept: %s", exc)
                     return True
                 return False
+
+        left = _left()
+        if left is not None:
+            try:
+                return await self._bounded(keep, min(self.budgets.selection_wait_seconds, left))
+            except IndexPending:
+                return True  # (worked out by the read itself, if time is left for it)
+        with anyio.move_on_after(self.budgets.selection_wait_seconds):
+            return await keep()
         return True
+
+    @asynccontextmanager
+    async def _turn(self, lock: anyio.Lock) -> AsyncIterator[None]:
+        """``lock`` held, waited for within the request's deadline where it has one
+        (``IndexPending`` when it passes first)."""
+        left = _left()
+        if left is None:
+            async with lock:
+                yield
+            return
+        if left <= 0:
+            raise IndexPending()
+        with anyio.move_on_after(left) as waited:
+            await lock.acquire()
+        if waited.cancelled_caught:
+            log.debug("indexing: the deadline passed waiting for the index's scheduling")
+            raise IndexPending()
+        try:
+            yield
+        finally:
+            lock.release()
+
+    async def _bounded(self, work: Callable[[], Awaitable[T]], seconds: float | None = None) -> T:
+        """``work`` for a request with a deadline, in the caller itself, waited for only
+        until the deadline (or ``seconds``, if sooner): its waits for a turn - a reader
+        slot, the writer's lock, a worker thread - end there, so work whose caller has gone
+        never starts and nothing queues behind it. Work that has begun in a worker thread
+        cannot be cut off: it ends first, keeping its connection, lock and slot (the
+        deadline is then passed by that one operation). ``IndexPending`` when not done in
+        time. Without a deadline: ``work`` as it is."""
+        left = _left()
+        if left is None:
+            return await work()
+        wait = left if seconds is None else min(seconds, left)
+        if wait <= 0:
+            raise IndexPending()
+        with anyio.move_on_after(wait):
+            return await work()
+        log.debug("indexing: work for a request was not done within its %gs", wait)
+        raise IndexPending()
 
     def _write_selection(self, binding: Binding, mode: Selection | None) -> None:
         with closing(self._connect()) as conn, conn:

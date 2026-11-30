@@ -16,7 +16,7 @@ from shijhon.delivery.download_first import DownloadFirst, whole
 from shijhon.delivery.intercept import _subsonic_error
 from shijhon.delivery.limits import UserLimits
 from shijhon.delivery.listening import Listening
-from shijhon.delivery.playback import Opened
+from shijhon.delivery.plays import Opened
 
 
 def fetches(downloads: int = 1, per_hour: int = 0) -> DownloadFirst:

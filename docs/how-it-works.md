@@ -11,18 +11,31 @@ albums. Navidrome checks every login.
   a use: the app's "now playing" report, a favorite, a rating, a playlist entry, a
   bookmark, a share, a download, or a stream that has to be converted. Navidrome scans the
   files, so they become normal tracks with real IDs. Looking at catalog items, and playing
-  them as plain streams, writes nothing.
+  them as plain streams, writes nothing. Most apps send the "now playing" report when a
+  song starts, so playing a song usually adds its album. An app that sends it late, or
+  not at all, adds nothing by playing, and there a favorite or a playlist entry is the
+  reliable way to add the album.
 - **Streams** come from your add-ons, and seeks are served from what Shijhon has received
   ([add-ons](add-ons.md#the-plan)). They are not stored in your library unless **Keep
   streamed songs** is on (the Cleanup page,
   [`keep_streamed_audio`](configuration.md#delivery)). With it on, a song whose whole
   audio Shijhon received replaces its placeholder, as a download does, and Navidrome
-  serves it from then on. If the app disconnects before Shijhon has received the whole
-  song, the song is not kept.
-- **Downloads, conversions, the jukebox and share links** need the whole song. A
-  conversion is a stream in another format, or at a lower bitrate than the add-on's audio
-  has. Shijhon fetches the song first and puts it in place of the placeholder, and
-  Navidrome serves it from there. Saved songs, kept streams included, turn back into
+  serves it from then on. In the common formats the stream already is that file, with
+  the song's tags in it, so nothing changes for an app that was in the middle of it. If the
+  app disconnects before Shijhon has received the whole song, the song is not kept.
+- **Conversions** are streams in another format, or at a lower bitrate than the add-on's
+  audio has. When Navidrome would convert such a stream into MP3, Opus or AAC with its
+  built-in settings, Shijhon converts it the same way as the add-on's audio arrives, so it
+  starts as quickly as a plain stream. It is a play like any other: the song stays a
+  placeholder unless **Keep streamed songs** is on and Shijhon received the whole song, and
+  then the file kept is the song itself, not the converted stream. A conversion Shijhon
+  cannot stream that way (a conversion to FLAC, a seek by `timeOffset`, an M4A file whose
+  index comes after its audio, an Ogg Opus or Vorbis file or a fragmented MP4 with lossy
+  audio, Navidrome transcoding settings you changed, or more than
+  [`stream_conversions`](configuration.md#delivery) at once) is downloaded first, as below.
+- **Downloads, the jukebox, share links** and conversions Shijhon does not stream need
+  the whole song. Shijhon fetches the song first and puts it in place of the placeholder,
+  and Navidrome serves and converts it from there. Saved songs, kept streams included, turn back into
   silent placeholders after 30 days unused. Once saved audio takes more than 10 GB, the
   least recently used turn back first ([`delivered_days`,
   `delivered_gb`](configuration.md#delivery)).
@@ -47,8 +60,9 @@ means no limit, and a change applies at once.
 A release counts for the account whose action first writes it into the library, however
 that happens: an app's play report, favorite or playlist entry, a download, a playlist
 Shijhon publishes, an import or an agent's addition. Navidrome administrators are not
-limited. Albums that Shijhon fills on its own, by the fill policy or the library pass,
-count for nobody. The count covers the 24 hours before a request, not a calendar day.
+limited. The songs added to complete an album you own part of count for nobody, also when
+your own use adds them ([completing albums](#completing-albums-you-own-part-of)). The
+count covers the 24 hours before a request, not a calendar day.
 
 At the cap nothing is written, and apps get an error that says the daily limit of added
 releases is reached. Catalog songs still play as plain streams, and music in the library
@@ -87,36 +101,47 @@ remove Shijhon's picture in Navidrome. Turning off **Pictures for artists withou
 [`artist_pictures`](configuration.md#catalog-and-search)) removes the pictures Shijhon
 set, except those you changed.
 
-## Radio from catalog items
+## Radio and similar artists
 
-Radio and similar artists also work for music that is only in the catalog. They come from
-what ListenBrainz and Last.fm list as similar. For music in the library, Navidrome's own
-radio and similar artists stay as they are.
+A radio is made the same way for every song, album and artist, whether it is in your
+library or only in the catalog. Its songs are what ListenBrainz and Last.fm list as
+similar, in their order, so a radio started from a song you own also brings music you do
+not have yet.
 
 ListenBrainz lists the songs and artists its listeners play together. It is on by default
 for everyone ([`[listenbrainz]`](configuration.md#listenbrainz)). Last.fm lists similar
 songs and artists. It is asked only for a person who has set up Last.fm on the Playlists
-page ([playlists.md](playlists.md#discovery-playlists)), with that person's key. A catalog
-song's radio is the songs listed as similar to it, found in the catalog. An artist's
-radio, and an album's, mixes the top songs of the artist and of similar artists. For each
-similar artist of a catalog artist, Shijhon shows your library's artist of that name if
-you have one, and the catalog's artist otherwise.
+page ([playlists.md](playlists.md#discovery-playlists)), with that person's key. A song's
+radio is the songs listed as similar to it, found in the catalog, or in your library when
+the catalog lacks one. An artist's radio, and an album's, mixes the top songs of the
+artist and of similar artists, and a compilation's those of its leading performers. An artist's similar
+artists, on its page, are the ones listed: your library's artist of that name if you have
+one, and the catalog's artist otherwise.
 
 A radio song that is in your library appears as your library's own entry. The others
 are catalog songs like those in search results, and they play and go into playlists and
-favorites the same way. Getting a radio adds nothing to your library.
+favorites the same way. Getting a radio adds nothing to your library. For music in your
+library, Navidrome's own radio fills up a radio that has fewer songs than the app asked
+for, after the similar songs, and Navidrome's own similar artists follow the listed ones
+on an artist's page. The rest of an artist's information, such as the biography and the
+pictures, stays Navidrome's.
 
-The first radio from an item waits no longer than a search (`[search] budget_seconds`)
-and starts with the songs found by then. Shijhon saves each radio and refreshes it in the
-background, so a radio asked for again answers at once and has the rest. A catalog
-artist's similar artists appear from the second time its page is opened.
+The first radio from an item answers as soon as its first songs are found, in their order:
+as many as the app asked for, or the first ten when finding more takes longer than a
+second. Placeholders, and songs of releases Shijhon matched to the catalog, are found in
+your library without asking the catalog, so they come at once. It never waits longer than
+a search (`[search] budget_seconds`), and then starts with the songs found by then.
+Shijhon finds the rest in the background, without taking all of what an add-on allows at
+once, saves each radio and refreshes it after a day (`[search] radio_max_age_days`), so a
+radio asked for again answers at once and has the rest. When an app asks for a few songs
+at a time, they are picked at random from the radio's most similar
+songs, so it does not get the same ones each time (`[search] radio_varied_picks`). An artist's page never waits for its similar artists: they appear from the second time it is opened.
 
-When ListenBrainz is off, a person without Last.fm gets Navidrome's empty answer. Everyone
-gets that answer while `[search] radio` is off. What Navidrome answers about the music in
-your library does not change. The [detailed
-rules](reference/how-it-works.md#radio-from-catalog-items) say how the two lists are
-combined, how ListenBrainz's songs are found and when a source is not asked. What is sent
-to Last.fm and ListenBrainz is listed under [privacy and
+When ListenBrainz is off, a person without Last.fm gets Navidrome's own answer, as before.
+Everyone gets that answer while `[search] radio` is off, and also whenever nothing similar
+is known. The [detailed rules](reference/how-it-works.md#radio-and-similar-artists) say how
+the two lists are combined, how ListenBrainz's songs are found and when a source is not
+asked. What is sent to Last.fm and ListenBrainz is listed under [privacy and
 security](privacy-and-security.md#network).
 
 ## Each artist of a joined credit
@@ -194,57 +219,56 @@ requests through the Subsonic API, which analyzers use. Navidrome's own website 
 limited this way, so use the account only for the analyzer. Every other account is
 unchanged ([in detail](reference/how-it-works.md#accounts-for-sound-analyzers)).
 
-## Matching and filling
+## Completing albums you own part of
 
-- Albums partly in your library are matched against the catalog when they are first
-  shown, and by a background pass over the whole library. A matched album is shown
-  complete, with the complete album's song count and length. Nothing else Navidrome says
-  about your own music is changed, and your files are never modified unless you turn on
-  **Also fix files in your music folder** ([above](#each-artist-of-a-joined-credit)).
-- When several releases fit an album, Shijhon picks the most likely. The dashboard's
-  Library page lists these picks, which can be changed there
-  ([`auto_pick`](configuration.md#fill-and-cleanup) turns picking off).
-- Uncertain matches, such as tracks found only on a compilation, go to the review list on
-  the Library page. Until one is settled, the album stays as it is, and searches and
-  artist pages show the catalog's versions next to it. Albums with no match are
-  listed under **No match** and checked again after seven days, or sooner when your files
-  or the matching rules change.
-- A matched album's missing tracks are written as placeholders into the same album when
-  you first use the album or one of those tracks. They are also added automatically for
-  albums you have enough of (3 songs, or a quarter of the album), depending on
-  `[fill] library_pass`:
-  - `"dry_run"`, the default: the pass records what it would fill, and fills nothing;
-  - `"on"`: the pass fills those albums, and so does opening one in an app;
-  - `"off"`: no pass; such an album is filled when it is shown.
-- A filled album can be filled again from another release that fits it (**Wrong
-  edition?** on the Library page). This works as long as nobody has used the songs the
-  first fill added.
-- When you use a catalog release of an album you already have in part, its missing tracks
-  are added to your album, keeping your files and song IDs. This happens only when exactly
-  one album fits.
+When you own part of an album, your apps show the whole album, with the complete song
+count and length, as soon as Shijhon has matched it with a catalog release. Albums are
+matched when an app first shows them, and by a slow background check of your whole
+library. The missing songs play from your add-ons. They are added to your library only
+when someone first plays, stars or saves one of them, or stars the album itself. Your own
+files never change unless you turn on **Also fix files in your music folder**
+([above](#each-artist-of-a-joined-credit)).
 
-The [detailed rules](reference/how-it-works.md#matching-and-filling) cover how a release is
-picked, what happens to song IDs after a change of edition, and when a catalog release
-joins an album you have.
+When several editions fit, Shijhon picks the most likely one. Until someone uses one of
+the added songs, an administrator can change the edition on the Library page, or choose
+**Don't complete** to leave the album with only its own songs. A changed edition is
+written ahead of use no more than the first one: its songs are added when someone next
+uses one. Once an added song has been used, the album keeps its edition, so favorites,
+playlists and play counts stay.
+
+An album that no release completes shows only your songs, and it can't be completed by
+hand. Albums without a match are checked again after a week, or when their files change,
+and searches and artist pages show the catalog's versions of them beside them. An album an
+administrator chose not to complete hides every catalog album of the same name and artist
+instead, whatever its edition, and their songs in search results, so apps never show two
+albums of one name. The few albums
+Shijhon cannot complete safely by itself, such as one whose release is already in your
+library as another album, or a completed album whose own files changed after songs were
+added to it, wait under **Needs a look** on the Library page.
+
+The [detailed rules](reference/how-it-works.md#completing-albums-you-own-part-of) cover
+how an edition is picked, what happens to song IDs after a change of edition, and when a
+catalog release joins an album you have.
 
 ### Track lists read again
 
 A release in your library keeps the track list the catalog had when it was added. The
-library pass reads these lists again from the catalog, about once a month, or once a week
-while a release is new. It adds tracks the catalog has added since as placeholders in the
-same album, and corrects the length of songs that have no audio yet. Nothing is removed or
-renumbered, and your own files never change. In dry run mode the pass only counts what it
-would do. The Library page shows what the latest readings added and corrected, and
+background check reads these lists again from the catalog, about once a month, or once a
+week while a release is new. It adds tracks the catalog has added since as placeholders in
+the same album, and corrects the length of songs that have no audio yet. Nothing is
+removed or renumbered, and your own files never change. The Library page shows what the
+latest readings added and corrected, and
 [`[fill] refresh_track_lists`](configuration.md#fill-and-cleanup) turns this off
 ([detailed rules](reference/how-it-works.md#track-lists-read-again)).
 
 ## The cleanup
 
-The cleanup is off by default. When it is on, it removes catalog releases and fills that
-nobody has used, after a set number of days. It takes out whole releases only. A release
+The cleanup is off by default. When it is on, it removes catalog releases, and songs
+added to complete your albums, that nobody has used, after a set number of days. It takes out whole releases only. A release
 is kept once a daily check has seen any user use it: a favorite, a rating, a play, a
 playlist entry, a queue, a bookmark or a share, even one undone since. The daily checks
 note these uses whether the cleanup is on or not. They read them through the [usage
 export](deployment.md#the-usage-export), so set that up early. A release taken out comes
 back, normally with the same song IDs, when an app uses one of its old IDs in a way that
-adds songs to the library. A removed fill leaves its album shown as complete.
+adds songs to the library. An album whose added songs were taken out is still shown
+complete, and they are added again when one of them is used.

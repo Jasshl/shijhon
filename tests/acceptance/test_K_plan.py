@@ -74,7 +74,7 @@ def test_add_ons_in_one_step_race_and_the_first_audio_plays(world: DeliveryWorld
     song, fakes, audio = world.placeholder_track("race", [slow, quick])
     fakes[slow].first_byte_delay = 0.8
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert time.monotonic() - started < 0.7
     # Both were asked at once; the slow one was stopped once the quick one's audio came.
     assert slow.requests("stream") and quick.requests("audio")
@@ -89,7 +89,7 @@ def test_a_step_without_audio_in_its_time_leads_to_the_next(world: DeliveryWorld
     song, fakes, audio = world.placeholder_track("step-time", [hanging, next_one])
     fakes[hanging].first_byte_delay = 6.0
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     took = time.monotonic() - started
     assert STEP <= took < STEP + 1.2
     assert latest(world).served == "Next"
@@ -100,12 +100,12 @@ def test_a_step_whose_add_ons_lack_the_song_ends_at_once(world: DeliveryWorld) -
     arrange(world, [lacking], [other])
     song, _, audio = world.placeholder_track("lacks", [other])
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert time.monotonic() - started < STEP
     # It said it lacks it: not asked for it again (a new routing, without the link kept).
     asked = len(lacking.requests())
     world.services.deliverer.forget(song)
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert len(lacking.requests()) == asked
     assert any("Lacking: did not have it" in step for step in latest(world).steps)
 
@@ -117,7 +117,7 @@ def test_an_add_on_that_keeps_timing_out_cools_down(world: DeliveryWorld) -> Non
         song, fakes, audio = world.placeholder_track(f"dead-{index}", [dead, alive])
         fakes[dead].first_byte_delay = 6.0
         before = len(dead.requests("stream"))
-        assert play(world, song) == audio.read_bytes()
+        assert play(world, song) == world.final_form(song, audio)
         asked = len(dead.requests("stream")) > before
         # Two timeouts in a row cool it down: the third song does not wait for it.
         assert asked == (index < 2), index
@@ -135,7 +135,7 @@ def test_a_ready_add_on_joins_a_slow_step(world: DeliveryWorld) -> None:
     deliverer.settings.ready_checks, deliverer.settings.ready_handover_seconds = True, 0.6
     try:
         started = time.monotonic()
-        assert play(world, song) == audio.read_bytes()
+        assert play(world, song) == world.final_form(song, audio)
         assert 0.6 <= time.monotonic() - started < 1.8
     finally:
         deliverer.settings.ready_checks, deliverer.settings.ready_handover_seconds = before
@@ -155,7 +155,7 @@ def test_ready_first_asks_a_ready_add_on_before_the_plan(world: DeliveryWorld) -
     before = (deliverer.settings.ready_checks, deliverer.settings.ready_handover_seconds)
     deliverer.settings.ready_checks, deliverer.settings.ready_handover_seconds = True, 0.0
     try:
-        assert play(world, song) == audio.read_bytes()
+        assert play(world, song) == world.final_form(song, audio)
     finally:
         deliverer.settings.ready_checks, deliverer.settings.ready_handover_seconds = before
     assert other.requests("stream") == []
@@ -197,7 +197,7 @@ def test_add_ons_that_all_cool_down_are_asked_all_the_same(world: DeliveryWorld)
     for source in sources:
         world.services.sources.cool_down(source.id, 30.0)
     try:
-        assert play(world, song) == audio.read_bytes()
+        assert play(world, song) == world.final_form(song, audio)
     finally:
         for source in sources:
             world.services.sources._fresh_start(source.id)
@@ -215,7 +215,7 @@ def test_an_app_s_probe_races_too(world: DeliveryWorld) -> None:
     probe = world.client().request("stream", {"id": song}, http_method="HEAD")
     assert probe.status_code == 200
     assert time.monotonic() - started < 0.7
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert latest(world).served == "Probe-Quick"
 
 
@@ -228,7 +228,7 @@ def test_an_add_on_asked_keeps_trying_when_the_next_step_joins(world: DeliveryWo
     fakes[first].first_byte_delay = STEP + 0.6
     fakes[joining].first_byte_delay = 2.0
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert STEP + 0.6 <= time.monotonic() - started < STEP + 1.4
     assert joining.requests("stream")  # it had joined
     start = latest(world)
@@ -247,7 +247,7 @@ def test_a_step_s_time_is_its_longest_including_the_default(world: DeliveryWorld
     song, fakes, audio = world.placeholder_track("longest-step", [timed, plain, after])
     fakes[timed].first_byte_delay = fakes[plain].first_byte_delay = 6.0
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert STEP <= time.monotonic() - started < STEP + 1.2
     assert latest(world).served == "After"
 
@@ -260,7 +260,7 @@ def test_the_next_step_joins_at_once_when_every_add_on_asked_has_failed(
     song, fakes, audio = world.placeholder_track("failed-at-once", [failing, other])
     fakes[failing].stream_status = 502
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert time.monotonic() - started < 1.0  # not its step's 3 s
     assert latest(world).served == "Other-2"
 
@@ -270,7 +270,7 @@ def _usual(world: DeliveryWorld, slow: FakeAddon, fast: FakeAddon, key: str) -> 
     for index in range(2):
         song, fakes, audio = world.placeholder_track(f"{key}-{index}", [slow])
         fakes[slow].first_byte_delay = 0.7
-        assert play(world, song) == audio.read_bytes()
+        assert play(world, song) == world.final_form(song, audio)
 
 
 @pytest.mark.parametrize("own", [None, 1.0])
@@ -286,7 +286,7 @@ def test_slow_is_judged_against_the_usual_time(world: DeliveryWorld, own: float 
     song, fakes, audio = world.placeholder_track(f"judged-{own}", [slow, fast])
     fakes[slow].first_byte_delay = 3.0
     fakes[fast].first_byte_delay = 0.5
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert latest(world).served == fast.name
     counted = source(world, slow.name).stats.timeouts_since_delivery
     assert counted == (0 if own is None else 1)
@@ -325,7 +325,7 @@ def test_the_next_step_joins_once_the_step_before_has_ended(world: DeliveryWorld
     song, fakes, audio = world.placeholder_track("step-ended", [trying, third])
     fakes[trying].first_byte_delay = 8.0
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert first_asked(third) - started < STEP + 0.6  # not 2 x STEP
     assert latest(world).served == "Third"
 
@@ -344,9 +344,9 @@ def test_a_request_on_a_link_the_race_left_follows_the_race(world: DeliveryWorld
         time.sleep(0.1)
         began = time.monotonic()
         second = pool.submit(play, world, song)
-        assert second.result() == audio.read_bytes()
+        assert second.result() == world.final_form(song, audio)
         took = time.monotonic() - began
-        assert first.result() == audio.read_bytes()
+        assert first.result() == world.final_form(song, audio)
     assert took < STEP + 1.0  # not the slow add-on's time
     assert latest(world).served == "Wins"
 
@@ -371,11 +371,11 @@ def test_the_last_step_counts_the_default_step_time_as_its_own(
         for index in range(2):  # its usual time: 0.3 s
             history, fakes, audio = world.placeholder_track(f"last-{tag}-{index}", [slow])
             fakes[slow].first_byte_delay = 0.3
-            assert play(world, history) == audio.read_bytes()
+            assert play(world, history) == world.final_form(history, audio)
     song, fakes, audio = world.placeholder_track(f"last-{tag}", [slow, fast])
     fakes[slow].first_byte_delay = own
     fakes[fast].first_byte_delay = other
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert latest(world).served == fast.name
     assert source(world, slow.name).stats.timeouts_since_delivery == int(counted)
     assert any("slow: counted" in step for step in latest(world).steps) == counted
@@ -391,7 +391,7 @@ def test_waits_at_its_own_limits_are_not_its_slowness(world: DeliveryWorld) -> N
     world.server.call(lambda: sources.update(source(world, "Held-Back").id, limits=limits))
     song, fakes, audio = world.placeholder_track("held-back", [held, quick])
     fakes[quick].first_byte_delay = 0.5
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert latest(world).served == "Quick-2"
     assert source(world, "Held-Back").stats.timeouts_since_delivery == 0
 
@@ -419,7 +419,7 @@ def test_a_failed_link_published_early_is_not_left_as_the_song_s(
         played = pool.submit(play, world, song)
         time.sleep(0.8)
         assert world.server.call(song_link) is None
-        assert played.result() == audio.read_bytes()
+        assert played.result() == world.final_form(song, audio)
     assert world.server.call(song_link) == slow.name
 
 
@@ -469,7 +469,7 @@ def test_in_a_play_an_add_on_s_request_may_take_until_apps_stop_waiting(
         song, fakes, audio = world.placeholder_track("past-request-timeout", [patient])
         fakes[patient].first_byte_delay = 2.0
         started = time.monotonic()
-        assert play(world, song) == audio.read_bytes()
+        assert play(world, song) == world.final_form(song, audio)
         assert 2.0 <= time.monotonic() - started < 4.0
         later, fakes, _ = world.placeholder_track("download-request-timeout", [patient])
         fakes[patient].first_byte_delay = 2.0
@@ -519,7 +519,7 @@ def test_an_add_on_that_needs_its_operator_to_sign_in_is_passed_over(
     fakes[signed_out].error_body = SIGN_IN
     started = time.monotonic()
     with collected("shijhon.delivery.playback") as lines:
-        assert play(world, song) == audio.read_bytes()
+        assert play(world, song) == world.final_form(song, audio)
     assert time.monotonic() - started < 1.5  # not its step's 3 s
     assert any(step.startswith(f"{signed_out.name}: needs sign-in") for step in latest(world).steps)
     found = source(world, signed_out.name)
@@ -534,7 +534,7 @@ def test_an_add_on_that_needs_its_operator_to_sign_in_is_passed_over(
     assert not [a for a in found.stats.recent if not a.delivered]
     asked = len(signed_out.requests("stream"))
     later, fakes, audio = world.placeholder_track(f"sign-in-{where}-later", [signed_out, other])
-    assert play(world, later) == audio.read_bytes()
+    assert play(world, later) == world.final_form(later, audio)
     assert len(signed_out.requests("stream")) == asked  # passed over for now
     assert f"{signed_out.name}: needs sign-in" in latest(world).steps
     # Its window over, it is asked again - and says so again: not logged a second time.
@@ -546,18 +546,18 @@ def test_an_add_on_that_needs_its_operator_to_sign_in_is_passed_over(
         fakes[signed_out].first_byte_status = 503
     fakes[signed_out].error_body = SIGN_IN
     with collected("shijhon.delivery.playback") as more:
-        assert play(world, again) == audio.read_bytes()
+        assert play(world, again) == world.final_form(again, audio)
     assert len(signed_out.requests("stream")) > asked
     said = [line for line in lines + more if "needs its operator to sign in" in line]
     assert len(said) == 1
     # A lookup's answer (it lacks a song) does not say it is signed in again; audio does.
     world.services.sources._signing_in.pop(found.id)
     lacked, fakes, audio = world.placeholder_track(f"sign-in-{where}-lacked", [other])
-    assert play(world, lacked) == audio.read_bytes()
+    assert play(world, lacked) == world.final_form(lacked, audio)
     assert world.services.sources.attention(found.id) is not None
     world.services.sources._signing_in.pop(found.id, None)
     fine, fakes, audio = world.placeholder_track(f"sign-in-{where}-fine", [signed_out, other])
-    assert play(world, fine) == audio.read_bytes()
+    assert play(world, fine) == world.final_form(fine, audio)
     assert latest(world).served == signed_out.name
     assert world.services.sources.attention(found.id) is None
     # Once it answers otherwise (its operator signed in), it is no longer noted so.

@@ -279,14 +279,33 @@ def _through(
 
 def _wait(http: httpx.Client, deadline: float, wait: float) -> None:
     while True:
-        try:
-            if http.get("/ping", timeout=5).status_code == 200:
-                return
-        except httpx.HTTPError:
-            pass
+        if _answers(http):
+            return
         if time.monotonic() > deadline:
             raise Unsettled(f"Navidrome does not answer after {wait:g} seconds")
         time.sleep(1)
+
+
+def _answers(http: httpx.Client) -> bool:
+    """Whether Navidrome answers: its heartbeat, at the root of its address also when it
+    runs under a BaseURL (the path of ``url``, which every other request goes under); or,
+    where only that path reaches it (a proxy in front that publishes its BaseURL alone),
+    its Subsonic ping there - any answer of the Subsonic API, also one that asks for
+    credentials, says it is up."""
+    try:
+        heartbeat = http.base_url.copy_with(raw_path=b"/ping")
+        if http.get(heartbeat, timeout=5).status_code == 200:
+            return True
+    except httpx.HTTPError:
+        pass
+    if http.base_url.raw_path.rstrip(b"/") in (b"", b"/"):
+        return False  # (at the root: the heartbeat was the one)
+    try:
+        answer = http.get("/rest/ping.view", params={"f": "json"}, timeout=5)
+        body = answer.json() if answer.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        return False
+    return isinstance(body, dict) and isinstance(body.get("subsonic-response"), dict)
 
 
 def _new_password(path: Path) -> bool:

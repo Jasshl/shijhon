@@ -1,4 +1,5 @@
-"""Catalog albums and an artist's releases added to an account's library for an agent.
+"""Catalog albums and an artist's releases added to an account's library: for an agent,
+and for the account itself on the dashboard's Collection page (``OWNER``).
 
 What an agent adds is added as the account's own action is: each release goes through the
 commits (``views/commits.py``: into the owned album it completes, else as a catalog album,
@@ -12,6 +13,11 @@ A request is accepted once under the agent's idempotency key and kept
 release, and at the engine's write gates, the agent's grant is checked again: revoked, or
 without the permission, the request stops and what is left is not added. A restart goes
 on where it stopped: adding a release that is in the library writes nothing.
+
+A request the account made itself on the dashboard has no agent (its ``creator`` is
+``OWNER``, empty): the signed-in session is its authority when it is accepted, and from
+then on the account's saved sign-in, checked with Navidrome where an agent's grant is.
+Everything else is the same: the commits, the daily cap, the key, the results.
 
 Bounds: a request names at most ``MAX_RELEASES`` releases, an account has at most
 ``MAX_OPEN`` unfinished requests, and an artist stands for the releases the artist's page
@@ -30,6 +36,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
+import aiosqlite
 import anyio
 from mcp.server import MCPServer
 from mcp.types import CallToolResult, ToolAnnotations
@@ -68,6 +75,7 @@ WORK_SECONDS = 60.0  # the worker looks for work this often without being told
 RETRY_SECONDS = 30.0  # ... and this long after Navidrome did not answer
 DESCRIBE_SECONDS = 8.0  # a preview's wait for the catalog to describe named albums
 UNFINISHED = ("queued", "running")
+OWNER = ""  # a request's creator when the account itself asked, on the dashboard
 CATALOG_SETUP = "A Navidrome administrator chooses a catalog on the Catalog page."
 Kind = Literal["album", "ep", "single", "compilation"]
 KINDS: tuple[Kind, ...] = ("album", "ep", "single", "compilation")
@@ -78,7 +86,7 @@ REASONS = {
     "not_found": "The catalog has no such album.",
     "catalog_unavailable": "The catalog did not answer. Ask for it again later, in a new request.",
     "album_collision": "It conflicts with an album the library already has. An "
-    "administrator can look at that album on the Library page.",
+    "administrator can look at that album.",
     "owned_fill": "It completes an album in the library whose missing songs could not be "
     "added now.",
     "selection_changed": "The catalog's release changed while it was added. Ask for it "
@@ -302,17 +310,29 @@ class LibraryAdditions:
         key: str,
         canonical: str,
         items: list[dict[str, Any]],
+        *,
+        guard: Callable[[aiosqlite.Connection], Awaitable[object]] | None = None,
     ) -> tuple[str, bool]:
         """Keep a request for the worker: (its ID, whether it is new). The caller holds the
-        service's changes, as for a playlist request: a revocation is ordered with it."""
+        service's changes, as for a playlist request: a revocation is ordered with it.
+        ``guard``: the caller's own authority (a dashboard session still signed in),
+        checked in the transaction that accepts the request - and before a request
+        accepted earlier is answered again - so that a caller whose authority ended
+        meanwhile enqueues nothing for the account."""
+        if guard is not None:
+            async with self.store.transaction() as db:
+                await guard(db)
         replayed = await self.replay(owner, creator, key, canonical)
         if replayed is not None:
             return replayed, False
-        await self.service.requests.grant(creator, "add")
+        if creator != OWNER:
+            await self.service.requests.grant(creator, "add")
         if not 1 <= len(items) <= MAX_RELEASES:
             raise RequestError(f"Add 1 to {MAX_RELEASES} releases in one request.")
         ident, now = secrets.token_hex(12), time.time()
         async with self.store.transaction() as db:
+            if guard is not None:
+                await guard(db)
             cursor = await db.execute(
                 "SELECT count(*) AS n FROM library_additions WHERE owner=?"
                 " AND state IN ('queued','running')",
@@ -454,7 +474,21 @@ class LibraryAdditions:
     async def _authorized(self, request: dict[str, Any]) -> tuple[Connection, Principal]:
         """The account's connection and its current identity while the agent that asked
         may still add to its library; else ``Stopped``. Navidrome not answering is no
-        answer (``UpstreamUnavailable``)."""
+        answer (``UpstreamUnavailable``). The account's own request (``OWNER``) stands
+        while its saved sign-in does."""
+        if request["creator"] == OWNER:
+            try:
+                connection = await self.service.connection(request["owner"])
+                principal = await self.service.client.principal(connection)
+            except UpstreamUnavailable:
+                raise
+            except PlaylistError:
+                raise Stopped(
+                    "The account's saved sign-in is no longer valid. Sign in again."
+                ) from None
+            if connection.user_id != request["owner"] or principal.user_id != request["owner"]:
+                raise Stopped("The account's saved sign-in is no longer valid. Sign in again.")
+            return connection, principal
         try:
             connection, _ = await self.service.requests.grant(request["creator"], "add")
             if connection.user_id != request["owner"]:

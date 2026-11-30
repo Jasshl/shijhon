@@ -126,7 +126,7 @@ def test_a_quick_primary_is_used(
 ) -> None:
     song, fakes, audio = world.placeholder_track("p-quick", list(sources.values()))
     fakes[sources["b"]].ready = True
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert sources["primary"].requests("audio")
     for name in ("a", "b", "reliable"):
         assert sources[name].requests("stream") == [], name
@@ -141,7 +141,7 @@ def test_a_slow_primary_gives_way_to_a_ready_source(
     fakes[sources["a"]].ready = False
     fakes[sources["b"]].ready = True
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert PRIMARY_BUDGET <= time.monotonic() - started < PRIMARY_BUDGET + 1.5
     assert sources["b"].requests("audio")
     # The checks ran while the primary was trying; the switch came after the short budget.
@@ -166,7 +166,7 @@ def test_without_a_ready_source_the_primary_keeps_its_chance(
     fakes[sources["a"]].ready = False
     fakes[sources["b"]].ready = None
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert time.monotonic() - started >= PRIMARY_BUDGET + 1.0
     for name in ("a", "b", "reliable"):
         assert sources[name].requests("stream") == [], name
@@ -181,7 +181,7 @@ def test_a_hanging_primary_falls_back_to_the_reliable_source_after_the_budget(
     fakes[sources["primary"]].resolve_delay = HANG
     fakes[sources["a"]].ready = fakes[sources["b"]].ready = False  # "not now": they go last
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert BUDGET <= time.monotonic() - started < BUDGET + 2.0
     assert sources["reliable"].requests("audio")
     # The next step joins once the primary's step has had its time.
@@ -202,7 +202,7 @@ def test_a_primary_hanging_at_the_first_byte_times_out_too(
     fakes[sources["primary"]].first_byte_delay = HANG
     fakes[sources["a"]].ready = fakes[sources["b"]].ready = False  # "not now": they go last
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert BUDGET <= time.monotonic() - started < BUDGET + 2.0
     assert sources["reliable"].requests("audio")
     primary = source(world, "Primary")
@@ -219,7 +219,7 @@ def test_a_primary_with_a_longer_step_gets_it(
     song, fakes, audio = world.placeholder_track("p-own", list(sources.values()))
     fakes[sources["primary"]].first_byte_delay = BUDGET + 0.5
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert time.monotonic() - started >= BUDGET + 0.5
     assert sources["reliable"].requests("stream") == []
     assert logged(playback_log, "playing 'Title p-own Song 1' from Primary")
@@ -232,7 +232,7 @@ def test_concurrent_requests_share_one_routing(
     fakes[sources["primary"]].resolve_delay = PRIMARY_BUDGET + 0.5  # slow to prepare
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(lambda _: play(world, song), range(2)))
-    assert results == [audio.read_bytes()] * 2
+    assert results == [world.final_form(song, audio)] * 2
     # One resolution at the primary, and nothing asked of the fallbacks.
     assert len(sources["primary"].requests("stream")) == 1
     for name in ("a", "b", "reliable"):
@@ -246,7 +246,7 @@ def test_a_disabled_primary_is_skipped(
     world.server.call(lambda: world.services.sources.set_enabled(primary.id, False))
     song, _, audio = world.placeholder_track("p-disabled", list(sources.values()))
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert time.monotonic() - started < 1.5
     assert sources["primary"].requests() == []
     assert logged(playback_log, "playing 'Title p-disabled Song 1' from Checker-A")
@@ -259,7 +259,7 @@ def test_a_primary_without_the_track_is_passed_at_once(
     fakes[sources["primary"]].available = False
     fakes[sources["a"]].ready = True
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert time.monotonic() - started < 1.5
     assert sources["a"].requests("audio")
     assert source(world, "Primary").stats.timeouts_since_delivery == 0
@@ -272,12 +272,12 @@ def test_repeated_primary_timeouts_cool_the_primary_down(
     for _, fakes, _ in tracks:
         fakes[sources["primary"]].resolve_delay = HANG
     for song, _, audio in tracks[:2]:
-        assert play(world, song) == audio.read_bytes()
+        assert play(world, song) == world.final_form(song, audio)
     assert logged(playback_log, "source Primary timed out 2 times without delivering; cooling")
     sources["primary"].clear()
     song, _, audio = tracks[2]
     started = time.monotonic()
-    assert play(world, song) == audio.read_bytes()
+    assert play(world, song) == world.final_form(song, audio)
     assert time.monotonic() - started < 1.5  # no wait for the hanging primary
     assert sources["primary"].requests() == []
     assert stepped(world, "Title p-cool-3 Song 1", "Primary: cooling down")
@@ -303,7 +303,7 @@ def test_the_timeout_threshold_is_a_setting(
     try:
         song, fakes, audio = world.placeholder_track("p-threshold", list(sources.values()))
         fakes[sources["primary"]].resolve_delay = HANG
-        assert play(world, song) == audio.read_bytes()
+        assert play(world, song) == world.final_form(song, audio)
         assert logged(playback_log, "source Primary timed out 1 times without delivering")
     finally:
         settings.cooldown_timeouts = 2
@@ -468,8 +468,10 @@ def test_fetches_ahead_go_to_the_primary_one_at_a_time_after_the_played_song(
             current = pool.submit(play, world, tracks[0][0], "ahead-client")
             time.sleep(0.1)
             ahead = [pool.submit(play, world, song, "ahead-client") for song, _, _ in tracks[1:]]
-            assert current.result() == tracks[0][2].read_bytes()
-            assert [f.result() for f in ahead] == [audio.read_bytes() for _, _, audio in tracks[1:]]
+            assert current.result() == world.final_form(tracks[0][0], tracks[0][2])
+            assert [f.result() for f in ahead] == [
+                world.final_form(song, audio) for song, _, audio in tracks[1:]
+            ]
     finally:
         gate.window = 0.0
     isrcs = [next(iter(fakes.values())).isrc for _, fakes, _ in tracks]
@@ -543,7 +545,7 @@ def test_two_songs_asked_for_together_both_start_at_once(
         for connection in connections:
             connection.close()
         client.close()
-    assert content == played_audio.read_bytes()
+    assert content == world.final_form(played, played_audio)
     assert took < 1.5  # never behind the other song's 2 s routing
     assert not logged(playback_log, "fetched ahead 'Title p-together-")
     assert [line for line in access if "rest stream c=two-elements GET 206" in line
@@ -578,8 +580,10 @@ def test_a_fetch_ahead_the_primary_cannot_serve_is_routed_as_usual(
             played = pool.submit(play, world, tracks[0][0], "fallback-client")
             time.sleep(0.1)
             ahead = [pool.submit(play, world, song, "fallback-client") for song, _, _ in tracks[1:]]
-            assert played.result() == tracks[0][2].read_bytes()
-            assert [f.result() for f in ahead] == [audio.read_bytes() for _, _, audio in tracks[1:]]
+            assert played.result() == world.final_form(tracks[0][0], tracks[0][2])
+            assert [f.result() for f in ahead] == [
+                world.final_form(song, audio) for song, _, audio in tracks[1:]
+            ]
     finally:
         gate.window = 0.0
     isrcs = [next(iter(fakes.values())).isrc for _, fakes, _ in tracks]
@@ -610,8 +614,10 @@ def test_a_fetch_ahead_while_the_primary_cools_down_goes_to_the_next_add_on(
             time.sleep(0.1)
             world.services.sources.cool_down(primary.id, 30.0)  # after the played song began
             ahead = [pool.submit(play, world, song, "cool-client") for song, _, _ in tracks[1:]]
-            assert played.result() == tracks[0][2].read_bytes()
-            assert [f.result() for f in ahead] == [audio.read_bytes() for _, _, audio in tracks[1:]]
+            assert played.result() == world.final_form(tracks[0][0], tracks[0][2])
+            assert [f.result() for f in ahead] == [
+                world.final_form(song, audio) for song, _, audio in tracks[1:]
+            ]
     finally:
         gate.window = 0.0
         world.services.sources.cool_down(primary.id, 0.0)
@@ -688,8 +694,10 @@ def test_during_a_primary_outage_the_next_song_is_prepared_first(
                 until(lambda count=count: len(waiting()) == count)  # each seen waiting
             assert waiting() == [queue[3], queue[2], queue[1]]
             gate.report = report
-            assert played.result() == tracks[0][2].read_bytes()
-            assert [f.result() for f in ahead] == [tracks[n][2].read_bytes() for n in (3, 2, 1)]
+            assert played.result() == world.final_form(tracks[0][0], tracks[0][2])
+            assert [f.result() for f in ahead] == [
+                world.final_form(tracks[n][0], tracks[n][2]) for n in (3, 2, 1)
+            ]
     finally:
         gate.window, gate.report = 0.0, report
         settings.availability_timeout_seconds = timeout

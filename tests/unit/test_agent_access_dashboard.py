@@ -374,12 +374,13 @@ async def test_agent_access_off_for_an_administrator_and_for_anyone_else(tmp_pat
     await app.startup()
     try:
         assert app.agents is None
+        # An administrator gets a quiet line to turn it on; anyone else sees nothing of it.
         admin = await _playlists_page(app, person(True))
-        assert "Agent access is off in this installation" in admin
-        assert 'href="/shijhon/agent-access">Agent access</a> to turn it on' in admin
+        assert 'id="agents-title"' not in admin
+        assert "once agent access is on" in admin
+        assert 'href="/shijhon/agent-access">Turn it on in Agent access</a>' in admin
         listener = await _playlists_page(app, person(False))
-        assert "An administrator can turn it on." in listener
-        assert "/shijhon/agent-access" not in listener
+        assert 'id="agents-title"' not in listener and "agent access" not in listener.lower()
         page = bytes(
             (await app.dashboard._section_render(person(True), "agent-access", "agents")).body
         ).decode()
@@ -573,7 +574,7 @@ async def test_revoking_an_agent_over_http_needs_no_navidrome(
     signed-in session and its form token are enough, for the account's own agents only.
     Other personal forms still need the check, and a form without its token is refused."""
     from shijhon.access import AccessDenied, AccessService, AccessUnavailable
-    from shijhon.dashboard.app import SESSION_COOKIE
+    from shijhon.dashboard.core import SESSION_COOKIE
     from shijhon.playlists.model import Definition
 
     app = ShijhonApp(_settings(tmp_path))

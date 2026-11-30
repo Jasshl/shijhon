@@ -4,6 +4,7 @@ concurrent materialization of one release."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shutil
 import sys
@@ -15,6 +16,7 @@ from typing import Any
 import anyio
 import pytest
 
+from shijhon.dashboard import credits
 from shijhon.delivery.download_first import kept_suffix
 from shijhon.placeholders import layout as layout_module
 from shijhon.placeholders import tags as tagging
@@ -60,6 +62,46 @@ async def test_recovery_from_marker_tags(navidrome: NavidromeInstance, tmp_path:
         assert song is not None and song["path"].endswith(".flac")
         again = await recover(parts.engine)
         assert (again.releases, again.placeholders) == (0, 0)
+
+
+async def test_a_rebuild_from_the_files_keeps_a_licensed_release_s_credit(
+    navidrome: NavidromeInstance, tmp_path: Path
+) -> None:
+    """A licensed compilation, its second song's audio delivered as MP4, rebuilt into a new
+    database from its files alone: the credits page lists it again with its license and
+    source, and each song's own artist."""
+    base = catalog_release("r-credit", "Recovered Credit", "Various Artists", 3)
+    tracks = tuple(
+        dataclasses.replace(track, artist=f"Guest {n}") for n, track in enumerate(base.tracks, 1)
+    )
+    release = dataclasses.replace(
+        base,
+        tracks=tracks,
+        license="CC BY 4.0",
+        license_url="https://creativecommons.org/licenses/by/4.0/",
+        source_url="https://archive.org/details/an-invented-item",
+    )
+    async with engine_for(navidrome, tmp_path / "first") as parts:
+        result = await parts.engine.materialize(release)
+        delivered = tmp_path / "delivered.m4a"
+        shutil.copyfile(tone(frequency_for("recover-credit"), 3, "m4a"), delivered)
+        await parts.engine.replace_with_delivered(result.created[release.tracks[1].ref], delivered)
+        before, total = await credits.page_of(parts.store, 1)
+        assert total == 1
+
+    async with engine_for(navidrome, tmp_path / "second") as parts:
+        report = await recover(parts.engine)
+        assert report.releases >= 1 and report.placeholders >= 3  # (the module's others too)
+        after, total = await credits.page_of(parts.store, 1)
+        assert total == 1
+        (listed,) = after
+        assert {k: listed[k] for k in ("license", "license_url", "source_url")} == {
+            "license": "CC BY 4.0",
+            "license_url": "https://creativecommons.org/licenses/by/4.0/",
+            "source_url": "https://archive.org/details/an-invented-item",
+        }
+        assert sorted(t["artist"] for t in listed["tracks"]) == ["Guest 1", "Guest 2", "Guest 3"]
+        assert sorted(t["artist"] for t in before[0]["tracks"]) == ["Guest 1", "Guest 2", "Guest 3"]
 
 
 @pytest.mark.parametrize(

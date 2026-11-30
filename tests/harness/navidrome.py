@@ -252,8 +252,14 @@ class NavidromeInstance:
         self._port_tries = 0
 
     @property
-    def base_url(self) -> str:
+    def origin(self) -> str:
         return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def base_url(self) -> str:
+        """Its address: with its ``BaseURL`` as the path when it runs with one
+        (``env={"ND_BASEURL": "/music"}``)."""
+        return self.origin + (self.extra_env.get("ND_BASEURL") or "")
 
     @property
     def log_path(self) -> Path:
@@ -303,7 +309,8 @@ class NavidromeInstance:
                     return
                 raise RuntimeError(f"navidrome exited:\n{self.log_path.read_text()[-4000:]}")
             try:
-                answered = httpx.get(f"{self.base_url}/ping", timeout=1).status_code == 200
+                # (Its heartbeat is at the root, also with a BaseURL.)
+                answered = httpx.get(f"{self.origin}/ping", timeout=1).status_code == 200
                 if answered and ended(self._alive):
                     continue  # another process answered on its port: the branch above retries
                 if answered:

@@ -8,22 +8,36 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Callable
 from contextlib import nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
+from urllib.parse import parse_qsl
 
 import anyio
 import httpx
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack, ReleaseKind
 from shijhon.config import PlaylistSettings
+from shijhon.navidrome.client import NavidromeService
+from shijhon.playlists import client as owner_client
 from shijhon.playlists.ai import Curator, plain, run_process
-from shijhon.playlists.client import OwnerClient
+from shijhon.playlists.client import REFUSAL_HOLD, UNAVAILABLE_HOLD, OwnerClient, Refusals
 from shijhon.playlists.history import History
-from shijhon.playlists.model import Connection, Definition, PlaylistError, Track, fingerprint
+from shijhon.playlists.model import (
+    REFUSED_FOR_NOW,
+    Connection,
+    Definition,
+    PlaylistError,
+    SignInRefused,
+    Track,
+    UpstreamUnavailable,
+    fingerprint,
+)
 from shijhon.playlists.repository import Repository
 from shijhon.playlists.resolve import choose
 from shijhon.playlists.service import Playlists
@@ -36,12 +50,12 @@ from shijhon.views.commits import CommitError
     [
         (
             "could not add the catalog album: the placeholders joined another album",
-            "conflicts with an existing library album",
+            "conflicts with an album already in the library",
             "album_collision",
         ),
         (
             "could not add the album's missing songs",
-            "missing tracks could not be added",
+            "missing songs could not be added now",
             "owned_fill",
         ),
         (
@@ -49,12 +63,12 @@ from shijhon.views.commits import CommitError
             "could not be prepared",
             "library_preparation",
         ),
-        ("private-adapter-secret", "settled Library decision", "owned_decision"),
+        ("private-adapter-secret", "album that is not completed", "owned_decision"),
         ("private-adapter-secret", "with confidence", "owned_ambiguous"),
         ("private-adapter-secret", "cannot safely complete", "owned_incompatible"),
-        ("private-adapter-secret", "saved match", "owned_plan"),
+        ("private-adapter-secret", "completed from another edition", "owned_plan"),
         ("private-adapter-secret", "will not be expanded", "owned_complete"),
-        ("private-adapter-secret", "waiting before retry", "owned_retry"),
+        ("private-adapter-secret", "tried again later", "owned_retry"),
         ("private-adapter-secret", "Generate again", "selection_changed"),
     ],
 )
@@ -169,33 +183,443 @@ def test_matched_edition_requires_one_unchanged_corroborated_recording(
     anyio.run(run)
 
 
+def _service_account(link: Callable[[httpx.Request], httpx.Response]) -> NavidromeService:
+    """Shijhon's service account against a fake Navidrome: its own sign-in, then ``link``
+    answers Navidrome's Last.fm link route."""
+    native = NavidromeService("http://native.invalid", "shijhon", "synthetic-service")
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/auth/login":
+            assert json.loads(request.content)["username"] == "shijhon"
+            return httpx.Response(200, json={"isAdmin": True, "token": "service-jwt"})
+        return link(request)
+
+    native.http = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    return native
+
+
+def test_native_history_key_is_read_with_the_service_account() -> None:
+    """Navidrome's Last.fm key is the installation's: Shijhon's service account reads it,
+    so no person's password or sign-in is needed."""
+
+    async def check() -> None:
+        seen: list[httpx.Request] = []
+
+        def link(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(
+                200, json={"apiKey": " invented-key ", "status": False, "linkToken": "theirs"}
+            )
+
+        native = _service_account(link)
+        client = OwnerClient(native)
+        try:
+            assert (await client.history_key()).get_secret_value() == "invented-key"
+            (request,) = seen
+            assert request.method == "GET"
+            assert str(request.url) == "http://native.invalid/api/lastfm/link"
+            assert request.headers["x-nd-authorization"] == "Bearer service-jwt"
+        finally:
+            await client.aclose()
+            await native.aclose()
+
+    anyio.run(check)
+
+
 @pytest.mark.parametrize(
     ("code", "body"),
-    [(200, {"apiKey": ""}), (200, []), (404, {}), (302, {}), (200, {"apiKey": 123})],
+    [
+        (200, {"apiKey": ""}),
+        (200, []),
+        (404, {}),
+        (302, {}),
+        (200, {"apiKey": 123}),
+        # Only Navidrome's 200 answer counts, whatever another one carries.
+        (302, {"apiKey": "invented-key"}),
+        (203, {"apiKey": "invented-key"}),
+    ],
 )
 def test_native_history_key_refuses_unavailable_responses(code: int, body: Any) -> None:
     async def check() -> None:
-        client = OwnerClient(SimpleNamespace(socket=None, base_url="http://native.invalid"))
-        await client.http.aclose()
         seen = []
 
-        def response(request: httpx.Request) -> httpx.Response:
+        def link(request: httpx.Request) -> httpx.Response:
             seen.append(request)
-            assert request.method == "GET"
             assert str(request.url) == "http://native.invalid/api/lastfm/link"
-            assert request.headers["x-nd-authorization"] == "Bearer invented-owner-jwt"
             return httpx.Response(
                 code, json=body, headers={"location": "https://unrelated.invalid/secret"}
             )
 
-        client.http = httpx.AsyncClient(transport=httpx.MockTransport(response))
+        native = _service_account(link)
+        client = OwnerClient(native)
         try:
             with pytest.raises(PlaylistError, match="key is unavailable"):
-                await client.history_key("invented-owner-jwt")
+                await client.history_key()
             assert len(seen) == 1
-            with pytest.raises(PlaylistError):
-                await client.history_key("")
-            assert len(seen) == 1
+        finally:
+            await client.aclose()
+            await native.aclose()
+
+    anyio.run(check)
+
+
+def test_refused_saved_sign_in_says_to_sign_in_again() -> None:
+    """Navidrome's "wrong username or password" for a saved salted token is also its answer
+    while its login limit holds, and each refused check counts towards that limit: the
+    token is not offered again for a minute, and the message stays "try again shortly, or
+    sign in again", also when it is refused again later (repeated refusals don't prove a
+    password change). It never asks for the password on a page."""
+
+    async def check() -> None:
+        client = OwnerClient(SimpleNamespace(socket=None, base_url="http://native.invalid"))
+        await client.http.aclose()
+        now = [1000.0]
+        client.refusals = Refusals(clock=lambda: now[0])
+        asked: list[str] = []
+        accept = {"working"}
+
+        def refuse(request: httpx.Request) -> httpx.Response:
+            asked.append(request.url.path)
+            fields = dict(parse_qsl(request.content.decode()))
+            if fields["t"] in accept:
+                user = {"username": "invented", "folder": [1]}
+                return httpx.Response(
+                    200, json={"subsonic-response": {"status": "ok", "user": user}}
+                )
+            code = 40 if request.url.path == "/rest/getUser" else 70
+            return httpx.Response(
+                200,
+                json={
+                    "subsonic-response": {
+                        "status": "failed",
+                        "error": {"code": code, "message": "remote text"},
+                    }
+                },
+            )
+
+        client.http = httpx.AsyncClient(transport=httpx.MockTransport(refuse))
+        saved = connection()
+        try:
+            with pytest.raises(SignInRefused) as refused:
+                await client.validate(saved)
+            assert str(refused.value) == REFUSED_FOR_NOW
+            assert client.refused_lately(saved)
+            # Not offered again within the minute: Navidrome is not asked.
+            for _ in range(3):
+                with pytest.raises(SignInRefused) as held:
+                    await client.validate(saved)
+                assert str(held.value) == REFUSED_FOR_NOW
+            assert asked == ["/rest/getUser"]
+            # Refused again after the minute: still the conditional message.
+            now[0] += REFUSAL_HOLD
+            with pytest.raises(SignInRefused) as again:
+                await client.validate(saved)
+            assert str(again.value) == REFUSED_FOR_NOW
+            assert len(asked) == 2
+            # Another token of the account is asked about at once (a newer sign-in).
+            other = saved.model_copy(update={"token": SecretStr("working")})
+            client.native = SimpleNamespace(
+                base_url="http://native.invalid", library_id=1, socket=None
+            )
+            client.principal = AsyncMock()  # type: ignore[method-assign]
+            await client.validate(other)
+            assert len(asked) == 3 and not client.refused_lately(other)
+            with pytest.raises(PlaylistError) as unrelated:
+                await client.call(other.model_copy(update={"token": SecretStr("x")}), "ping")
+            assert not isinstance(unrelated.value, SignInRefused)
+            assert "remote text" not in str(unrelated.value)
+        finally:
+            await client.aclose()
+
+    anyio.run(check)
+
+
+def test_one_check_of_a_token_at_a_time_across_owner_clients() -> None:
+    """Playlists and Downloads keep one record of Navidrome's answers per Navidrome. While
+    the first check of a token has no answer yet, other checks of it (from either) wait for
+    it instead of asking too, so a burst after a password change spends one failed login.
+    A different token is asked about meanwhile."""
+
+    async def check() -> None:
+        native = SimpleNamespace(socket=None, base_url="http://shared-limit.invalid")
+        playlists, downloads = OwnerClient(native), OwnerClient(native)  # type: ignore[arg-type]
+        assert playlists.refusals is downloads.refusals
+        other = OwnerClient(SimpleNamespace(socket=None, base_url="http://other.invalid"))  # type: ignore[arg-type]
+        assert other.refusals is not playlists.refusals  # (another Navidrome)
+        await other.aclose()
+        asked: list[str] = []
+        first_asked, answer = anyio.Event(), anyio.Event()
+
+        async def navidrome(request: httpx.Request) -> httpx.Response:
+            token = dict(parse_qsl(request.content.decode()))["t"]
+            asked.append(token)
+            if token == "stale":
+                first_asked.set()
+                await answer.wait()
+                failed = {"status": "failed", "error": {"code": 40, "message": "wrong"}}
+                return httpx.Response(200, json={"subsonic-response": failed})
+            return httpx.Response(200, json={"subsonic-response": {"status": "ok"}})
+
+        for client in (playlists, downloads):
+            await client.http.aclose()
+            client.http = httpx.AsyncClient(transport=httpx.MockTransport(navidrome))
+        stale = connection(token="stale")
+        refused: list[str] = []
+
+        async def ask(client: OwnerClient) -> None:
+            try:
+                await client.call(stale, "ping")
+            except SignInRefused as exc:
+                refused.append(str(exc))
+
+        try:
+            async with anyio.create_task_group() as group:
+                for client in (playlists, downloads, playlists, downloads, downloads):
+                    group.start_soon(ask, client)
+                await first_asked.wait()
+                await anyio.sleep(0.05)
+                assert asked == ["stale"]  # the others wait for its answer
+                await downloads.call(connection(token="fresh"), "ping")  # (another token)
+                assert asked == ["stale", "fresh"]
+                answer.set()
+            assert refused == [REFUSED_FOR_NOW] * 5
+            assert asked == ["stale", "fresh"]
+            assert playlists.refused_lately(stale) and downloads.refused_lately(stale)
+        finally:
+            for client in (playlists, downloads):
+                await client.aclose()
+
+    anyio.run(check)
+
+
+def test_a_burst_with_a_token_accepted_just_now_costs_one_failed_login() -> None:
+    """Navidrome accepted the saved token a moment ago, and the password changes: a burst
+    of Playlists, Downloads and worker calls with it still goes to Navidrome one at a time,
+    so the first refusal stops the rest and the burst costs one failed login of the account
+    (Navidrome's limit counts them for the username, whatever the token), not one each. A
+    token Navidrome accepts goes one call at a time too, never side by side."""
+
+    async def check() -> None:
+        native = SimpleNamespace(socket=None, base_url="http://warm.invalid")
+        playlists, downloads = OwnerClient(native), OwnerClient(native)  # type: ignore[arg-type]
+        working, asking, most = {"warm"}, 0, 0
+        failures: list[str] = []
+
+        async def navidrome(request: httpx.Request) -> httpx.Response:
+            nonlocal asking, most
+            asking += 1
+            most = max(most, asking)
+            try:
+                await anyio.sleep(0.01)
+                token = dict(parse_qsl(request.content.decode()))["t"]
+                if token in working:
+                    return httpx.Response(200, json={"subsonic-response": {"status": "ok"}})
+                failures.append(token)
+                failed = {"status": "failed", "error": {"code": 40, "message": "wrong"}}
+                return httpx.Response(200, json={"subsonic-response": failed})
+            finally:
+                asking -= 1
+
+        for client in (playlists, downloads):
+            await client.http.aclose()
+            client.http = httpx.AsyncClient(transport=httpx.MockTransport(navidrome))
+        warm = connection(token="warm")
+        refused: list[str] = []
+
+        async def ask(client: OwnerClient) -> None:
+            try:
+                await client.call(warm, "getSong", [("id", "one")])
+            except SignInRefused as exc:
+                refused.append(str(exc))
+
+        try:
+            async with anyio.create_task_group() as group:
+                for client in (playlists, downloads, playlists, downloads):
+                    group.start_soon(client.call, warm, "ping")
+            assert most == 1 and not failures  # (accepted: still one at a time)
+            working.clear()  # the password changed in Navidrome
+            async with anyio.create_task_group() as group:
+                for client in (playlists, downloads) * 4:
+                    group.start_soon(ask, client)
+            assert failures == ["warm"]
+            assert refused == [REFUSED_FOR_NOW] * 8
+            assert most == 1
+        finally:
+            for client in (playlists, downloads):
+                await client.aclose()
+
+    anyio.run(check)
+
+
+def test_only_the_latest_calls_answer_counts() -> None:
+    """Answers can arrive in another order than their calls began. Only the answer of the
+    latest call counts, whatever either answer was: an acceptance of a call that began
+    before a refused one does not clear the refusal, a refusal of a call that began before
+    an accepted one is not held against the token, an older acceptance does not move the
+    count back so that a refusal between them would hold the working token, and an older
+    refusal does not make a newer hold longer."""
+    now = [1000.0]
+    refusals = Refusals(clock=lambda: now[0])
+    saved = connection()
+    refusals.accepted(saved, 1)
+    refusals.refused(saved, 3)
+    refusals.accepted(saved, 2)  # (began before the refused call: an older answer)
+    assert refusals.held(saved) is not None
+    now[0] += REFUSAL_HOLD
+    assert refusals.held(saved) is None
+    refusals.accepted(saved, 5)
+    refusals.refused(saved, 4)  # (began before the accepted call)
+    assert refusals.held(saved) is None
+    # Three answers out of order: 8 (accepted), 6 (accepted), 7 (refused).
+    refusals.accepted(saved, 8)
+    refusals.accepted(saved, 6)
+    refusals.refused(saved, 7)
+    assert refusals.held(saved) is None  # the working token is not held
+    # Refusals out of order: 11 at the start of its hold, then the older 10 later.
+    refusals.refused(saved, 11)
+    now[0] += REFUSAL_HOLD - 1
+    refusals.refused(saved, 10)
+    now[0] += 1
+    assert refusals.held(saved) is None  # 11's hold ended; 10 did not make it longer
+
+    async def turns() -> None:
+        # An accepted token too: a second call waits for the first's turn.
+        refusals.accepted(saved)
+        waited: list[bool] = []
+
+        async def second() -> None:
+            with anyio.move_on_after(0.05) as scope:
+                async with refusals.turn(saved):
+                    pass
+            waited.append(scope.cancel_called)
+
+        with anyio.fail_after(1):
+            async with refusals.turn(saved), anyio.create_task_group() as group:
+                group.start_soon(second)
+        assert waited == [True]
+
+    anyio.run(turns)
+
+
+def test_tokens_with_calls_waiting_are_not_forgotten(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Past the number of tokens told apart, the least recently used idle ones are
+    forgotten, never one whose calls wait or ask: its waiters and its answer stay with the
+    calls that come after. Owner clients of one Navidrome share the record as long as any
+    of them is used, whenever they were made."""
+    monkeypatch.setattr(owner_client, "_TOKENS_KEPT", 3)
+
+    async def check() -> None:
+        refusals = Refusals()
+        busy = connection(token="busy")
+        first, second = anyio.Event(), anyio.Event()
+        order: list[str] = []
+
+        async def ask(name: str, entered: anyio.Event | None = None) -> None:
+            with suppress(SignInRefused):
+                async with refusals.turn(busy) as turn:
+                    order.append(name)
+                    if entered is not None:
+                        entered.set()
+                        await second.wait()
+                    refusals.refused(busy, turn)
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(ask, "first", first)
+            await first.wait()
+            group.start_soon(ask, "waiting")
+            await anyio.sleep(0.01)
+            for n in range(5):  # other tokens, past the number kept
+                refusals.accepted(connection(token=f"other-{n}"))
+            assert refusals._tokens.get(owner_client._digest(busy)) is not None
+            second.set()
+        # The waiting call got the first call's refusal without asking.
+        assert order == ["first"]
+        assert refusals.held(busy) is not None
+        assert len(refusals._tokens) == 3
+
+    anyio.run(check)
+    native = SimpleNamespace(socket=None, base_url="http://kept.invalid")
+    one = OwnerClient(native)  # type: ignore[arg-type]
+    others = [  # (other Navidromes do not push it out)
+        OwnerClient(SimpleNamespace(socket=None, base_url=f"http://other-{n}.invalid"))  # type: ignore[arg-type]
+        for n in range(40)
+    ]
+    assert OwnerClient(native).refusals is one.refusals  # type: ignore[arg-type]
+    assert len({id(other.refusals) for other in others}) == 40
+
+
+def test_navidromes_failure_to_answer_reaches_the_waiting_calls_and_has_a_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Navidrome does not answer a call (an error status, a timeout, an unreadable
+    answer), the calls waiting with that token get the failure without asking, for a few
+    seconds, so a queue drains at once instead of each call taking its turn at a failing
+    Navidrome. A call's whole answer has a deadline, and so has its wait for its turn; a
+    canceled call gives its turn up."""
+    monkeypatch.setattr(owner_client, "CALL_SECONDS", 0.2)
+    monkeypatch.setattr(owner_client, "TURN_SECONDS", 0.1)
+
+    async def check() -> None:
+        now = [1000.0]
+        client = OwnerClient(SimpleNamespace(socket=None, base_url="http://slow.invalid"))  # type: ignore[arg-type]
+        await client.http.aclose()
+        client.refusals = Refusals(clock=lambda: now[0])
+        asked: list[str] = []
+        reply: dict[str, Any] = {"status": 503}
+        hold = anyio.Event()
+
+        async def navidrome(request: httpx.Request) -> httpx.Response:
+            asked.append(request.url.path)
+            if reply.get("slow"):
+                await hold.wait()
+            if reply.get("unreadable"):
+                return httpx.Response(200, content=b"not json")
+            return httpx.Response(reply["status"], json={"subsonic-response": {"status": "ok"}})
+
+        client.http = httpx.AsyncClient(transport=httpx.MockTransport(navidrome))
+        saved = connection()
+        outcomes: list[str] = []
+
+        async def ask() -> None:
+            try:
+                await client.call(saved, "ping")
+                outcomes.append("ok")
+            except UpstreamUnavailable:
+                outcomes.append("unavailable")
+
+        try:
+            # An error status, then an unreadable answer: the waiting calls get it without
+            # asking.
+            for failure in ({"status": 503}, {"status": 200, "unreadable": True}):
+                reply.clear()
+                reply.update(failure)
+                asked.clear()
+                outcomes.clear()
+                async with anyio.create_task_group() as group:
+                    for _ in range(5):
+                        group.start_soon(ask)
+                assert asked == ["/rest/ping"] and outcomes == ["unavailable"] * 5
+                now[0] += UNAVAILABLE_HOLD  # after a few seconds it is asked again
+            reply.clear()
+            reply.update(status=200, slow=True)
+            asked.clear()
+            outcomes.clear()
+            with anyio.fail_after(2):
+                async with anyio.create_task_group() as group:
+                    group.start_soon(ask)  # no answer: its deadline ends it
+                    await anyio.sleep(0.01)
+                    group.start_soon(ask)  # waits for its turn: its own deadline first
+            assert outcomes == ["unavailable", "unavailable"]
+            assert len(asked) == 1  # (the waiting call never asked)
+            # A canceled call gives its turn up: the next call asks at once.
+            now[0] += UNAVAILABLE_HOLD
+            with anyio.move_on_after(0.05):
+                await client.call(saved, "ping")
+            reply.update(slow=False)
+            outcomes.clear()
+            with anyio.fail_after(1):
+                await ask()
+            assert outcomes == ["ok"] and len(asked) == 3
         finally:
             await client.aclose()
 

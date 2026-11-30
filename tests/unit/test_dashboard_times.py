@@ -127,13 +127,13 @@ async def test_a_count_that_cannot_be_read_is_left_out_and_none_shows_for_nothin
 
     attention = Dashboard._attention
     assert await attention(page(3, two_addons, True)) == {  # type: ignore[arg-type]
-        "library": (3, "3 albums to review"),
+        "library": (3, "3 albums need a look"),
         "addons": (2, "2 add-ons need sign-in"),
     }
     assert await attention(page(OSError("busy"), two_addons, True)) == {  # type: ignore[arg-type]
         "addons": (2, "2 add-ons need sign-in")
     }
     assert await attention(page(1, broken, True)) == {  # type: ignore[arg-type]
-        "library": (1, "1 album to review")
+        "library": (1, "1 album needs a look")
     }
     assert await attention(page(0, two_addons, False)) == {}  # type: ignore[arg-type]

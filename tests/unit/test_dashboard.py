@@ -18,7 +18,7 @@ from shijhon.app import ShijhonApp
 from shijhon.catalog.addon import NOT_ENABLED, AddonCatalog
 from shijhon.catalog.base import CatalogError
 from shijhon.config import DeliverySettings, Settings, catalog_settings, load_settings
-from shijhon.dashboard import sections
+from shijhon.dashboard import finder, sections
 from shijhon.dashboard.addons import parse_manifest
 from shijhon.dashboard.auth import Attempts, Session, Sessions, client_key
 from shijhon.dashboard.errors import RecentErrors
@@ -188,6 +188,85 @@ def test_more_settings_open_only_for_a_row_that_needs_to_be_seen() -> None:
     assert not fold(row("b"), problems={"a": None}).open
     assert fold(row("b", modified=True), row("c"), row("d", modified=True)).changed == 2
     assert sections.folded([(more, [])])[1].groups == []  # an empty group is left out
+
+
+def test_rarely_changed_settings_fold_once_more_inside_the_advanced_ones() -> None:
+    """A group with ``rare`` is under "Rarely changed", inside "Advanced settings": both
+    open for one of its rows that needs to be seen, the inner one only then; "Advanced
+    settings" counts its changed rows too."""
+    more = Group("more", "More", more=True)
+    rare = Group("rare", "Rare", more=True, rare=True)
+
+    def row(name: str, **values: Any) -> dict[str, Any]:
+        return {"name": name, "id": f"x-{name}", "problem": None, "saved": False, **values}
+
+    def fold(b: dict[str, Any], c: dict[str, Any], **kwargs: Any) -> sections.Fold:
+        return sections.folded([(more, [b]), (rare, [c])], **kwargs)[1]
+
+    plain = fold(row("b"), row("c"))
+    assert [g.key for g, _ in plain.groups] == ["more"] and [g.key for g, _ in plain.rare] == [
+        "rare"
+    ]
+    assert not plain.open and not plain.rare_open
+    assert (lambda f: (f.open, f.rare_open))(fold(row("b"), row("c", saved=True))) == (True, True)
+    assert (lambda f: (f.open, f.rare_open))(fold(row("b", saved=True), row("c"))) == (True, False)
+    linked = fold(row("b"), row("c"), linked=frozenset({"x-c"}))
+    assert linked.open and linked.rare_open
+    changed = fold(row("b", modified=True), row("c", modified=True))
+    assert (changed.changed, changed.rare_changed) == (2, 1)
+    assert sections.folded([(rare, [])])[1].rare == []  # an empty group is left out
+
+
+def test_merged_rows_are_one_row_with_both_controls(tmp_path: Path) -> None:
+    """Two settings of one thing share a row (``Meta.pair``): the second's control comes
+    after the joiner, the default names both, and neither changes as a setting."""
+    configured = _settings(tmp_path)
+    groups = sections.rows("delivery", configured, {}, addon_names=[], locked={})
+    rows = {row["name"]: row for _, members in groups for row in members}
+    assert "cooldown_timeouts" not in rows and "length_tolerance_percent" not in rows
+    cooldown = rows["cooldown_errors"]
+    assert cooldown["pair"]["name"] == "cooldown_timeouts" and cooldown["joiner"] == "or"
+    assert cooldown["default"] == "Default 3 errors or 2 timeouts"
+    assert rows["length_tolerance_seconds"]["default"] == "Default 10 s or 5 %"
+
+
+def test_a_setting_is_found_by_label_key_or_description() -> None:
+    pages = (
+        finder.Shown("playback", "Playback", "delivery"),
+        finder.Shown("library", "Library", "fill"),
+    )
+    found = finder.places(pages, "none")
+    by_key = {place.key: place for place in found}
+    # Every setting a page can change, each with where it is.
+    assert set(by_key) == {
+        f"{section}.{f.key}"
+        for section in ("delivery", "fill")
+        for f in sections.fields_of(section)
+        if f.editable
+    }
+    cooldown = by_key["delivery.cooldown_seconds"]
+    assert cooldown.where == "Playback \u203a Advanced settings \u203a Add-ons that fail"
+    assert (
+        cooldown.url("/p") == "/p/playback?show=delivery-cooldown-seconds#delivery-cooldown-seconds"
+    )
+    pin = by_key["delivery.pin_ttl_seconds"]
+    assert pin.level == 2 and "Rarely changed" in pin.where
+    assert by_key["fill.enabled"].url("/p") == "/p/library#fill-enabled"
+    assert by_key["fill.refresh_track_lists"].level == 1
+    paced = by_key["fill.pass_requests_per_second"]
+    assert paced.level == 2 and "Rarely changed" in paced.where
+    # Labels first, a label that starts with the query before others; keys; descriptions.
+    assert finder.search(found, "cooldown")[0].key == "delivery.cooldown_seconds"
+    assert finder.search(found, "COOLDOWN_errors")[0].key == "delivery.cooldown_errors"
+    assert finder.search(found, "length tolerance percent")[0].key == (
+        "delivery.length_tolerance_percent"
+    )
+    assert "delivery.dash_start" in {p.key for p in finder.search(found, "segments joined")}
+    assert finder.search(found, "") == [] and finder.search(found, "zzz cooldown") == []
+    assert finder.fold("Écoute_Später") == "ecoute spater"
+    # The second of a row's two settings, without words of its own, has the first's.
+    dash = by_key["delivery.dash_quality_to"]
+    assert dash.help == by_key["delivery.dash_quality_from"].help
 
 
 def test_a_unit_the_label_says_already_is_not_spoken_again() -> None:
@@ -671,6 +750,23 @@ def _settings(tmp_path: Path, **overrides: Any) -> Settings:
 
 
 # --- manifests ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "manifest,catalog",
+    [
+        ({"id": "x", "resources": ["stream", "search", "catalog"]}, True),
+        ({"id": "x", "resources": ["search", "catalog"]}, True),
+        ({"id": "x", "resources": ["stream", "search"]}, False),
+        ({"resources": ["stream", "search", "catalog"]}, False),  # (its items need an ID)
+    ],
+    ids=["audio-and-catalog", "catalog-only", "no-albums", "no-id"],
+)
+def test_a_manifest_says_whether_its_add_on_can_be_the_catalog(
+    manifest: dict[str, object], catalog: bool
+) -> None:
+    """Only an add-on whose catalog the catalog of an add-on accepts is offered as one."""
+    assert parse_manifest({"name": "A", **manifest}).catalog is catalog
 
 
 def test_manifest_settings_become_fields() -> None:
@@ -1388,63 +1484,27 @@ def test_templates_never_read_a_dict_method_as_a_key() -> None:
 # --- the Library page -------------------------------------------------------------------
 
 
-def test_review_reasons_are_explained() -> None:
-    from shijhon.dashboard.library import explain
+def test_why_an_album_is_not_completed_is_said_plainly() -> None:
+    from shijhon.dashboard.library import look_question, not_done
 
-    assert explain("several plausible editions") == (
-        "Several releases match",
-        "More than one edition fits the owned songs.",
-        False,
+    assert not_done("none", "the owned tracks are only on releases with other titles") == (
+        "Found only on other albums",
+        "Your songs are on releases with other titles, such as a compilation.",
     )
-    part = explain("part of Mira Solane - Glass Orchard (album a1b2c3): filled there")
-    assert part == ("Part of another album", "Mira Solane - Glass Orchard: filled there.", True)
-    assert explain("something new") == ("Something new", "", False)
-
-
-def test_a_share_is_a_percentage() -> None:
-    share = _fields("fill")["auto_min_share"]
-    assert (share.kind, share.unit, share.low, share.high) == ("decimal", "%", 0, 100)
-    assert share.parse("25") == 0.25 and share.parse("12,5") == 0.125
-    assert share.show(0.29) == "29" and share.show(0.125) == "12.5"
-    assert share.describe(0.25) == "25 %"
-    for typed in ("150", "abc", "-1"):
-        with pytest.raises(Invalid, match=r"^Enter a percentage from 0 to 100, e\.g\. 25\.$"):
-            share.parse(typed)
-
-
-@pytest.mark.anyio
-async def test_the_pass_mode_applies_at_once_only_between_dry_run_and_on() -> None:
-    from types import SimpleNamespace
-
-    from shijhon.config import FillSettings
-    from shijhon.dashboard import live
-
-    passing = SimpleNamespace(mode="dry_run")
-    services: Any = SimpleNamespace(library_pass=passing)
-    on = FillSettings(library_pass="on")
-    assert await live.apply(services, "fill", ["library_pass"], on) == ["library_pass"]
-    assert passing.mode == "on"
-    off = FillSettings(library_pass="off")
-    assert await live.apply(services, "fill", ["library_pass"], off) == []  # a restart...
-    assert passing.mode == "dry_run"  # ...but it stops filling at once
-    assert await live.apply(services, "fill", ["library_pass"], on) == ["library_pass"]
-    assert passing.mode == "on"  # changed back before the restart
-    passing.mode = "dry_run"
-    assert await live.apply(services, "fill", ["library_pass"], off) == []
-    assert passing.mode == "dry_run"  # a dry run fills nothing: left as it is
-    passing.mode = "off"  # a pass that started off is not running
-    assert await live.apply(services, "fill", ["library_pass"], on) == []
-    assert passing.mode == "off"
-    # No library pass at all (no catalog, or filling off): after a restart, quietly.
-    nothing: Any = SimpleNamespace(library_pass=None)
-    marked: list[str] = []
-    assert await live.apply(nothing, "fill", ["library_pass"], off, marked) == []
-    assert await live.apply(nothing, "fill", ["library_pass"], on, marked) == []
-    assert marked == []
-    # The interim is reported.
-    passing.mode = "on"
-    assert await live.apply(services, "fill", ["library_pass"], off, marked) == []
-    assert marked == ["library_pass"] and passing.mode == "dry_run"
+    assert not_done("none", "no release has every owned track (4 looked at)")[0] == (
+        "No matching release"
+    )
+    assert not_done("kept", "an administrator chose not to complete it")[0] == (
+        "You chose not to complete it"
+    )
+    assert not_done("failed", "unavailable") == (
+        "The match failed",
+        "Unavailable. Shijhon tries again by itself.",
+    )
+    assert not_done("none", "something new") == ("Something new", "")
+    assert look_question("the added songs did not join the album") == (
+        "Navidrome kept the added songs apart from this album"
+    )
 
 
 @pytest.mark.anyio
@@ -1452,12 +1512,12 @@ async def test_commands_see_the_values_saved_in_the_dashboard(tmp_path: Path) ->
     from shijhon.dashboard.saved import effective_from_database
 
     database = tmp_path / "shijhon.sqlite3"
-    configured = load_settings(None, fill={"auto_min_songs": 3})
-    assert effective_from_database(configured, database).fill.auto_min_songs == 3  # none yet
+    configured = load_settings(None, fill={"retry_hours": 3})
+    assert effective_from_database(configured, database).fill.retry_hours == 3  # none yet
     store = await Store.open(database)
-    await SavedSettings(store).put("fill", {"auto_min_songs": 5}, "tester")
+    await SavedSettings(store).put("fill", {"retry_hours": 5}, "tester")
     await store.close()
-    assert effective_from_database(configured, database).fill.auto_min_songs == 5
+    assert effective_from_database(configured, database).fill.retry_hours == 5
 
 
 def test_background_actions_are_shown_for_a_while() -> None:
@@ -1504,11 +1564,10 @@ async def test_candidate_releases_are_described_within_a_few_seconds(
 
 
 def test_parts_are_found_by_their_reason_whatever_the_names() -> None:
-    from shijhon.dashboard.library import explain, is_part
+    from shijhon.dashboard.library import is_part
 
-    reason = "part of Line\nBreak - Title (album z9): complete there"
-    assert is_part(reason) and explain(reason)[2]
-    assert explain(reason)[1] == "Line\nBreak - Title: complete there."
+    assert is_part("part of Line\nBreak - Title (album z9): complete there")
+    assert not is_part("the release is in the library as another album")
 
 
 def test_actions_are_claimed_and_shown_once_per_viewer() -> None:
@@ -1556,31 +1615,33 @@ async def test_the_meter_counts_only_albums_in_the_library(tmp_path: Path) -> No
 
     store = await Store.open(tmp_path / "state.sqlite3")
     try:
-        for album_id, outcome, planned in (
-            ("a1", "filled", 1),
-            ("a2", "review", 0),
-            ("gone", "none", 0),
-            ("a3", "complete", 0),
+        for album_id, outcome, reason in (
+            ("a1", "deferred", ""),
+            ("a2", "review", "the release is in the library as another album"),
+            ("gone", "none", ""),
+            ("a3", "complete", ""),
+            ("a5", "review", "part of A - B (album a1): shown complete there"),
+            ("a6", "kept", ""),
         ):
             await store.execute(
-                "INSERT INTO album_matches (album_id, scope, outcome, planned, checked_at)"
+                "INSERT INTO album_matches (album_id, scope, outcome, reason, checked_at)"
                 " VALUES (?, 'demo.us', ?, ?, 0)",
-                [album_id, outcome, planned],
+                [album_id, outcome, reason],
             )
         await store.execute(
             "INSERT INTO releases (ref, folder, album_id, owned_album_id, title, artist,"
             " album_tags, data, created_at) VALUES ('demo:9', 'f', 'a4', 'a4', 't', 'a', '{}',"
             " '{}', 0)"
         )
-        found = await library.counts(store, "demo.us", {"a1", "a2", "a3", "a4"})
-        assert (found.would_fill, found.review, found.complete, found.none, found.filled) == (
+        found = await library.counts(store, "demo.us", {"a1", "a2", "a3", "a4", "a5", "a6"})
+        assert (found.completed, found.added, found.look, found.complete, found.notdone) == (
+            2,
             1,
             1,
             1,
-            0,
             1,
         )
-        assert found.checked == 4
+        assert found.checked == 6  # (the part too)
     finally:
         await store.close()
 
@@ -1593,13 +1654,13 @@ async def test_albums_without_a_match_count_as_checked_not_matched(tmp_path: Pat
     try:
         for album_id in ("b1", "b2", "b3", "b4"):
             await store.execute(
-                "INSERT INTO album_matches (album_id, scope, outcome, planned, checked_at)"
-                " VALUES (?, 'demo.us', 'none', 0, 0)",
+                "INSERT INTO album_matches (album_id, scope, outcome, checked_at)"
+                " VALUES (?, 'demo.us', 'none', 0)",
                 [album_id],
             )
         found = await library.counts(store, "demo.us", {"b1", "b2", "b3", "b4"})
-        assert (found.checked, found.none) == (4, 4)
-        assert found.would_fill + found.filled + found.deferred + found.complete == 0
+        assert (found.checked, found.notdone) == (4, 4)
+        assert found.completed + found.complete + found.look == 0
     finally:
         await store.close()
 
@@ -1730,8 +1791,8 @@ async def test_a_changed_file_list_the_dashboard_keeps_from_is_a_warning(
 
 
 def test_an_addons_setting_is_saved_only_when_changed_with_its_kind() -> None:
+    from shijhon.dashboard.addon_pages import _addon_value, _Unfit
     from shijhon.dashboard.addons import KEPT, Declared, mark
-    from shijhon.dashboard.app import _addon_value, _Unfit
 
     number = Declared("bitrate", "Bitrate", "number", "320")
     switch = Declared("lossless", "Lossless", "switch", None)
@@ -1797,83 +1858,6 @@ def test_only_settings_a_manifest_declares_plain_go_to_a_new_host() -> None:
     assert origin("https://A.example.invalid/x?k=1") == ("https", "a.example.invalid", 443)
     assert origin("http://a.example.invalid:8080/") == ("http", "a.example.invalid", 8080)
     assert origin("") is None and origin("no host") is None
-
-
-@pytest.mark.anyio
-async def test_deferred_albums_the_policy_allows_would_be_filled(tmp_path: Path) -> None:
-    """Albums deferred under an earlier policy that the current one
-    allows are filled as soon as automatic fills run - counted as "would fill"."""
-    from shijhon.dashboard import library
-    from shijhon.fill.fills import FillPolicy, Fills
-
-    store = await Store.open(tmp_path / "state.sqlite3")
-    try:
-        for album_id, outcome, planned, owned, tracks, cleaned in (
-            ("allowed", "deferred", 0, 3, 12, None),
-            ("share", "deferred", 0, 2, 8, None),  # a quarter
-            ("below", "deferred", 0, 1, 12, None),
-            ("cleaned", "deferred", 0, 5, 12, 1.0),  # its fill taken out: on its next use
-            ("plan", "filled", 1, 4, 12, None),  # a dry run's plan
-            ("elsewhere", "deferred", 0, 6, 12, None),  # filled under another catalog
-        ):
-            await store.execute(
-                "INSERT INTO album_matches (album_id, scope, outcome, planned, checked_at,"
-                " owned_songs, release_tracks, cleaned_at)"
-                " VALUES (?, 'demo.us', ?, ?, 0, ?, ?, ?)",
-                [album_id, outcome, planned, owned, tracks, cleaned],
-            )
-        await store.execute(
-            "INSERT INTO releases (ref, folder, album_id, owned_album_id, title, artist,"
-            " album_tags, data, created_at) VALUES ('other:1', 'f', 'elsewhere', 'elsewhere',"
-            " 't', 'a', '{}', '{}', 0)"
-        )
-        policy = FillPolicy(3, 0.25)
-        found = await library.counts(store, "demo.us", None, policy)
-        assert (found.would_fill, found.deferred, found.filled) == (3, 2, 1)
-        fills = Fills(store, None, None, None, scope="demo.us", policy=policy)  # type: ignore[arg-type]
-        assert await fills.would_fill() == 3
-        assert await fills.would_fill({"allowed", "share", "elsewhere"}) == 2
-        # A stricter policy: the plan too is filled on first use instead.
-        stricter = await library.counts(store, "demo.us", None, FillPolicy(10, 0.9))
-        assert (stricter.would_fill, stricter.deferred) == (0, 5)
-        unknown = await library.counts(store, "demo.us", None)  # no policy: plans only
-        assert (unknown.would_fill, unknown.deferred) == (1, 4)
-    finally:
-        await store.close()
-
-
-@pytest.mark.anyio
-async def test_a_dry_run_counts_the_deferred_albums_it_would_fill(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    from shijhon.fill.library_pass import LibraryPass
-
-    class Fills:
-        auto_fill = True
-
-        async def wait_idle(self) -> None:
-            return None
-
-        async def due(self, album_id: str, **kwargs: Any) -> bool:
-            return False  # a dry run does not look at deferred albums again
-
-        async def would_fill(self, albums: set[str] | None = None) -> int:
-            assert albums == {"a1"}  # those in the library
-            return 7
-
-    class Navidrome:
-        async def album_counts(self) -> list[tuple[str, int, int | None]]:
-            return [("a1", 3, None)]
-
-    passing = LibraryPass(Fills(), Navidrome(), None, mode="dry_run")  # type: ignore[arg-type]
-    with caplog.at_level(logging.INFO, logger="shijhon"):
-        await passing.run_once()
-    assert "switched on, it would fill 7 album(s) in all" in caplog.text
-    caplog.clear()
-    passing.mode = "on"
-    with caplog.at_level(logging.INFO, logger="shijhon"):
-        await passing.run_once()
-    assert "in all" not in caplog.text
 
 
 @pytest.mark.anyio

@@ -711,7 +711,7 @@ def test_a_view_of_an_old_id_shows_the_album_as_it_was_and_writes_nothing(
             assert admin.request("getCoverArt", {"id": cover}).status_code == 200
         # A plain stream plays from the add-on; a HEAD answers.
         streamed = admin.request("stream", {"id": song})
-        assert streamed.status_code == 200 and streamed.content == audio.read_bytes()
+        assert streamed.status_code == 200 and streamed.content == world.final_form(song, audio)
         head = admin.request("stream", {"id": song}, http_method="HEAD")
         assert head.status_code == 200
         assert not in_library(world, release) and old_ids.added_back == added
@@ -816,7 +816,7 @@ def test_an_old_id_plays_from_its_record_while_navidrome_cannot_be_asked(
         monkeypatch.setattr(engine.navidrome, "song", failing)
         engine._missing.clear()
         streamed = world.client().request("stream", {"id": song})
-        assert streamed.status_code == 200 and streamed.content == audio.read_bytes()
+        assert streamed.status_code == 200 and streamed.content == world.final_form(song, audio)
         assert engine.removed_release(song) is not None  # the record stands
     finally:
         monkeypatch.undo()
@@ -896,7 +896,7 @@ def test_a_stream_of_an_old_id_adds_it_back_only_when_its_audio_is_converted(
         release = release_of(world, song)
         assert "Artist m-convert - Title m-convert" in sweep(world).removed
         same = world.client().request("stream", {"id": song, "format": "flac"})
-        assert same.status_code == 200 and same.content == audio.read_bytes()
+        assert same.status_code == 200 and same.content == world.final_form(song, audio)
         assert not in_library(world, release)
         converted = world.client().request("stream", {"id": song, "format": "mp3"})
         assert converted.status_code == 200 and converted.content[:3] in (b"ID3", b"\xff\xfb")
@@ -1167,11 +1167,11 @@ def test_an_old_ids_stream_does_not_wait_for_an_add_back_left_half_done(
         started = time.monotonic()
         same = world.client().request("stream", {"id": song, "format": "flac"})
         took = time.monotonic() - started
-        assert same.status_code == 200 and same.content == audio.read_bytes()
+        assert same.status_code == 200 and same.content == world.final_form(song, audio)
         assert took < 8, took  # (the wait for a pending write is 15 s, then an error)
         assert not in_library(world, release) and engine.left()  # nothing added back
         plain = world.client().request("stream", {"id": song})
-        assert plain.status_code == 200 and plain.content == audio.read_bytes()
+        assert plain.status_code == 200 and plain.content == world.final_form(song, audio)
     finally:
         world.clear_sources()
         call(world, engine.repair_removals)  # what the stop left goes again
@@ -1313,9 +1313,7 @@ def fills_world(
         "enabled": True,
         "open_budget_seconds": 15,
         "background_pause_seconds": 0,
-        "auto_min_songs": 1,  # the policy fills every album automatically
-        "library_pass": "off",
-        "pass_start_seconds": 3600,
+        "pass_start_seconds": 3600,  # (no background check while the tests run)
     }
     with delivery_world(
         nd,
@@ -1332,7 +1330,7 @@ def fills_world(
 def match_row(world: DeliveryWorld, album: str) -> dict[str, Any]:
     async def read() -> dict[str, Any]:
         row = await world.services.store.fetchone(
-            "SELECT outcome, planned, cleaned_at, plan FROM album_matches WHERE album_id = ?",
+            "SELECT outcome, plan FROM album_matches WHERE album_id = ?",
             [album],
         )
         assert row is not None
@@ -1358,37 +1356,36 @@ def test_a_fill_taken_out_is_shown_complete_and_filled_again_on_its_next_use(
 ) -> None:
     world = fills_world
     client = world.client()
-    # Navidrome's own search: one through Shijhon would queue the album for a fill.
+    # Navidrome's own search: one through Shijhon would queue the album for a match.
     found = world.nd.client().ok("search3", {"query": OWNED.title, "songCount": 0})
     [album] = [a["id"] for a in found["searchResult3"]["album"] if a["name"] == OWNED.title]
     client.ok("star", {"albumId": album})  # before the fill: no use of it
     fills = world.services.fills
     assert fills is not None
-    call(world, lambda: fills.fill(album))
+    call(world, lambda: fills.fill(album, trigger="a test's use"))
     added = fill_songs(world, album)
     assert len(added) == 15
     done = sweep(world)
     assert len(done.removed) == 1 and done.placeholders == 15
     assert fill_songs(world, album) == []
     row = match_row(world, album)
-    assert row["outcome"] == "deferred" and row["cleaned_at"] is not None
-    # Never filled automatically again (the pass, a view's background fill), also once its
-    # match failed or became a dry run's plan ...
+    assert row["outcome"] == "deferred" and row["plan"]
+    # Nothing adds its songs again by itself: the background check leaves an album shown
+    # complete as it is, and one whose match failed is only matched again ...
     assert not call(world, lambda: fills.due(album))
-    for change in (
-        "outcome = 'failed', attempts = 1, checked_at = 0",
-        "outcome = 'filled', planned = 1",
-        "outcome = 'deferred', planned = 0",
-    ):
 
-        async def changed(change: str = change) -> None:
-            await world.services.store.execute(
-                f"UPDATE album_matches SET {change} WHERE album_id = ?",  # noqa: S608
-                [album],
-            )
+    async def failed() -> None:
+        await world.services.store.execute(
+            "UPDATE album_matches SET outcome = 'failed', attempts = 1, checked_at = 0"
+            " WHERE album_id = ?",
+            [album],
+        )
 
-        call(world, changed)
-        assert not call(world, lambda: fills.due(album)), change
+    call(world, failed)
+    assert call(world, lambda: fills.due(album))
+    again = call(world, lambda: fills.fill(album, background=True))
+    assert again is not None and again.outcome == "deferred"
+    assert fill_songs(world, album) == [] and not call(world, lambda: fills.due(album))
     view = client.ok("getAlbum", {"id": album})["album"]
     assert view["songCount"] == len(view["song"]) == 17
     view = client.ok("getAlbum", {"id": "sh.al.demo.900000021"})["album"]
@@ -1412,7 +1409,7 @@ def test_a_fill_taken_out_is_shown_complete_and_filled_again_on_its_next_use(
     client.ok("scrobble", {"id": added[0], "submission": "false"})
     assert fill_songs(world, album) == added
     row = match_row(world, album)
-    assert row["outcome"] == "filled" and row["cleaned_at"] is None
+    assert row["outcome"] == "filled" and row["plan"] is None
     # A favorite of the album given after the fill keeps it.
     client.ok("unstar", {"albumId": album})
     client.ok("star", {"albumId": album})
@@ -1445,8 +1442,7 @@ def test_a_picked_fill_taken_out_is_filled_again_as_it_was(
     nd = navidrome_factory()
     write_album(nd.music, RENUMBERED)
     nd.scan(full=True)
-    fill = {"enabled": True, "background_pause_seconds": 0, "auto_min_songs": 1,
-            "library_pass": "off", "pass_start_seconds": 3600}  # fmt: skip
+    fill = {"enabled": True, "background_pause_seconds": 0, "pass_start_seconds": 3600}
     with delivery_world(
         nd,
         tmp_path,
@@ -1459,7 +1455,7 @@ def test_a_picked_fill_taken_out_is_filled_again_as_it_was(
         [album] = [a["id"] for a in found["searchResult3"]["album"]]
         fills = world.services.fills
         assert fills is not None
-        decision = call(world, lambda: fills.fill(album))
+        decision = call(world, lambda: fills.fill(album, trigger="a test's use"))
         assert decision.outcome == "filled" and decision.picked
         added = fill_songs(world, album)
         assert len(added) == 12
@@ -1496,9 +1492,10 @@ PART = Album(
 def test_a_part_of_an_album_whose_fill_was_taken_out_does_not_fill_it(
     navidrome_factory: NavidromeFactory, tmp_path: Path
 ) -> None:
-    """An automatic fill of another album of the same release (matched again, or new in
-    the library) fills nothing: the release's album is the one the cleanup emptied, and
-    only its own use fills it. The other is its part, not matched at each occasion."""
+    """A background match of another album of the same release (matched again, or new in
+    the library) adds nothing: the release's album, the one the cleanup emptied, stays shown
+    complete, and only a use adds its songs. The other is its part, not matched at each
+    occasion."""
     replay = Replay()
     for title in ("northern letters", "northern letters (remastered)"):
         replay.aliases[f"neve ashdown {title}"] = "tender rivers"
@@ -1507,8 +1504,7 @@ def test_a_part_of_an_album_whose_fill_was_taken_out_does_not_fill_it(
     for owned in (OWNED, PART):
         write_album(nd.music, owned)
     nd.scan(full=True)
-    fill = {"enabled": True, "background_pause_seconds": 0, "auto_min_songs": 1,
-            "library_pass": "off", "pass_start_seconds": 3600}  # fmt: skip
+    fill = {"enabled": True, "background_pause_seconds": 0, "pass_start_seconds": 3600}
     with delivery_world(
         nd,
         tmp_path,
@@ -1522,21 +1518,22 @@ def test_a_part_of_an_album_whose_fill_was_taken_out_does_not_fill_it(
         album, part = ids[OWNED.title], ids[PART.title]
         fills = world.services.fills
         assert fills is not None
-        call(world, lambda: fills.fill(album))
+        call(world, lambda: fills.fill(album, trigger="a test's use"))
         assert len(fill_songs(world, album)) == 15  # (one of them plays the part's song)
         assert len(sweep(world).removed) == 1 and fill_songs(world, album) == []
 
-        async def forgotten() -> None:  # "Match again" (or an album new in the library)
+        async def forgotten() -> None:  # (an album new in the library)
             await world.services.store.execute(
                 "DELETE FROM album_matches WHERE album_id = ?", [part]
             )
 
         call(world, forgotten)
         assert call(world, lambda: fills.due(part))
-        assert call(world, lambda: fills.fill(part, auto=True)) is None
+        decision = call(world, lambda: fills.fill(part, background=True))
+        assert decision is None or decision.outcome == "deferred"
         assert fill_songs(world, album) == []
         row = match_row(world, album)
-        assert row["outcome"] == "deferred" and row["cleaned_at"] is not None
+        assert row["outcome"] == "deferred" and row["plan"]
         assert not call(world, lambda: fills.due(part))  # no match at every occasion
 
         async def reason() -> str:
@@ -1706,11 +1703,22 @@ def test_no_swap_retag_or_revert_while_navidrome_would_purge(
             call(world, lambda: engine.retag(first, track, release))
         with pytest.raises(MaterializeError, match="PurgeMissing"):  # no 600 s cache
             world.materialize(catalog_release("m-gated-new", "New", "New Artist", 1))
-        # A stream that needs converting fetches nothing: the source format from the add-on.
+        # A stream that needs converting fetches nothing: it is converted as it streams, and
+        # with no conversion streamed it is the source format from the add-on.
         streamed = world.client().request(
             "stream", {"id": first, "format": "mp3", "maxBitRate": 128}
         )
-        assert streamed.status_code == 200 and streamed.content == source.read_bytes()
+        assert streamed.status_code == 200 and streamed.headers["content-type"] == "audio/mpeg"
+        conversions = world.services.interceptor.conversions
+        assert conversions is not None
+        conversions.limit = 0
+        try:
+            streamed = world.client().request(
+                "stream", {"id": first, "format": "mp3", "maxBitRate": 128}
+            )
+        finally:
+            conversions.limit = 4
+        assert streamed.status_code == 200 and streamed.content == world.final_form(first, source)
         assert world.services.download_first.fetches == fetched
         expiry = DeliveredAudio(
             world.services.store,
@@ -2226,7 +2234,7 @@ def test_a_converted_stream_of_an_old_id_adds_nothing_back_at_the_daily_cap(
         client = listener(world)
         played = client.request("stream", {"id": song, "format": "mp3"})
         client.close()
-        assert played.status_code == 200 and played.content == audio.read_bytes()
+        assert played.status_code == 200 and played.content == world.final_form(song, audio)
         assert not in_library(world, release) and engine.restore_due(release)
         converted = world.client().request("stream", {"id": song, "format": "mp3"})
         assert converted.status_code == 200 and converted.content[:3] in (b"ID3", b"\xff\xfb")

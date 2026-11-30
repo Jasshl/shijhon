@@ -14,29 +14,33 @@ total, only files without a disc number: a disc 1 alone may be half of a set) - 
 
 Only a release with the owned album's title may fill or complete it: when every owned
 track is found only under other titles (a compilation, a single, a greatest-hits album),
-the album goes to review. If a plausible release has nothing to add, the album is
-**complete** - checked before any preference, so a complete owned album never gets bonus
-tracks from a larger edition. Otherwise the edition choice narrows by the exact owned
-title, the owned year, and the owned files' kind of a clean/explicit pair (unknown: the
-``twins`` setting, explicit by default).
+the album is not completed (``none``). If a plausible release has nothing to add, the
+album is **complete** - checked before any preference, so a complete owned album never
+gets bonus tracks from a larger edition. Otherwise the edition choice narrows by the exact
+owned title, the owned year, and the owned files' kind of a clean/explicit pair (unknown:
+the ``twins`` setting, explicit by default).
 
-Outcomes: ``fill`` (one release, tracks to add), ``complete``, ``review`` (several
-plausible editions; found only under other titles; a release whose numbering would put a
-new track on an owned track's position; or a larger edition - deluxe, expanded, bonus… -
-the owned title does not name while the owned tracks run 1..n without a gap, so the album
-may be the complete standard edition), ``none``. Owned files are never changed by
-matching.
-
-**Automatic pick** (``pick``): where the edition choice leaves several plausible
-releases, or the one it leaves numbers its tracks differently from the owned files, the
-most likely release fills the album instead of the review list: the one with the most owned
-tracks matched exactly (the same ISRC, or the same disc and track number), then by the
-edition choice's order (exact title, owned year, the owned files' kind, explicit), then the
-one found first. A release that cannot fill the album is passed over - its track list not
-read in full, unnumbered tracks in another order than the owned files, two tracks to add
-at one disc and number, or a larger edition of an album that may be complete -; when none
-is left, the album goes to review for that reason. A picked release keeps its own
+Where the edition choice leaves several plausible releases, or the one it leaves numbers
+its tracks differently from the owned files, the most likely release fills the album (an
+automatic pick): the one with the most owned tracks matched exactly (the same ISRC, or the
+same disc and track number), then by the edition choice's order (exact title, owned year,
+the owned files' kind, explicit), then the one found first. A picked release keeps its own
 numbering: a track it adds may share a disc and number with an owned song.
+
+A release that cannot fill the album is passed over - also the one the edition choice
+prefers, when it fails a safety check (a track list not read in full, tracks without
+numbers in another order than the owned files, two tracks to add at one disc and number):
+another plausible release that can fill it is picked. When none is left, the preferred
+one's reason decides, else the most likely one's: a larger edition - deluxe, expanded,
+bonus… - the owned title does not name while the owned tracks run 1..n without a gap makes
+the album **complete** (it may be the whole standard edition: decided by the preferred
+release before any other is tried); a track list not read in full is tried again later
+(``retry``); tracks without numbers in another order than the owned files, or two tracks
+to add at one disc and number, leave it without a match (``none``). Two added tracks never
+share a disc and number, whoever chose the release.
+
+Outcomes: ``fill`` (one release, tracks to add), ``complete``, ``retry``, ``none``.
+Owned files are never changed by matching.
 """
 
 from __future__ import annotations
@@ -63,7 +67,7 @@ from shijhon.matching.normalize import (
 log = logging.getLogger(__name__)
 
 # Increment when matching or normalization changes can turn a negative into a match.
-MATCH_REVISION = 3
+MATCH_REVISION = 4
 DURATION_MS = 3000  # an owned track and its catalog version differ at most this much
 MAX_CANDIDATES = 6  # releases with the album's title fetched in detail
 MAX_ELSEWHERE = 3  # releases under other titles fetched, when none with the title fits
@@ -72,7 +76,7 @@ SEARCH_LIMIT = 25
 _LARGER = re.compile(
     r"\b(deluxe|expanded|anniversary|bonus|super|special|collector'?s|complete)\b", re.I
 )
-# Review reasons (the dashboard explains them by these texts).
+# Why an album is not filled (the dashboard explains them by these texts).
 SEVERAL = "several plausible editions"
 OTHER_TITLES = "the owned tracks are only on releases with other titles"
 INCOMPLETE = "the catalog's track list could not be read in full"
@@ -83,15 +87,12 @@ UNNUMBERED = (
 )
 LARGER = "only a larger edition matches; the owned album may be complete"
 DOUBLED = "the release has two tracks to add at one disc and track number"
-# The review reasons an automatic pick settles: an album with one of them is matched again
-# while picks are on.
-PICKABLE = (SEVERAL, NUMBERED_DIFFERENTLY)
 
 
 class Outcome(StrEnum):
     FILL = "fill"
     COMPLETE = "complete"
-    REVIEW = "review"
+    RETRY = "retry"  # the catalog's track list could not be read in full: asked again later
     NONE = "none"
 
 
@@ -144,8 +145,10 @@ class Match:
     release: CatalogRelease | None = None
     # Catalog track -> the owned song it is (the fill creates the others).
     links: dict[CatalogRef, str] = field(default_factory=dict)
-    candidates: list[str] = field(default_factory=list)  # plausible releases (for review)
-    picked: str = ""  # the review reason an automatic pick settled ("": not picked)
+    candidates: list[str] = field(default_factory=list)  # the plausible releases
+    picked: str = ""  # why several releases could fit, when one was picked ("": not picked)
+    # The release is only the most likely one, which cannot complete the album (``_unfilled``).
+    unfilled: bool = False
 
     @property
     def missing(self) -> int:
@@ -157,9 +160,7 @@ class Matcher:
         self.catalog = catalog
         self.twins = twins  # which of a clean/explicit pair, when the owned files do not say
 
-    async def match(self, owned: OwnedAlbum, *, pick: bool = False) -> Match:
-        """``pick``: settle several plausible editions, or a release numbered differently
-        from the owned files, by an automatic pick instead of the review list."""
+    async def match(self, owned: OwnedAlbum) -> Match:
         if not owned.songs:
             return Match(Outcome.NONE, "no owned songs")
         if complete_by_tags(owned):
@@ -170,7 +171,7 @@ class Matcher:
             others = await self._plausible(owned, elsewhere[:MAX_ELSEWHERE])
             if others:
                 names = [str(r.ref) for r, _ in others]
-                return Match(Outcome.REVIEW, OTHER_TITLES, candidates=names)
+                return Match(Outcome.NONE, OTHER_TITLES, candidates=names)
             looked = len(titled) + len(elsewhere)
             return Match(Outcome.NONE, f"no release has every owned track ({looked} looked at)")
         names = [str(r.ref) for r, _ in plausible]
@@ -181,16 +182,23 @@ class Matcher:
             release, links = self._choose(owned, complete)[0]
             return Match(Outcome.COMPLETE, "every track is owned", release, links, names)
         chosen = self._choose(owned, plausible)
+        preferred: str | None = None  # why the edition choice's one release cannot fill it
         if len(chosen) == 1:
             release, links = chosen[0]
             why = unfit(owned, release, links)
             if why is None:
                 return Match(Outcome.FILL, "", release, links, names)
-            if not pick or why != NUMBERED_DIFFERENTLY:
-                return Match(Outcome.REVIEW, why, release, links, names)
-        elif not pick:
-            return Match(Outcome.REVIEW, SEVERAL, candidates=names)
+            if why == LARGER:
+                # The owned files may be the whole standard edition: complete, never filled
+                # from another release instead.
+                return _unfilled(why, release, links, names)
+            preferred = why
         else:
+            why = SEVERAL
+        if preferred not in (None, NUMBERED_DIFFERENTLY):
+            # The preferred release fails a safety check (a track list not read in full,
+            # unnumbered in another order, two tracks to add at one place): another plausible
+            # release that can fill the album is picked instead.
             why = SEVERAL
         ranked = self._ranked(owned, plausible)
         for release, links in ranked:
@@ -198,11 +206,18 @@ class Matcher:
                 if why == NUMBERED_DIFFERENTLY and not clashes(owned, release, links):
                     why = SEVERAL  # another plausible release, numbered like the files
                 reason = f"picked automatically ({why})"
+                if preferred not in (None, NUMBERED_DIFFERENTLY):
+                    reason = f"picked automatically ({why}; the preferred one: {preferred})"
                 return Match(Outcome.FILL, reason, release, links, names, picked=why)
-        # Nothing a pick could fill: the most likely one's reason (never one a pick settles).
+        if preferred not in (None, NUMBERED_DIFFERENTLY):
+            # None can: the preferred one's reason (its track list may be read in full later).
+            assert preferred is not None
+            release, links = chosen[0]
+            return _unfilled(preferred, release, links, names)
+        # Nothing a pick could fill: the most likely one's reason.
         release, links = ranked[0]
-        reason = unfit(owned, release, links, picking=True) or INCOMPLETE
-        return Match(Outcome.REVIEW, reason, release, links, names)
+        why = unfit(owned, release, links, picking=True) or INCOMPLETE
+        return _unfilled(why, release, links, names)
 
     async def _plausible(
         self, owned: OwnedAlbum, refs: list[CatalogRef]
@@ -311,6 +326,20 @@ class Matcher:
         return sorted(plausible, key=rank, reverse=True)  # stable: found first on a tie
 
 
+def _unfilled(
+    why: str, release: CatalogRelease, links: dict[CatalogRef, str], names: list[str]
+) -> Match:
+    """The match of an album no plausible release can fill, by the most likely one's
+    reason: complete (only a larger edition fits an album that may be whole), tried again
+    later (a track list not read in full), or no match. The most likely release stays
+    named (``unfilled``): a music import's look for the album's catalog version reads it,
+    and nothing completes an album from it."""
+    outcome = (
+        Outcome.COMPLETE if why == LARGER else Outcome.RETRY if why == INCOMPLETE else Outcome.NONE
+    )
+    return Match(outcome, why, release, links, names, unfilled=True)
+
+
 def complete_by_tags(owned: OwnedAlbum) -> bool:
     """The owned files say the album is complete: each carries a track total, the files
     of a disc agree on it, and every track of every disc is owned - discs 1..the disc total
@@ -402,16 +431,16 @@ def unfit(
     *,
     picking: bool = False,
 ) -> str | None:
-    """Why the release cannot fill the album (a review reason), or None. ``picking``: for an
+    """Why the release cannot fill the album, or None. ``picking``: for an
     automatic pick, which keeps the release's numbering - a track it adds may share a disc
-    and number with an owned song."""
+    and number with an owned song (never with another track it adds)."""
     if release.incomplete:
         # Neither complete nor to be filled from: tracks are missing from what was read.
         return INCOMPLETE
     if not picking and clashes(owned, release, links):
         return NUMBERED_DIFFERENTLY
-    if picking and doubled(release, links):
-        # Its numbering is kept: two placeholders would share a place.
+    if doubled(release, links):
+        # Two added songs would share a disc and number: never, whoever chose the release.
         return DOUBLED
     if not release.numbered and displaced(owned, release, links):
         # The catalog sent no track numbers (they are its list's order): the tracks a

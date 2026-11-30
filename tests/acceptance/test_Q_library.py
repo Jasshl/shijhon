@@ -1,33 +1,69 @@
-"""The dashboard's Library page: the fill policy, the library pass's
-mode and progress, and the review list's actions - fill from a chosen release (in the
-background), keep as is, match again - against a real Navidrome with the demo catalog's
-records replayed (the albums of suite I's review list).
+"""The dashboard's Library page: albums owned in part, shown complete in apps, against a
+real Navidrome with the demo catalog's records replayed.
+
+The page says what completing does beside its main switch, and how far the background check
+is. Its lists: the albums that need a look (only when there are any; one question and one
+action each), the completed albums (how many songs are owned, the edition and how it was
+chosen, whether songs were added; Change edition and Don't complete until someone uses an
+added song) and those not completed (why; Check again, or Complete again for an album an
+administrator chose not to complete). Nothing here adds songs: they are added when one is
+used. Its tuning settings are under Advanced settings, the inner workings under Rarely
+changed.
 
 Each test uses albums of its own and does not depend on the others' order."""
 
 from __future__ import annotations
 
+import copy
 import html
 import re
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from shijhon.dashboard import library
-from shijhon.fill.fills import ChoiceRefused, Decision, FillPolicy
+from shijhon.fill.fills import CHANGED, GROUP_SETTLED, IN_LIBRARY, NOT_COMPLETED, SPLIT
+from shijhon.matching.matcher import OTHER_TITLES
 from tests.conftest import NavidromeFactory
 from tests.harness.collection import prepare_collection
 from tests.harness.dashboard import PATH, Browser
 from tests.harness.delivery import DeliveryWorld, delivery_world
 from tests.harness.library import Album, Track, write_album
-from tests.harness.navidrome import ADMIN_PASSWORD, ADMIN_USER
+from tests.harness.navidrome import ADMIN_PASSWORD, ADMIN_USER, NavidromeInstance
 from tests.harness.replay import Replay
 
+SCOPE = "demo.xx"
+# Two songs of "Salt 2": the catalog has deluxe editions with them too, and the edition
+# choice takes the one with the album's very title - the only edition that fits it.
+SALT = Album(
+    "BrokenMeadow",
+    "Salt 2",
+    (Track("Burning Engines", 1, seconds=301), Track("Wild Cities", 2, seconds=256)),
+    recording_date="1984",
+)
+# One song each of albums the catalog has twice here: Shijhon picks an edition.
+STONES = Album("Jonah Fairbanks", "wild stones", (Track("FROZEN", 1, seconds=194),),
+               recording_date="2010")  # fmt: skip
+IRON = Album("Oren Garrow", "Iron Wolves", (Track("Distant Towers", 1, seconds=274),),
+             recording_date="2006")  # fmt: skip
+WOLVES = Album(
+    "Uma Okafor",
+    "Bright Wolves 2 (Original Motion Picture Soundtrack)",
+    (Track("Northern Machines", 11, seconds=84),),
+    recording_date="2012",
+)
+# The catalog's records copied under these IDs (900009xxx: unused by the demo records).
+COPIES = {"900000133": "900009133", "900000296": "900009296", "900000182": "900009182"}
+PICKED = [STONES, IRON, WOLVES]
 
-def _reviewed(title: str) -> Album:
-    # The recording is on two catalog albums, neither with this title: the review list.
+
+def elsewhere(title: str) -> Album:
+    """The recording is on two catalog albums, neither with this title: not completed,
+    found only on other albums."""
     return Album(
         "Esme Ashdown",
         title,
@@ -36,50 +72,125 @@ def _reviewed(title: str) -> Album:
     )
 
 
-FILLED = _reviewed("Northern Hits")
-REFUSED = _reviewed("Northern Hits Two")
-REMATCHED = _reviewed("Northern Hits Three")
-KEPT = _reviewed("Northern Hits Four")
-LISTED = _reviewed("Northern Hits Five")  # left as it is
-PART = _reviewed("Northern Hits Six")  # made a "part of" row in its test
-BUSY = _reviewed("Northern Hits Seven")
-RESTING = _reviewed("Northern Hits Eight")
-ALBUMS = [FILLED, REFUSED, REMATCHED, KEPT, LISTED, PART, BUSY, RESTING]
-UNMATCHED = Album(
-    "Fable Lantern",
-    "Quiet Constellation",
-    (Track("Amber Lines", 1), Track("Soft Arc", 3)),
-)
+def owned(artist: str, title: str) -> Album:
+    """An owned album no catalog release matches: its row is written by its test."""
+    return Album(artist, title, (Track("Quiet Harbor Road", 1, seconds=201),))
+
+
+ELSEWHERE = elsewhere("Northern Hits")
+CHECKED = elsewhere("Northern Hits Two")
+UNMATCHED = Album("Fable Lantern", "Quiet Constellation", (Track("Amber Lines", 1),
+                  Track("Soft Arc", 3)))  # fmt: skip
+SPLIT_ALBUM = owned("Corin Vale", "Tide Tables")
+GROUPED = owned("Corin Vale", "Tide Tables (Live)")
+SEPARATE = owned("Ines Calder", "Low Winter Sun")
+TWICE = owned("Ines Calder", "Low Winter Moon")
+HOLDER = owned("Ines Calder", "Low Winter Light")
+PART = owned("Jonah Fairbanks", "wild stones (Remastered)")
+BUSY = owned("Petra Voss", "Night Signals")
+RESTING = elsewhere("Northern Hits Three")
+MATCHED = [SALT, *PICKED, ELSEWHERE, CHECKED, UNMATCHED, RESTING]
+SEEDED = [SPLIT_ALBUM, GROUPED, SEPARATE, TWICE, HOLDER, PART, BUSY]
+
+
+def _copy(replay: Replay, source: str, ident: str) -> None:
+    """An album record copied under another ID (its tracks too), the same otherwise."""
+    record = copy.deepcopy(replay.by_path[f"albums/{source}"])
+    body = record["body"]
+    body["ref"]["id"] = ident
+    body["upc"] = f"99{ident}"
+    for n, track in enumerate(body["tracks"], 1):
+        track["ref"]["id"] = f"{ident}{n:02d}"
+        track["album"] = {"catalog": "demo", "id": ident}
+    record.update(name=f"album-{ident}", path=f"albums/{ident}")
+    replay.by_path[record["path"]] = record
+
+
+def _search(replay: Replay, term: str, *ids: str) -> None:
+    """A recorded search for ``term`` that finds these albums."""
+    albums = [
+        {k: v for k, v in replay.by_path[f"albums/{i}"]["body"].items() if k != "tracks"}
+        for i in ids
+    ]
+    replay.searches[term] = {
+        "name": f"search-{term}",
+        "path": "search",
+        "status": 200,
+        "params": {"term": term},
+        "body": {"artists": [], "albums": albums, "songs": []},
+    }
+
+
+def library_replay() -> Replay:
+    """The demo records, with Salt 2's editions found by its search and the picked albums
+    in two editions each."""
+    replay = Replay()
+    replay.aliases["brokenmeadow salt 2"] = "restless islands"  # Salt 2 and its deluxes
+    for source, ident in COPIES.items():
+        _copy(replay, source, ident)
+    _search(replay, "jonah fairbanks wild stones", "900000133", "900009133")
+    _search(replay, "oren garrow iron wolves", "900000296", "900009296")
+    _search(replay, f"uma okafor {WOLVES.title.lower()}", "900000182", "900009182")
+    return replay
+
+
+@contextmanager
+def library_world(
+    factory: NavidromeFactory,
+    tmp: Path,
+    albums: list[Album],
+    *,
+    usage: bool = True,
+    agents: bool = False,
+    before: Callable[[NavidromeInstance], None] | None = None,
+) -> Iterator[DeliveryWorld]:
+    """A world with these albums in its library; the background check waits a day, so
+    nothing matches behind a test's back. ``usage``: Navidrome's database is read for who
+    uses what (an added song can be taken out). ``before``: done with Navidrome before
+    Shijhon starts (its accounts, say)."""
+    nd = factory()
+    for album in albums:
+        write_album(nd.music, album)
+    nd.scan(full=True)
+    if before is not None:
+        before(nd)
+    fill = {
+        "enabled": True,
+        "open_budget_seconds": 15,
+        "background_pause_seconds": 0,
+        "pass_requests_per_second": 50,
+        "pass_start_seconds": 86400,
+    }
+    with delivery_world(
+        nd,
+        tmp,
+        catalog=library_replay().catalog(),
+        fill=fill,
+        navidrome_database=nd.data / "navidrome.db" if usage else None,
+        agents=agents,
+    ) as w:
+        w.app.dashboard.attempts.limit = 10_000
+        prepare_collection(nd, w.server)
+        yield w
+
+
+def view_all(world: DeliveryWorld, albums: list[Album]) -> None:
+    """Each album viewed by an app, and waited for until its match is saved."""
+    for index, album in enumerate(albums):
+        world.client(client=f"viewer-{index}").ok("getAlbum", {"id": album_id(world, album.title)})
+    deadline = time.monotonic() + 90
+    while any(outcome(world, album) is None for album in albums):
+        assert time.monotonic() < deadline, "the albums were not matched"
+        time.sleep(0.2)
 
 
 @pytest.fixture(scope="module")
 def world(
     navidrome_factory: NavidromeFactory, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[DeliveryWorld]:
-    nd = navidrome_factory()
-    for album in [*ALBUMS, UNMATCHED]:
-        write_album(nd.music, album)
-    nd.scan(full=True)
-    fill = {
-        "enabled": True,
-        "open_budget_seconds": 15,
-        "background_pause_seconds": 0,
-        "auto_min_songs": 1,
-        "library_pass": "off",  # its mode is changed in a test
-        "pass_requests_per_second": 50,
-    }
-    replay = Replay()
-    with delivery_world(
-        nd, tmp_path_factory.mktemp("library"), catalog=replay.catalog(), fill=fill
-    ) as w:
-        w.app.dashboard.attempts.limit = 10_000
-        prepare_collection(nd, w.server)
-        for index, album in enumerate(ALBUMS):  # viewed: matched, to the review list
-            w.client(client=f"viewer-{index}").ok("getAlbum", {"id": album_id(w, album.title)})
-        deadline = time.monotonic() + 60  # a slow machine: the matches may go on after a view
-        while any(outcome(w, album) != "review" for album in ALBUMS):
-            assert time.monotonic() < deadline, "the albums did not reach the review list"
-            time.sleep(0.2)
+    tmp = tmp_path_factory.mktemp("library")
+    with library_world(navidrome_factory, tmp, [*MATCHED, *SEEDED]) as w:
+        view_all(w, MATCHED)
         yield w
 
 
@@ -91,289 +202,296 @@ def admin(world: DeliveryWorld) -> Iterator[Browser]:
     browser.close()
 
 
-@pytest.fixture
-def negative(world: DeliveryWorld) -> Iterator[str]:
-    """A current negative row for a real synthetic owned album, restored after each test."""
-    ident = album_id(world, UNMATCHED.title)
-
-    async def seed() -> None:
-        await world.services.store.execute(
-            "INSERT INTO album_matches (album_id, scope, outcome, reason, checked_at,"
-            " title, artist, owned_songs) VALUES (?, 'demo.xx', 'none', ?, ?, ?, ?, 2)",
-            [ident, "no release contains every owned song", time.time(), UNMATCHED.title,
-             UNMATCHED.artist],
-        )  # fmt: skip
-
-    world.server.call(seed)
-    yield ident
-    wait_for_result(world, UNMATCHED)
-    world.server.call(
-        lambda: world.services.store.execute(
-            "DELETE FROM album_matches WHERE album_id = ?", [ident]
-        )
-    )
-
-
-def negative_action(admin: Browser, ident: str, **fields: str) -> Any:
-    return admin.post(
-        f"library/no-match/{ident}",
-        {"csrf": admin.csrf(), "page": "1", "action": "recheck", **fields},
-    )
-
-
-def negative_section(page: str) -> str:
-    return page.split('id="no-match">', 1)[1].split("</section>", 1)[0]
-
-
 def album_id(world: DeliveryWorld, title: str) -> str:
     found = world.nd.client().ok("search3", {"query": title, "artistCount": 0, "songCount": 0})
     [ident] = [a["id"] for a in found["searchResult3"]["album"] if a["name"] == title]
     return str(ident)
 
 
-def outcome(world: DeliveryWorld, album: Album) -> str | None:
+def match(world: DeliveryWorld, album: Album) -> dict[str, Any] | None:
     ident = album_id(world, album.title)
 
-    async def read() -> str | None:
-        found = await world.services.store.fetchone(
-            "SELECT outcome FROM album_matches WHERE album_id = ? AND scope = 'demo.xx'",
-            [ident],
+    async def read() -> Any:
+        return await world.services.store.fetchone(
+            "SELECT * FROM album_matches WHERE album_id = ? AND scope = ?", [ident, SCOPE]
         )
-        return found["outcome"] if found else None
 
-    return world.server.call(read)
+    found = world.server.call(read)
+    return dict(found) if found is not None else None
 
 
-def review_row(page: str, title: str) -> str:
+def outcome(world: DeliveryWorld, album: Album) -> str | None:
+    found = match(world, album)
+    return found["outcome"] if found else None
+
+
+def seed(world: DeliveryWorld, album: Album, outcome: str, reason: str, **more: Any) -> str:
+    """The album's match as an earlier match or decision left it (replacing any it has)."""
+    ident = album_id(world, album.title)
+    columns = {"release_ref": None, "candidates": "", "owned_songs": 1, **more}
+
+    async def write() -> None:
+        await world.services.store.execute(
+            "INSERT OR REPLACE INTO album_matches (album_id, scope, outcome, reason,"
+            " checked_at, title, artist, release_ref, candidates, owned_songs)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [ident, SCOPE, outcome, reason, time.time(), album.title, album.artist,
+             columns["release_ref"], columns["candidates"], columns["owned_songs"]],
+        )  # fmt: skip
+
+    world.server.call(write)
+    return ident
+
+
+def forget(world: DeliveryWorld, *albums: Album) -> None:
+    async def delete() -> None:
+        for album in albums:
+            await world.services.store.execute(
+                "DELETE FROM album_matches WHERE album_id = ?", [album_id(world, album.title)]
+            )
+
+    world.server.call(delete)
+
+
+def restore(world: DeliveryWorld, album: Album, row: dict[str, Any]) -> None:
+    """The album's match as it was (a test that changed it puts it back)."""
+
+    async def write() -> None:
+        names = ", ".join(row)
+        await world.services.store.execute(
+            f"INSERT OR REPLACE INTO album_matches ({names})"  # noqa: S608
+            f" VALUES ({', '.join('?' * len(row))})",
+            list(row.values()),
+        )
+
+    world.server.call(write)
+
+
+def section(page: str, anchor: str) -> str:
+    return page.split(f'id="{anchor}">', 1)[1].split("</section>", 1)[0]
+
+
+def titles(page: str, anchor: str) -> list[str]:
+    return re.findall(r'<span class="cell-title">([^<]+)</span>', section(page, anchor))
+
+
+def album_row(page: str, title: str) -> str:
     rows = page.split("<tr>")
     found = [row for row in rows if f'<span class="cell-title">{title}</span>' in row]
     assert found, title
     return found[0]
 
 
-def action(admin: Browser, world: DeliveryWorld, album: Album, **fields: str) -> Any:
-    ident = album_id(world, album.title)
-    return admin.post(f"library/review/{ident}", {"csrf": admin.csrf(), "page": "1", **fields})
+def state_of(page: str, title: str) -> str:
+    """The state of the album's match its row's forms carry."""
+    found = re.search(r'name="state" value="([^"]+)"', album_row(page, title))
+    assert found, title
+    return found.group(1)
 
 
-def wait_for_result(world: DeliveryWorld, album: Album, seconds: float = 90) -> None:
+def act(admin: Browser, world: DeliveryWorld, album: Album, action: str, **fields: str) -> Any:
+    """One album's action, as its row's form sends it (with the state the page showed)."""
+    page = admin.get("library").text
+    sent = {"csrf": admin.csrf(), "list": "completed", "page": "1", "action": action}
+    if f'<span class="cell-title">{album.title}</span>' in page:
+        found = re.search(r'name="state" value="([^"]+)"', album_row(page, album.title))
+        if found:  # (an album whose actions are held has no forms)
+            sent["state"] = found.group(1)
+    sent.update(fields)
+    return admin.post(f"library/album/{album_id(world, album.title)}", sent)
+
+
+def wait_for_result(world: DeliveryWorld, album: Album, seconds: float = 120) -> library.Job:
     ident = album_id(world, album.title)
     deadline = time.monotonic() + seconds
-    while world.app.dashboard.jobs.running(ident) is not None:
+    jobs = world.app.dashboard.jobs
+    while jobs.running(ident) is not None:
         assert time.monotonic() < deadline, "the background action did not finish"
         time.sleep(0.2)
+    job = jobs.latest(ident)
+    assert job is not None
+    return job
 
 
-def test_the_review_list_shows_albums_and_their_releases(
-    world: DeliveryWorld, admin: Browser
-) -> None:
-    page = admin.get("library").text
-    assert "<h1>Library</h1>" in page and 'id="review"' in page
-    row = review_row(page, LISTED.title)
-    assert "Esme Ashdown" in row and "Only on releases with other titles" in row
-    assert 'name="action" value="fill"' in row and 'name="action" value="keep"' in row
-    # The releases considered, described by the catalog (title, year, songs).
-    assert re.search(r'<option value="demo:\d+">[^<]+, \d{4}, \d+ songs', row), row
-    assert "To review" in page and re.search(r"<dd>\d+</dd>", page)
-
-
-def test_the_meter_counts_albums_checked_with_or_without_a_match(admin: Browser) -> None:
-    page = admin.get("library").text
-    meter = re.search(r'<span class="meter-value">([\d,]+) of ([\d,]+)</span> albums checked', page)
-    assert meter, page
-    counts = re.search(r'<dl class="counts">(.*?)</dl>', page, re.S)
-    assert counts
-    outcomes = re.findall(r"<dt>[^<]+</dt><dd>([\d,]+)</dd>", counts.group(1))
-    # Albums to review have no confident match: checked, and not called matched.
-    assert _count(page, "To review") >= 1 and "</span> albums matched" not in page
-    assert int(meter.group(1).replace(",", "")) == sum(int(n.replace(",", "")) for n in outcomes)
-
-
-def test_the_sidebar_counts_the_albums_to_review(world: DeliveryWorld, admin: Browser) -> None:
-    """On the Library link of every page: the review list's length, in words for a screen
-    reader; nothing when the list is empty."""
-    fills = world.services.fills
-    assert fills is not None
-    store = world.services.store
-    listed = world.server.call(lambda: library.review_count(store, fills.scope))
-    assert listed >= 1
-    words = f"{listed} album{'s' if listed != 1 else ''} to review"
-    page = admin.get("cleanup").text
-    links = re.findall(rf'<li><a href="{PATH}/library"[^>]*>(.*?)</a></li>', page)
-    assert len(links) == 2 and all(
-        f'<span class="nav-count" aria-hidden="true">{listed}</span>'
-        f'<span class="visually-hidden">, {words}</span>' in link
-        for link in links
+def library_files(world: DeliveryWorld) -> list[tuple[str, int, int]]:
+    return sorted(
+        (str(path.relative_to(world.nd.music)), path.stat().st_size, path.stat().st_mtime_ns)
+        for path in world.nd.music.rglob("*")
+        if path.is_file()
     )
-    held = world.server.call(
-        lambda: store.fetchall(
-            "SELECT album_id FROM album_matches WHERE scope = ? AND outcome = 'review'",
-            [fills.scope],
-        )
+
+
+def placeholders(world: DeliveryWorld, ref: str | None = None) -> int:
+    async def count() -> int:
+        if ref is None:
+            found = await world.services.store.fetchone("SELECT COUNT(*) AS n FROM placeholders")
+        else:
+            found = await world.services.store.fetchone(
+                "SELECT COUNT(*) AS n FROM placeholders WHERE release_ref = ?", [ref]
+            )
+        assert found is not None
+        return int(found["n"])
+
+    return world.server.call(count)
+
+
+# --- the page ---------------------------------------------------------------------------
+
+
+def test_the_page_says_what_completing_does_beside_its_switch(admin: Browser) -> None:
+    page = admin.get("library").text
+    assert "<h1>Library</h1>" in page
+    assert "Albums you own part of, shown complete in your apps." in page
+    words = page.split('class="completion-words"', 1)[1].split("</div>", 1)[0]
+    assert "Complete partly owned albums" in words
+    assert "Completing an album means your apps show all of its songs" in words
+    assert "The songs you don't own play from your add-ons." in words
+    switch = re.search(
+        r'<button class="switch" id="fill-enabled" role="switch"[^>]*name="enabled"[^>]*>', page
     )
-    ids = [row["album_id"] for row in held]
-
-    def mark(outcome: str) -> None:
-        async def write() -> None:
-            for album in ids:
-                await store.execute(
-                    "UPDATE album_matches SET outcome = ? WHERE scope = ? AND album_id = ?",
-                    [outcome, fills.scope, album],
-                )
-
-        world.server.call(write)
-
-    mark("kept")
-    try:
-        page = admin.get("cleanup").text
-        assert "to review</span>" not in page and "nav-count" not in page
-    finally:
-        mark("review")
-
-
-def test_fill_from_a_chosen_release_in_the_background(world: DeliveryWorld, admin: Browser) -> None:
-    started = action(admin, world, FILLED, action="fill", release="demo:900000101")
-    assert started.status_code == 303 and started.headers["location"].endswith("#review")
-    assert "This can take a minute" in html.unescape(admin.get("library").text)
-    wait_for_result(world, FILLED)
-    assert outcome(world, FILLED) == "filled"
-    page = html.unescape(admin.get("library").text)
-    assert re.search(r"Northern Hits filled from .+: 13 songs added\.", page)
-    assert f'<span class="cell-title">{FILLED.title}</span>' not in page  # off the list
-    # The same release for another album: refused, with the reason, and it stays listed.
-    action(admin, world, REFUSED, action="fill", release="demo:900000101")
-    wait_for_result(world, REFUSED)
-    page = html.unescape(admin.get("library").text)
     assert (
-        "Northern Hits Two was not filled: the release is in the library as another album." in page
+        switch and 'aria-checked="true"' in switch.group(0) and 'value="false"' in switch.group(0)
     )
-    assert outcome(world, REFUSED) == "review"
+    # Nothing of what the page had before: no policy, no pass modes, no dry run.
+    gone = ("Fill policy", "Library pass", "Dry run", "Would fill", "auto_min_songs",
+            "library_pass", "auto_pick", "Keep as is", "Match again", "Wrong edition")  # fmt: skip
+    for words in gone:
+        assert words not in page, words
 
 
-def test_only_a_listed_release_can_be_chosen(world: DeliveryWorld, admin: Browser) -> None:
-    refused = action(admin, world, LISTED, action="fill", release="demo:999999999")
-    assert refused.status_code == 303
-    assert "choose one of the listed releases" in admin.get("library").text
-    assert outcome(world, LISTED) == "review"
-
-
-def test_keep_as_is(world: DeliveryWorld, admin: Browser) -> None:
-    kept = action(admin, world, KEPT, action="keep")
-    assert kept.status_code == 303
-    assert "is kept as it is" in admin.get("library").text
-    assert outcome(world, KEPT) == "kept"
-    assert f'<span class="cell-title">{KEPT.title}</span>' not in admin.get("library").text
-
-
-def test_match_again(world: DeliveryWorld, admin: Browser) -> None:
-    again = action(admin, world, REMATCHED, action="rematch")
-    assert again.status_code == 303
-    wait_for_result(world, REMATCHED)
+def test_the_status_line_counts_the_albums_checked(world: DeliveryWorld, admin: Browser) -> None:
     page = html.unescape(admin.get("library").text)
-    assert "Northern Hits Three still needs review: only on releases with other titles." in page
-    assert outcome(world, REMATCHED) == "review"
-
-
-def test_the_fill_policy_applies_at_once(world: DeliveryWorld, admin: Browser) -> None:
-    fills = world.services.fills
+    found = re.search(
+        r'<span class="meter-value">([\d,]+) of ([\d,]+)</span> albums checked: ([\d,]+)'
+        r" completed(?: \(([\d,]+) with songs added\))?, ([\d,]+) complete already"
+        r"(?:, ([\d,]+) needs? a look)?, ([\d,]+) not completed\.",
+        page,
+    )
+    assert found, page
+    checked, albums, completed, _, complete, look, notdone = (
+        int((value or "0").replace(",", "")) for value in found.groups()
+    )
+    store, fills = world.services.store, world.services.fills
     assert fills is not None
-    try:
-        saved = admin.submit(
-            "library", {"auto_min_songs": "2", "auto_min_share": "40"}, action="library/policy"
-        )
-        assert saved.status_code == 303
-        assert fills.policy == FillPolicy(2, 0.4)
-        page = admin.get("library").text
-        assert 'name="auto_min_share"' in page and 'value="40"' in page
-        assert "Saved 2 changes at" in page
-        bad = admin.submit(
-            "library", {"auto_min_songs": "2", "auto_min_share": "150"}, action="library/policy"
-        )
-        assert bad.status_code == 400
-        assert "Enter a percentage from 0 to 100, e.g. 25." in bad.text and "Not saved" in bad.text
-        # The other forms keep their values after a failed save.
-        advanced = bad.text[bad.text.index('action="/shijhon/library/settings"') :]
-        assert (
-            'name="open_budget_seconds" type="text" inputmode="decimal" autocomplete="off"'
-            ' spellcheck="false" value="15"' in advanced
-        )
-        assert re.search(r'name="library_pass" value="off" checked', bad.text)
-        comma = admin.submit(
-            "library", {"auto_min_songs": "2", "auto_min_share": "12,5"}, action="library/policy"
-        )
-        assert comma.status_code == 303
-        assert fills.policy == FillPolicy(2, 0.125)
-        assert 'value="12.5"' in admin.get("library").text
-    finally:
-        admin.submit(
-            "library", {"auto_min_songs": "1", "auto_min_share": "25"}, action="library/policy"
-        )
-    assert fills.policy == FillPolicy(1, 0.25)
+    counts = world.server.call(lambda: library.counts(store, fills.scope, None))
+    assert (checked, completed, complete, look, notdone) == (
+        counts.checked, counts.completed, counts.complete, counts.look, counts.notdone
+    )  # fmt: skip
+    assert completed >= len(PICKED) + 1 and notdone >= 3 and albums >= checked
+    # The background check waits for its first run: when it looks for new albums.
+    assert "The background check looks for new albums every 6 hours." in page
 
 
-def test_the_pass_mode_changes_from_its_next_run_or_after_a_restart(
+def test_the_sidebar_counts_the_albums_that_need_a_look(
     world: DeliveryWorld, admin: Browser
 ) -> None:
-    passing = world.services.library_pass
-    dashboard = world.app.dashboard
-    assert passing is not None and dashboard.running is not None
-    running = dashboard.running
-    try:
-        # It started off: switching it on needs a restart (its loop is not running).
-        started = admin.submit("library", {"library_pass": "dry_run"}, action="library/pass")
-        assert started.status_code == 303
-        page = admin.get("library").text
-        assert "becomes a dry run when Shijhon restarts" in page
-        assert "after Shijhon restarts: Library pass (Library)." in page  # the restart banner
-        assert passing.mode == "off"
-        # Between dry run and on it changes from the next run.
-        passing.mode = "dry_run"
-        dashboard.running = running.model_copy(
-            update={"fill": running.fill.model_copy(update={"library_pass": "dry_run"})}
-        )
-        assert (
-            admin.submit("library", {"library_pass": "on"}, action="library/pass").status_code
-            == 303
-        )
-        assert passing.mode == "on"
-        assert "The library pass is on from its next run." in admin.get("library").text
-        # Off while it is on: off at the restart, and no fills from its next run (a dry run).
-        admin.submit("library", {"library_pass": "off"}, action="library/pass")
-        assert passing.mode == "dry_run"
-        page = admin.get("library").text
-        assert "fills nothing from its next run: dry runs until Shijhon restarts" in page
-        assert "after Shijhon restarts: Library pass (Library)." in page  # off still waits
-        # On again before the restart: nothing waits any more.
-        admin.submit("library", {"library_pass": "on"}, action="library/pass")
-        assert passing.mode == "on"
-        assert "Restart needed" not in admin.get("library").text
-    finally:
-        passing.mode = "off"
-        dashboard.running = running
-        admin.submit("library", {"library_pass": "off"}, action="library/pass")
-
-
-def test_advanced_fill_settings_are_generated(world: DeliveryWorld, admin: Browser) -> None:
-    fills = world.services.fills
+    """On the Library link of every page: how many albums need a look, in words for a
+    screen reader; nothing when none does. A part of another album needs nobody."""
+    seed(world, SPLIT_ALBUM, "review", SPLIT)
+    seed(world, PART, "review", "part of Jonah Fairbanks - wild stones (album x1): there")
+    store, fills = world.services.store, world.services.fills
     assert fills is not None
-    page = admin.get("library").text
-    from shijhon.config import FillSettings
+    try:
+        listed = world.server.call(lambda: library.look_count(store, fills.scope))
+        assert listed >= 1
+        words = f"{listed} album{'s need' if listed != 1 else ' needs'} a look"
+        page = admin.get("cleanup").text
+        links = re.findall(rf'<li><a href="{PATH}/library"[^>]*>(.*?)</a></li>', page)
+        assert len(links) == 2 and all(
+            f'<span class="nav-count" aria-hidden="true">{listed}</span>'
+            f'<span class="visually-hidden">, {words}</span>' in link
+            for link in links
+        )
+    finally:
+        forget(world, SPLIT_ALBUM, PART)
+    page = admin.get("cleanup").text
+    if not world.server.call(lambda: library.look_count(store, fills.scope)):
+        assert "a look</span>" not in page and "nav-count" not in page
 
-    for key in FillSettings.model_fields:
-        assert f'name="{key}"' in page, key
+
+def test_the_main_switch_is_saved_and_applies_after_a_restart(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    fills = world.services.fills
+    try:
+        saved = admin.post(
+            "library/settings", {"csrf": admin.csrf(), "form": "main", "enabled": "false"}
+        )
+        assert saved.status_code == 303 and saved.headers["location"] == f"{PATH}/library"
+        page = html.unescape(admin.get("library").text)
+        assert "Albums are no longer completed once Shijhon restarts." in page
+        assert "Songs already added stay in your library" in page
+        words = page.split('class="completion-words"', 1)[1].split("</div>", 1)[0]
+        assert "Applies after restart" in words
+        # The restart banner names it.
+        assert "after Shijhon restarts: Complete partly owned albums (Library)." in page
+        switch = re.search(
+            r'<button class="switch" id="fill-enabled" role="switch"[^>]*name="enabled"[^>]*>', page
+        )
+        assert switch and 'aria-checked="false"' in switch.group(0)
+        assert world.services.fills is fills  # still running until the restart
+    finally:
+        admin.post("library/settings", {"csrf": admin.csrf(), "form": "main", "enabled": "true"})
+    page_words = html.unescape(admin.get("library").text)
+    assert "Complete partly owned albums (Library)" not in page_words  # nothing waits
+
+
+def test_the_main_switch_is_found_from_the_sidebar(admin: Browser) -> None:
+    """The settings search finds the switch by its words and leads to it on the page."""
+    found = admin.get("settings/find?q=complete+partly+owned").text
+    link = re.search(rf'<li><a href="({PATH}/library[^"]*#([\w-]+))">Complete partly owned', found)
+    assert link, found
+    assert f'id="{link.group(2)}"' in admin.get("library").text
+
+
+def test_a_switch_set_by_the_environment_is_locked(
+    world: DeliveryWorld, admin: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(world.app, "locked", {"fill": {"enabled": "SHIJHON_FILL__ENABLED"}})
+    response = admin.get("library")
+    assert response.status_code == 200, response.status_code
+    words = response.text.split("completion-row", 1)[1].split("</section>", 1)[0]
+    assert "Set by the environment" in words and 'name="enabled"' not in words
+    assert re.search(r'<p class="completion-locked" id="fill-enabled">On <span class="tag">', words)
+
+
+def test_the_tuning_settings_are_in_their_levels(world: DeliveryWorld, admin: Browser) -> None:
+    """Under Advanced settings: completed albums in lists and reading track lists again;
+    one level deeper, under Rarely changed: matching, background matching and the
+    background check's pace."""
+    page = admin.get("library").text
+    more = page.split('<details class="more-settings"', 1)[1]
+    rare = more.split('<details class="more-settings more-rare"', 1)[1]
+    first = more.split('<details class="more-settings more-rare"', 1)[0]
+    for key in ("complete_lists", "refresh_track_lists"):
+        assert f'name="{key}"' in first and f'name="{key}"' not in rare, key
+    for key in ("open_budget_seconds", "sync_albums", "sync_seconds", "retry_hours",
+                "background_pause_seconds", "pass_start_seconds", "pass_interval_hours",
+                "pass_requests_per_second"):  # fmt: skip
+        assert f'name="{key}"' in rare, key
+    assert "Matching · Background matching · Background check" in rare.split("</summary>", 1)[0]
+    fills = world.services.fills
+    passing = world.services.library_pass
+    assert fills is not None and passing is not None and passing.track_lists is not None
     try:
         saved = admin.submit("library", {"open_budget_seconds": "4,5"}, action="library/settings")
-        assert saved.status_code == 303
-        assert fills.budget == 4.5
+        assert saved.status_code == 303 and fills.budget == 4.5
+        saved = admin.submit("library", {"refresh_track_lists": "false"}, action="library/settings")
+        assert saved.status_code == 303 and passing.track_lists.enabled is False
+        assert "Restart needed" not in admin.get("library").text
     finally:
-        admin.submit("library", {"open_budget_seconds": "15"}, action="library/settings")
+        admin.submit(
+            "library",
+            {"open_budget_seconds": "15", "refresh_track_lists": "true"},
+            action="library/settings",
+        )
+    assert passing.track_lists.enabled is True and fills.budget == 15
 
 
 def test_the_page_says_what_reading_track_lists_again_led_to(
     world: DeliveryWorld, admin: Browser
 ) -> None:
-    passing, store = world.services.library_pass, world.services.store
-    assert passing is not None and passing.track_lists is not None
+    store = world.services.store
     now = time.time()
     readings = [  # (release, when read, outcome, added, updated)
         ("demo:q-lists-1", now - 3600, "changed", 2, 1),
@@ -382,7 +500,7 @@ def test_the_page_says_what_reading_track_lists_again_led_to(
         ("demo:q-lists-4", now - 60, "failed", 0, 0),  # not read
     ]
 
-    async def seed() -> None:
+    async def seed_readings() -> None:
         for ref, at, how, added, updated in readings:
             await store.execute(
                 "INSERT INTO releases (ref, folder, album_id, title, artist, album_tags, data,"
@@ -397,493 +515,507 @@ def test_the_page_says_what_reading_track_lists_again_led_to(
 
     async def clear() -> None:  # (the readings go with their releases)
         await store.execute("DELETE FROM releases WHERE ref LIKE 'demo:q-lists-%'")
-        left = await store.fetchone("SELECT COUNT(*) AS n FROM release_refreshes")
-        assert left is not None and left["n"] == 0
 
     def line(page: str) -> str:
-        found = re.search(r'<p class="muted" id="track-lists">(.*?)</p>', page, re.S)
-        return found.group(1) if found else ""
+        found = re.search(r"Reading track lists again, [^<]*\.", page)
+        return found.group(0) if found else ""
 
-    assert line(admin.get("library").text) == ""  # nothing read yet
-    world.server.call(seed)
+    assert line(admin.get("library").text) == ""  # nothing added or corrected yet
+    world.server.call(seed_readings)
     try:
-        assert line(admin.get("library").text) == ""  # the pass is off
-        passing.mode = "on"
         # What each release's latest reading led to, taken together (no total over time).
         assert line(admin.get("library").text) == (
-            "The pass has read the track lists of 3 releases in your library again. At their"
-            " latest readings it added 9 tracks and corrected the length of 8 songs. It left"
-            " 2 other differences from the catalog as they are."
+            "Reading track lists again, it has added 9 tracks and corrected the length of 8 songs."
         )
-        world.server.call(
-            lambda: store.execute(
-                "UPDATE release_refreshes SET outcome = 'pending' WHERE ref = 'demo:q-lists-1'"
-            )
-        )
-        passing.mode = "dry_run"
-        assert line(admin.get("library").text) == (
-            "The pass has read the track lists of 3 releases in your library again. At their"
-            " latest readings it added 7 tracks and corrected the length of 7 songs. As a dry"
-            " run, it found 2 tracks to add and 1 length to correct at their latest readings."
-            " It left 2 other differences from the catalog as they are."
-        )
-        # The setting applies at once; off, the page says nothing about it.
-        saved = admin.submit("library", {"refresh_track_lists": "false"}, action="library/settings")
-        assert saved.status_code == 303 and passing.track_lists.enabled is False
-        page = admin.get("library").text
-        assert line(page) == "" and "Restart needed" not in page
-        admin.submit("library", {"refresh_track_lists": "true"}, action="library/settings")
-        assert passing.track_lists.enabled is True
+        assert admin.submit(
+            "library", {"refresh_track_lists": "false"}, action="library/settings"
+        ).status_code == 303  # fmt: skip
+        assert line(admin.get("library").text) == ""  # off: nothing said
     finally:
-        passing.mode = "off"
         admin.submit("library", {"refresh_track_lists": "true"}, action="library/settings")
         world.server.call(clear)
 
 
-def test_review_actions_need_the_session_token(world: DeliveryWorld, admin: Browser) -> None:
-    ident = album_id(world, REFUSED.title)
-    assert admin.post(f"library/review/{ident}", {"action": "keep", "csrf": "x"}).status_code == 403
-    other = Browser(world.server.base_url)
-    anonymous = other.post(f"library/review/{ident}", {"action": "keep"})
-    assert anonymous.status_code == 303 and f"{PATH}/sign-in" in anonymous.headers["location"]
-    other.close()
-    assert outcome(world, REFUSED) == "review"
+# --- completed albums ---------------------------------------------------------------------
 
 
-def test_a_part_of_another_album_is_not_filled_on_its_own(
+def test_a_completed_album_says_what_it_owns_its_edition_and_how_it_was_chosen(
     world: DeliveryWorld, admin: Browser
 ) -> None:
-    ident = album_id(world, PART.title)
+    page = html.unescape(admin.get("library").text)
+    completed = section(page, "completed")
+    salt, stones = match(world, SALT), match(world, STONES)
+    assert salt is not None and stones is not None
+    assert (salt["outcome"], salt["picked"], salt["release_ref"]) == (
+        "deferred",
+        "",
+        "demo:900000203",
+    )
+    assert (stones["outcome"], stones["picked"]) == ("deferred", "several plausible editions")
+    row = album_row(completed, SALT.title)
+    # The songs owned of the release's, the edition named from its saved plan (its title,
+    # year and songs), and how it was chosen.
+    assert f'data-label="Owned">{salt["owned_songs"]} of {salt["release_tracks"]}<' in row
+    assert salt["owned_songs"] == 2 and salt["release_tracks"] == 13
+    assert '<span class="cell-strong">Salt 2, 1984, 13 songs (explicit)</span>' in row
+    # (Its title, year and version chose it among the plausible editions; no pick.)
+    assert "The edition that fits your files best." in row and "Nothing added yet" in row
+    # Its other editions can be chosen: the deluxe ones that have its songs too.
+    assert "Change edition" in row and re.search(r'<option value="demo:\d+">Salt 2 \(', row)
+    assert 'name="action" value="dont_complete">Don\'t complete' in row
+    picked = album_row(completed, STONES.title)
+    assert "Shijhon chose it among several that fit." in picked
+    assert re.search(r'<option value="demo:9000(00|09)133">wild stones, 2010, 9 songs', picked)
+    # Nothing on the page asks the catalog for an album's own edition: it is named from the
+    # plan, whatever the catalog answers now.
+    assert "Unknown edition" not in completed
 
-    async def make_part() -> None:
-        await world.services.store.execute(
-            "UPDATE album_matches SET reason = ? WHERE album_id = ?",
-            ["part of Esme Ashdown - Northern Hits (album x1): filled there", ident],
+
+def test_only_albums_i_can_still_change(world: DeliveryWorld, admin: Browser) -> None:
+    """The switch keeps the albums whose edition can still be changed, whoever chose it:
+    here nothing is added to any, so every completed album stays."""
+    page = admin.get("library?changeable=1").text
+    shown = titles(page, "completed")
+    assert set(shown) >= {album.title for album in PICKED} and SALT.title in shown
+    assert "Only albums I can still change" in page
+    assert re.search(
+        r'<button class="switch" role="switch" aria-checked="true"[^>]*name="changeable"', page
+    )
+    # The search and the forms keep the filter; the switch turns it off.
+    found = admin.get("library?changeable=1&q=wolves").text
+    assert set(titles(found, "completed")) == {IRON.title, WOLVES.title}
+    assert '<input type="hidden" name="changeable" value="1">' in found
+    assert 'name="changeable" value=""' in found
+    assert "No completed album you can still change" not in found
+    nothing = admin.get("library?changeable=1&q=nosuchalbumhere").text
+    assert "No completed album you can still change matches “nosuchalbumhere”" in nothing
+    everything = admin.get("library").text
+    assert SALT.title in titles(everything, "completed")
+    assert 'name="changeable" value="1"' in everything
+
+
+def test_change_edition_of_an_album_nothing_was_added_to_changes_only_its_match(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    before = match(world, STONES)
+    assert before is not None and before["outcome"] == "deferred"
+    other = "demo:900009133" if before["release_ref"] == "demo:900000133" else "demo:900000133"
+    files, count = library_files(world), placeholders(world)
+    try:
+        started = act(admin, world, STONES, "change_edition", release=other)
+        assert started.status_code == 303
+        assert started.headers["location"] == f"{PATH}/library?completed=1#completed"
+        assert "Changing Jonah Fairbanks \u2013 wild stones to" in html.unescape(
+            admin.get("library").text
+        )
+        job = wait_for_result(world, STONES)
+        assert job.ok, job.message
+        assert "is shown complete with" in job.message
+        assert "Its missing songs are added when one of them is used." in job.message
+        after = match(world, STONES)
+        assert after is not None
+        assert (after["outcome"], after["release_ref"], after["picked"]) == ("deferred", other, "")
+        assert CHANGED in after["reason"]
+        assert library_files(world) == files and placeholders(world) == count  # no files
+        row = album_row(admin.get("library").text, STONES.title)
+        assert "An administrator chose it." in row
+        # An edition the album does not list, or the one it has: refused, nothing started.
+        act(admin, world, STONES, "change_edition", release="demo:999999999")
+        assert "choose one of the other editions listed for it" in admin.get("library").text
+        act(admin, world, STONES, "change_edition", release=other)
+        assert "choose one of the other editions listed for it" in admin.get("library").text
+        assert world.app.dashboard.jobs.running(album_id(world, STONES.title)) is None
+    finally:
+        restore(world, STONES, before)
+
+
+def test_dont_complete_an_album_nothing_was_added_to_is_done_at_once(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    before = match(world, IRON)
+    assert before is not None and before["outcome"] == "deferred"
+    files = library_files(world)
+    try:
+        answer = act(admin, world, IRON, "dont_complete")
+        assert answer.status_code == 303
+        page = html.unescape(admin.get("library").text)
+        assert "Oren Garrow \u2013 Iron Wolves is left with its own songs." in page
+        assert "Complete again undoes it." in page
+        after = match(world, IRON)
+        assert after is not None
+        assert (after["outcome"], after["reason"], after["plan"]) == ("kept", NOT_COMPLETED, None)
+        assert IRON.title not in titles(page, "completed")
+        row = album_row(section(page, "not-completed"), IRON.title)
+        assert "You chose not to complete it" in row
+        assert 'name="action" value="complete_again">Complete again' in row
+        assert 'value="check_again"' not in row and library_files(world) == files
+        # Complete again: matched again now, picked and shown complete as before.
+        sent = {"csrf": admin.csrf(), "list": "notdone", "page": "1", "action": "complete_again",
+                "state": state_of(page, IRON.title)}  # fmt: skip
+        admin.post(f"library/album/{album_id(world, IRON.title)}", sent)
+        job = wait_for_result(world, IRON)
+        assert job.ok and "is completed now" in job.message, job.message
+        assert "Shijhon chose its edition among several that fit." in job.message
+        again = match(world, IRON)
+        assert again is not None and again["outcome"] == "deferred"
+        assert (again["release_ref"], again["picked"]) == (before["release_ref"], before["picked"])
+        assert library_files(world) == files
+    finally:
+        restore(world, IRON, before)
+
+
+def test_an_album_with_songs_added_keeps_them_once_one_is_used(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    """Its songs added (as a first use adds them), the album says so and offers its actions
+    while Shijhon knows of no use; once one of its songs is used, the actions are held with
+    the reason. Unused, Don't complete takes the added songs out by the cleanup's checks."""
+    ident = album_id(world, WOLVES.title)
+    before = match(world, WOLVES)
+    assert before is not None and before["outcome"] == "deferred"
+    fills = world.services.fills
+    assert fills is not None
+    world.server.call(lambda: fills.fill_album(ident, "a test's first use"), timeout=120)
+    filled = match(world, WOLVES)
+    assert filled is not None and filled["outcome"] == "filled"
+    ref = str(filled["release_ref"])
+    assert placeholders(world, ref) == 18
+    store = world.services.store
+
+    async def used(at: float | None) -> None:
+        await store.execute(
+            "UPDATE placeholders SET last_used_at = ? WHERE release_ref = ?", [at, ref]
         )
 
-    world.server.call(make_part)
-    row = review_row(admin.get("library").text, PART.title)
-    assert "Part of another album" in row and 'value="fill"' not in row
-    refused = action(admin, world, PART, action="fill", release="demo:900000101")
-    assert refused.status_code == 303
-    assert "is not filled on its own" in admin.get("library").text
-    assert outcome(world, PART) == "review" and world.app.dashboard.jobs.running(ident) is None
+    try:
+        row = album_row(admin.get("library").text, WOLVES.title)
+        assert "Songs added" in row and "Edition fixed" not in row
+        assert 'value="dont_complete"' in row and "Change edition" in row
+        assert WOLVES.title in titles(admin.get("library?changeable=1").text, "completed")
+        world.server.call(lambda: used(time.time()))
+        row = album_row(admin.get("library").text, WOLVES.title)
+        assert "Edition fixed: an added song was played or downloaded" in row
+        assert "Songs added<" not in row
+        assert 'value="dont_complete"' not in row and "Change edition" not in row
+        # Only albums I can still change leaves it out; the others stay.
+        changeable = titles(admin.get("library?changeable=1").text, "completed")
+        assert WOLVES.title not in changeable and IRON.title in changeable
+        # The page's forms are not all: the action itself is refused as well.
+        act(admin, world, WOLVES, "dont_complete")
+        job = wait_for_result(world, WOLVES)
+        assert not job.ok and "stays completed: songs added to it are in use" in job.message
+        assert placeholders(world, ref) == 18 and outcome(world, WOLVES) == "filled"
+        # Nobody has: they are taken out, and the album is left with its own songs.
+        world.server.call(lambda: used(None))
+        world.server.call(
+            lambda: store.execute("DELETE FROM seen_uses WHERE release_ref = ?", [ref])
+        )
+        act(admin, world, WOLVES, "dont_complete")
+        job = wait_for_result(world, WOLVES)
+        assert job.ok, job.message
+        assert "is left with its own songs. The 18 songs added to it were taken out." in job.message
+        assert placeholders(world, ref) == 0 and outcome(world, WOLVES) == "kept"
+        assert not world.server.call(
+            lambda: store.fetchone("SELECT 1 FROM releases WHERE ref = ?", [ref])
+        )
+    finally:
+        if outcome(world, WOLVES) == "filled":
+            world.server.call(lambda: used(None))
+        restore(world, WOLVES, before if outcome(world, WOLVES) != "filled" else filled)
+
+
+def test_songs_added_without_usage_records_are_held(
+    world: DeliveryWorld, admin: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without Navidrome's records of who uses what, Shijhon cannot tell whether an added
+    song was used: the album's actions are held, and said why."""
+    ident = album_id(world, SALT.title)
+    cleanup = world.services.cleanup
+    assert cleanup is not None
+    monkeypatch.setattr(cleanup, "usage", None)
+
+    async def as_filled(how: str) -> None:  # (the album's songs as if added; nothing written)
+        if how == "add":
+            await world.services.store.execute(
+                "INSERT INTO releases (ref, folder, album_id, owned_album_id, title, artist,"
+                " album_tags, data, created_at) VALUES ('demo:q-held', 'q-held', ?, ?,"
+                " 'Salt 2', 'BrokenMeadow', '{}', '{}', ?)",
+                [ident, ident, time.time()],
+            )
+        else:
+            await world.services.store.execute("DELETE FROM releases WHERE ref = 'demo:q-held'")
+
+    world.server.call(lambda: as_filled("add"))
+    try:
+        row = album_row(html.unescape(admin.get("library").text), SALT.title)
+        assert "Songs added" in row
+        assert "the cleanup's usage records are not set up" in row
+        assert 'value="dont_complete"' not in row
+        act(admin, world, SALT, "dont_complete")
+        assert "Shijhon cannot see whether anyone uses its songs" in admin.get("library").text
+        assert world.app.dashboard.jobs.running(ident) is None
+    finally:
+        world.server.call(lambda: as_filled("remove"))
+    assert outcome(world, SALT) == "deferred"
+
+
+def test_parts_of_an_album_are_said_on_its_row(world: DeliveryWorld, admin: Browser) -> None:
+    stones = album_id(world, STONES.title)
+    seed(world, PART, "review", f"part of Jonah Fairbanks - wild stones (album {stones}):"
+         " shown complete there", release_ref="demo:900000133")  # fmt: skip
+    try:
+        page = html.unescape(admin.get("library").text)
+        row = album_row(section(page, "completed"), STONES.title)
+        assert f"Also plays your songs from “{PART.title}”." in row
+        # A part needs nobody, and is no list's: it is said on its album's row only.
+        assert PART.title not in re.findall(r'<span class="cell-title">([^<]+)</span>', page)
+        sent = {"csrf": admin.csrf(), "list": "look", "page": "1", "action": "check_again"}
+        admin.post(f"library/album/{album_id(world, PART.title)}", sent)
+        assert "is part of another album's release: act on that album." in html.unescape(
+            admin.get("library").text
+        )
+    finally:
+        forget(world, PART)
+
+
+# --- needs a look -------------------------------------------------------------------------
+
+
+def test_needs_a_look_is_shown_only_when_it_holds_albums(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    store, fills = world.services.store, world.services.fills
+    assert fills is not None
+    if not world.server.call(lambda: library.look_count(store, fills.scope)):
+        assert 'id="look"' not in admin.get("library").text
+    seed(world, SPLIT_ALBUM, "review", SPLIT)
+    try:
+        page = html.unescape(admin.get("library").text)
+        look = section(page, "look")
+        assert '<h2 id="look-title">Needs a look</h2>' in look
+        assert "Shijhon can't complete these albums safely by itself." in look
+        row = album_row(look, SPLIT_ALBUM.title)
+        assert "Navidrome kept the added songs apart from this album" in row
+        assert "Try again, or leave the album with only its own songs." in row
+        # One action per row; both for the albums ticked.
+        assert row.count('name="action"') == 1 and 'value="check_again">Check again' in row
+    finally:
+        forget(world, SPLIT_ALBUM)
+
+
+def test_each_album_that_needs_a_look_asks_one_question(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    holder = album_id(world, HOLDER.title)
+    store = world.services.store
+
+    async def releases(how: str) -> None:
+        if how == "add":
+            await store.execute(
+                "INSERT INTO releases (ref, folder, album_id, owned_album_id, title, artist,"
+                " album_tags, data, created_at) VALUES ('demo:q-owned', 'q-owned', ?, ?,"
+                " 'Low Winter', 'Ines Calder', '{}', '{}', ?)",
+                [holder, holder, time.time()],
+            )
+            await store.execute(
+                "INSERT INTO releases (ref, folder, album_id, title, artist, album_tags, data,"
+                " created_at) VALUES ('demo:q-catalog', 'q-catalog', 'catalog-album',"
+                " 'Low Winter Sun', 'Ines Calder', '{}', '{}', ?)",
+                [time.time()],
+            )
+        else:
+            await store.execute(
+                "DELETE FROM releases WHERE ref IN ('demo:q-owned', 'demo:q-catalog')"
+            )
+
+    world.server.call(lambda: releases("add"))
+    seed(world, HOLDER, "filled", "", release_ref="demo:q-owned")
+    seed(world, TWICE, "review", IN_LIBRARY, release_ref="demo:q-owned")
+    seed(world, SEPARATE, "review", IN_LIBRARY, release_ref="demo:q-catalog")
+    seed(world, GROUPED, "review", GROUP_SETTLED)
+    try:
+        look = section(html.unescape(admin.get("library").text), "look")
+        twice = album_row(look, TWICE.title)
+        assert "Another album of yours is completed from the same release" in twice
+        assert f"“{HOLDER.title}” uses the release that fits this album too" in twice
+        assert "choose Don't complete for" in twice and 'value="dont_complete"' in twice
+        separate = album_row(look, SEPARATE.title)
+        assert "The release is already in your library as a separate album" in separate
+        assert "can't be merged without changing song IDs" in separate
+        assert separate.count('name="action"') == 1 and 'value="dont_complete"' in separate
+        grouped = album_row(look, GROUPED.title)
+        assert "Another album of yours with this name has its own match" in grouped
+        assert 'value="check_again"' in grouped
+        # Don't complete: done at once; the album leaves the list for Not completed.
+        sent = {"csrf": admin.csrf(), "list": "look", "page": "1", "action": "dont_complete",
+                "state": state_of(look, SEPARATE.title)}  # fmt: skip
+        answer = admin.post(f"library/album/{album_id(world, SEPARATE.title)}", sent)
+        assert answer.headers["location"] == f"{PATH}/library?look=1#look"
+        page = html.unescape(admin.get("library").text)
+        assert "Ines Calder \u2013 Low Winter Sun is left with its own songs." in page
+        assert outcome(world, SEPARATE) == "kept"
+        assert SEPARATE.title in titles(page, "not-completed")
+    finally:
+        forget(world, HOLDER, TWICE, SEPARATE, GROUPED)
+        world.server.call(lambda: releases("remove"))
+
+
+def test_check_again_of_an_album_that_needs_a_look_adds_no_files(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    seed(world, SPLIT_ALBUM, "review", SPLIT)
+    files = library_files(world)
+    try:
+        look = section(admin.get("library").text, "look")
+        sent = {"csrf": admin.csrf(), "list": "look", "page": "1", "action": "check_again",
+                "state": state_of(look, SPLIT_ALBUM.title)}  # fmt: skip
+        admin.post(f"library/album/{album_id(world, SPLIT_ALBUM.title)}", sent)
+        assert "No songs are added until one is used." in admin.get("library").text
+        job = wait_for_result(world, SPLIT_ALBUM)
+        # No release of the made-up catalog matches it: not completed now.
+        assert not job.ok and "is not completed: no matching release." in job.message
+        assert outcome(world, SPLIT_ALBUM) == "none" and library_files(world) == files
+    finally:
+        forget(world, SPLIT_ALBUM)
+
+
+# --- not completed ------------------------------------------------------------------------
+
+
+def test_albums_not_completed_say_why(world: DeliveryWorld, admin: Browser) -> None:
+    page = html.unescape(admin.get("library").text)
+    found = section(page, "not-completed")
+    assert "These albums show only your own songs" in found
+    assert "add its missing songs to your library" in found
+    elsewhere_row = album_row(found, ELSEWHERE.title)
+    assert (match(world, ELSEWHERE) or {})["reason"] == OTHER_TITLES
+    assert "Found only on other albums" in elsewhere_row
+    assert "such as a compilation" in elsewhere_row
+    assert 'value="check_again">Check again' in elsewhere_row
+    unmatched = album_row(found, UNMATCHED.title)
+    assert "No matching release" in unmatched and 'data-label="Owned">2 songs' in unmatched
+    seed(world, BUSY, "failed", "unavailable", owned_songs=1)
+    try:
+        failed = album_row(section(html.unescape(admin.get("library").text), "not-completed"),
+                           BUSY.title)  # fmt: skip
+        assert "The match failed" in failed and "Shijhon tries again by itself." in failed
+        assert 'value="check_again"' in failed
+    finally:
+        forget(world, BUSY)
+
+
+def test_check_again_adds_no_files(world: DeliveryWorld, admin: Browser) -> None:
+    files, count = library_files(world), placeholders(world)
+    page = admin.get("library").text
+    sent = {"csrf": admin.csrf(), "list": "notdone", "page": "2", "action": "check_again",
+            "state": state_of(page, CHECKED.title)}  # fmt: skip
+    started = admin.post(f"library/album/{album_id(world, CHECKED.title)}", sent)
+    assert started.headers["location"] == f"{PATH}/library?notdone=2#not-completed"
+    job = wait_for_result(world, CHECKED)
+    assert not job.ok and job.checked
+    assert "is not completed: found only on other albums." in job.message
+    assert outcome(world, CHECKED) == "none"
+    assert library_files(world) == files and placeholders(world) == count
+
+
+def test_an_action_that_is_not_for_the_album_is_refused(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    for action_name, words in (
+        ("complete_again", "Complete again is for albums an administrator chose not to complete."),
+        ("check_again", "Check again is for albums that are not completed or need a look."),
+        ("fill", "Choose Change edition, Don't complete, Check again or Complete again."),
+    ):
+        act(admin, world, SALT, action_name)
+        assert words in html.unescape(admin.get("library").text), action_name
+    act(admin, world, ELSEWHERE, "change_edition", release="demo:900000101")
+    assert "Change edition is for completed albums." in html.unescape(admin.get("library").text)
+    assert outcome(world, SALT) == "deferred" and outcome(world, ELSEWHERE) == "none"
+
+
+def test_a_match_changed_since_the_page_was_loaded_is_left_as_it_is(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    before = match(world, IRON)
+    assert before is not None
+    page = admin.get("library").text
+    shown = state_of(page, IRON.title)
+    try:
+        world.server.call(
+            lambda: world.services.store.execute(
+                "UPDATE album_matches SET reason = 'another reason' WHERE album_id = ?",
+                [album_id(world, IRON.title)],
+            )
+        )
+        act(admin, world, IRON, "dont_complete", state=shown)
+        assert "its match has changed" in html.unescape(admin.get("library").text)
+        assert outcome(world, IRON) == "deferred"
+    finally:
+        restore(world, IRON, before)
 
 
 def test_one_action_at_a_time_for_an_album(world: DeliveryWorld, admin: Browser) -> None:
-    ident = album_id(world, BUSY.title)
+    ident = album_id(world, ELSEWHERE.title)
     jobs = world.app.dashboard.jobs
-    job = jobs.claim(ident, BUSY.title, "fill")
+    job = jobs.claim(ident, ELSEWHERE.title, "check_again")
     assert job is not None
     try:
-        row = review_row(admin.get("library").text, BUSY.title)
-        assert "Filling since" in row and 'value="keep"' not in row
-        action(admin, world, BUSY, action="keep")
+        page = admin.get("library").text
+        row = album_row(page, ELSEWHERE.title)
+        assert "Checking again since" in row and 'value="check_again"' not in row
+        assert "data-running" in page  # the page's script follows it
+        act(admin, world, ELSEWHERE, "check_again")
         assert "is busy with the last action" in admin.get("library").text
-        assert outcome(world, BUSY) == "review"
     finally:
         jobs.drop(job)
+    assert outcome(world, ELSEWHERE) == "none"
+    # Nothing under way: the page's script has nothing to follow.
+    assert not jobs.any_running() and "data-running" not in admin.get("library").text
 
 
-def test_matching_again_waits_for_the_catalogs_rest(world: DeliveryWorld, admin: Browser) -> None:
+def test_checking_again_waits_for_the_catalogs_rest(world: DeliveryWorld, admin: Browser) -> None:
     fills = world.services.fills
     assert fills is not None
     fills.resting_until = fills.clock() + 600
     try:
-        action(admin, world, RESTING, action="rematch")
-        assert "is not matched again now: the catalog is resting" in admin.get("library").text
-        assert outcome(world, RESTING) == "review"  # still listed
+        act(admin, world, RESTING, "check_again")
+        page = admin.get("library").text
+        assert "is not checked again now: the catalog is resting" in page
+        assert "The background check waits: the catalog is resting after errors" in page
+        assert world.app.dashboard.jobs.running(album_id(world, RESTING.title)) is None
     finally:
         fills.resting_until = 0.0
 
 
 def test_a_page_past_the_end_shows_the_last_one(admin: Browser) -> None:
     for page in ("999", str(10**20), "abc"):
-        response = admin.get(f"library?page={page}")
-        assert response.status_code == 200
-        assert "Nothing to review" not in response.text
-        assert 'class="cell-title"' in response.text
+        for name in ("completed", "notdone", "look"):
+            response = admin.get(f"library?{name}={page}")
+            assert response.status_code == 200
+            assert "No completed albums yet" not in response.text
+            assert 'class="cell-title"' in response.text
 
 
-def test_a_pass_mode_set_by_the_environment_is_locked(
-    world: DeliveryWorld, admin: Browser, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        world.app, "locked", {"fill": {"library_pass": "SHIJHON_FILL__LIBRARY_PASS"}}
-    )
-    page = admin.get("library").text
-    assert "SHIJHON_FILL__LIBRARY_PASS" in page and 'name="library_pass"' not in page
-    assert "Set by the environment" in page
-
-
-def _count(page: str, label: str) -> int:
-    found = re.search(rf"<dt>{label}</dt><dd>([\d,]+)</dd>", page)
-    return int(found.group(1).replace(",", "")) if found else 0
-
-
-def test_deferred_albums_the_policy_allows_count_as_would_fill(
-    world: DeliveryWorld, admin: Browser
-) -> None:
-    """An album kept to fill on first use under an earlier policy that
-    the current one allows is filled as soon as automatic fills run (the pass on; views
-    while it is off): it counts as "would fill", and "off" says it fills."""
-    ident = album_id(world, LISTED.title)
-
-    async def as_deferred(outcome: str, owned: int, tracks: int) -> Any:
-        store = world.services.store
-        row = await store.fetchone(
-            "SELECT outcome, owned_songs, release_tracks FROM album_matches WHERE album_id = ?",
-            [ident],
-        )
-        await store.execute(
-            "UPDATE album_matches SET outcome = ?, owned_songs = ?, release_tracks = ?"
-            " WHERE album_id = ?",
-            [outcome, owned, tracks, ident],
-        )
-        return row
-
-    before = admin.get("library").text
-    old = world.server.call(lambda: as_deferred("deferred", 1, 12))
-    try:
-        page = admin.get("library").text  # the policy: 1 song
-        assert _count(page, "Would fill") == _count(before, "Would fill") + 1
-        assert _count(page, "To fill when used") == _count(before, "To fill when used")
-        assert "those that meet the policy are filled then" in page  # the pass is off
-        assert (
-            "<strong>Off</strong> stops the pass: albums are matched, and filled if they meet"
-            " the policy, when an app views them" in page
-        )
-        admin.submit(
-            "library", {"auto_min_songs": "2", "auto_min_share": "25"}, action="library/policy"
-        )
-        page = admin.get("library").text  # 1 of 12: below the policy now
-        assert _count(page, "Would fill") == _count(before, "Would fill")
-        assert _count(page, "To fill when used") == _count(before, "To fill when used") + 1
-    finally:
-        admin.submit(
-            "library", {"auto_min_songs": "1", "auto_min_share": "25"}, action="library/policy"
-        )
-        world.server.call(
-            lambda: as_deferred(old["outcome"], old["owned_songs"], old["release_tracks"])
-        )
-
-
-def test_no_match_lists_the_album_artist_reason_and_owned_count(
-    world: DeliveryWorld, admin: Browser, negative: str
-) -> None:
-    page = admin.get("library").text
-    section = negative_section(page)
-    row = review_row(section, UNMATCHED.title)
-    assert UNMATCHED.artist in row and 'data-label="Owned">2 songs' in row
-    assert "No release contains every owned song" in row
-    assert f'action="{PATH}/library/no-match/{negative}"' in row
-    assert 'name="action" value="recheck">Match again' in row
-    assert 'value="fill"' not in row and 'value="keep"' not in row
-    assert "this adds no files" in section
-    assert LISTED.title not in section and LISTED.title in page
-
-
-def test_no_match_pages_are_scoped_and_clamp_to_the_last_page(
-    world: DeliveryWorld, admin: Browser, negative: str
-) -> None:
-    async def seed() -> None:
-        for index in range(27):
-            await world.services.store.execute(
-                "INSERT INTO album_matches (album_id, scope, outcome, checked_at, title, artist)"
-                " VALUES (?, 'demo.xx', 'none', ?, ?, 'Aster Quill')",
-                [f"no-match-page-{index}", time.time(), f"Absent {index:02}"],
-            )
-        await world.services.store.execute(
-            "INSERT INTO album_matches (album_id, scope, outcome, checked_at, title, artist)"
-            " VALUES (?, 'demo.yy', 'none', ?, 'Another region', 'Aster Quill')",
-            [negative, time.time()],
-        )
-
-    world.server.call(seed)
-    try:
-        first = negative_section(admin.get("library").text)
-        assert "Absent 00" in first and "Absent 24" in first and "Absent 25" not in first
-        assert "Albums 1\u201325 of 28" in first and "?no_match=2#no-match" in first
-        assert "Another region" not in first
-        for page in ("2", "999999"):
-            last = negative_section(admin.get(f"library?no_match={page}").text)
-            assert "Absent 25" in last and "Absent 26" in last and UNMATCHED.title in last
-            assert "Absent 24" not in last and "Another region" not in last
-            assert "Albums 26\u201328 of 28" in last and "?no_match=1#no-match" in last
-        for page in ("0", "abc", str(10**20)):
-            assert "Absent 00" in negative_section(admin.get(f"library?no_match={page}").text)
-    finally:
-        world.server.call(
-            lambda: world.services.store.execute(
-                "DELETE FROM album_matches WHERE album_id LIKE 'no-match-page-%'"
-            )
-        )
-
-
-def test_legacy_negative_rows_show_the_native_id_without_fetching_more_metadata(
-    world: DeliveryWorld, admin: Browser, negative: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    world.server.call(
-        lambda: world.services.store.execute(
-            "UPDATE album_matches SET title = '', artist = '', owned_songs = 0, reason = ''"
-            " WHERE album_id = ?",
-            [negative],
-        )
-    )
-
-    async def forbidden(ident: str) -> None:
-        pytest.fail("the Library page must not look up metadata for a legacy negative row")
-
-    monkeypatch.setattr(world.services.navidrome, "album", forbidden)
-    page = admin.get("library")
-    assert page.status_code == 200
-    row = review_row(negative_section(page.text), f"Unknown album ({negative})")
-    assert "Unknown artist" in row and "No reason given" in row
-    assert 'data-label="Owned">Unknown' in row
-
-    async def unavailable(ident: str) -> None:
-        return None
-
-    monkeypatch.setattr(world.services.fills, "recheck", unavailable, raising=False)
-    assert negative_action(admin, negative).status_code == 303
-    wait_for_result(world, UNMATCHED)
-    result = admin.get("library").text
-    assert f"Unknown album ({negative}) was not matched" in result
-    assert outcome(world, UNMATCHED) == "none"
-
-
-def test_no_match_action_waits_while_busy_or_the_catalog_rests(
-    world: DeliveryWorld, admin: Browser, negative: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fills = world.services.fills
-    assert fills is not None
-
-    async def forbidden(ident: str) -> None:
-        pytest.fail("a busy or resting album must not be rechecked now")
-
-    monkeypatch.setattr(fills, "recheck", forbidden, raising=False)
-    fills.resting_until = fills.clock() + 600
-    try:
-        assert negative_action(admin, negative).status_code == 303
-        assert "the catalog is resting" in admin.get("library").text
-        assert world.app.dashboard.jobs.running(negative) is None
-    finally:
-        fills.resting_until = 0.0
-    jobs = world.app.dashboard.jobs
-    job = jobs.claim(negative, UNMATCHED.title, "recheck")
-    assert job is not None
-    try:
-        row = review_row(negative_section(admin.get("library").text), UNMATCHED.title)
-        assert "Matching again since" in row and 'value="recheck"' not in row
-        assert negative_action(admin, negative).status_code == 303
-        assert "busy with the last action" in admin.get("library").text
-        assert outcome(world, UNMATCHED) == "none"
-    finally:
-        jobs.drop(job)
-
-
-@pytest.mark.parametrize("new_outcome", ["none", "review", "complete", "deferred"])
-def test_no_match_action_reports_the_new_result_without_adding_files(
-    world: DeliveryWorld,
-    admin: Browser,
-    negative: str,
-    monkeypatch: pytest.MonkeyPatch,
-    new_outcome: str,
-) -> None:
-    fills = world.services.fills
-    assert fills is not None
-    calls = []
-
-    async def recheck(ident: str) -> Decision:
-        calls.append(ident)
-        await world.services.store.execute(
-            "UPDATE album_matches SET outcome = ?, reason = ? WHERE album_id = ? AND scope = ?",
-            [new_outcome, "several plausible editions", ident, fills.scope],
-        )
-        return Decision(new_outcome, "several plausible editions")
-
-    async def forbidden(*args: Any, **kwargs: Any) -> None:
-        pytest.fail("a negative recheck must use only Fills.recheck")
-
-    monkeypatch.setattr(fills, "recheck", recheck, raising=False)
-    monkeypatch.setattr(fills, "rematch", forbidden)
-    monkeypatch.setattr(fills, "fill", forbidden)
-    before = _library_files(world)
-    placeholders = _placeholder_count(world)
-    started = negative_action(admin, negative, page="2")
-    assert started.status_code == 303
-    assert started.headers["location"].endswith("?no_match=2#no-match")
-    wait_for_result(world, UNMATCHED)
-    page = html.unescape(admin.get("library").text)
-    expected = {
-        "none": f"No release matches {UNMATCHED.artist} \u2013 {UNMATCHED.title}.",
-        "review": "still needs review: several releases match.",
-        "complete": "is complete as it is.",
-        "deferred": "it matches a release now. It is shown complete",
-    }
-    assert expected[new_outcome] in page
-    assert calls == [negative] and outcome(world, UNMATCHED) == new_outcome
-    assert (UNMATCHED.title in negative_section(page)) == (new_outcome == "none")
-    assert _library_files(world) == before and _placeholder_count(world) == placeholders
-
-
-def _library_files(world: DeliveryWorld) -> list[tuple[str, int, int]]:
-    return sorted(
-        (str(path.relative_to(world.nd.music)), path.stat().st_size, path.stat().st_mtime_ns)
-        for path in world.nd.music.rglob("*")
-        if path.is_file()
-    )
-
-
-def _placeholder_count(world: DeliveryWorld) -> int:
-    async def count() -> int:
-        row = await world.services.store.fetchone("SELECT COUNT(*) AS n FROM placeholders")
-        assert row is not None
-        return int(row["n"])
-
-    return world.server.call(count)
-
-
-@pytest.mark.parametrize("new_outcome", ["kept", "deferred", "review", "complete", "filled"])
-def test_no_match_post_refuses_an_album_whose_state_changed(
-    world: DeliveryWorld,
-    admin: Browser,
-    negative: str,
-    monkeypatch: pytest.MonkeyPatch,
-    new_outcome: str,
-) -> None:
-    async def forbidden(ident: str) -> None:
-        pytest.fail("the POST guard must reject other outcomes before starting a recheck")
-
-    monkeypatch.setattr(world.services.fills, "recheck", forbidden, raising=False)
-    world.server.call(
-        lambda: world.services.store.execute(
-            "UPDATE album_matches SET outcome = ? WHERE album_id = ? AND scope = 'demo.xx'",
-            [new_outcome, negative],
-        )
-    )
-    assert negative_action(admin, negative).status_code == 303
-    assert "match has changed" in html.unescape(admin.get("library").text)
-    assert outcome(world, UNMATCHED) == new_outcome
-    assert world.app.dashboard.jobs.running(negative) is None
-
-
-def test_no_match_post_refuses_a_negative_in_another_scope(
-    world: DeliveryWorld, admin: Browser, negative: str
-) -> None:
-    world.server.call(
-        lambda: world.services.store.execute(
-            "UPDATE album_matches SET scope = 'demo.yy' WHERE album_id = ?", [negative]
-        )
-    )
-    assert UNMATCHED.title not in negative_section(admin.get("library").text)
-    assert negative_action(admin, negative).status_code == 303
-    assert "match has changed" in html.unescape(admin.get("library").text)
-    assert world.app.dashboard.jobs.running(negative) is None
-
-
-@pytest.mark.parametrize("action_name", ["fill", "keep", "rematch"])
-def test_negative_rows_cannot_use_the_review_actions(
-    world: DeliveryWorld, admin: Browser, negative: str, action_name: str
-) -> None:
-    assert negative_action(admin, negative, action=action_name).status_code == 303
-    assert "Choose Match again" in admin.get("library").text
-    response = action(admin, world, UNMATCHED, action=action_name, release="demo:900000101")
-    assert response.status_code == 303
-    assert "no longer in the review list" in admin.get("library").text
-    assert outcome(world, UNMATCHED) == "none"
-    assert world.app.dashboard.jobs.running(negative) is None
-
-
-@pytest.mark.parametrize("state", ["kept", "deferred", "another scope"])
-def test_no_match_job_checks_the_current_row_before_rechecking(
-    world: DeliveryWorld,
-    admin: Browser,
-    negative: str,
-    monkeypatch: pytest.MonkeyPatch,
-    state: str,
-) -> None:
-    pending: list[Callable[[], Awaitable[None]]] = []
-    spawn = world.app.dashboard.host.try_spawn
-
-    def queue(work: Callable[[], Awaitable[None]]) -> bool:
-        # Only the recheck waits; other background work, such as the library index
-        # writing its facts, runs as usual.
-        if not work.__qualname__.startswith("Dashboard.library_recheck."):
-            return spawn(work)  # type: ignore[arg-type]
-        pending.append(work)
-        return True
-
-    async def forbidden(ident: str) -> None:
-        pytest.fail("the job must check current-scope negative eligibility again")
-
-    monkeypatch.setattr(world.app.dashboard.host, "try_spawn", queue)
-    monkeypatch.setattr(world.services.fills, "recheck", forbidden, raising=False)
-    assert negative_action(admin, negative).status_code == 303
-    assert len(pending) == 1
-    world.server.call(
-        lambda: world.services.store.execute(
-            "UPDATE album_matches SET outcome = ?, scope = ? WHERE album_id = ?",
-            ["none" if state == "another scope" else state,
-             "demo.yy" if state == "another scope" else "demo.xx", negative],
-        )
-    )  # fmt: skip
-    world.server.call(pending[0])
-    assert "the match has changed" in admin.get("library").text
-    assert outcome(world, UNMATCHED) == (None if state == "another scope" else state)
-
-
-@pytest.mark.parametrize("new_outcome", ["kept", "deferred"])
-def test_no_match_job_reports_atomic_state_change_refusal_without_overwriting_it(
-    world: DeliveryWorld,
-    admin: Browser,
-    negative: str,
-    monkeypatch: pytest.MonkeyPatch,
-    new_outcome: str,
-) -> None:
-    async def changed(ident: str) -> Decision:
-        # A concurrent decision wins after the dashboard's job eligibility check.
-        await world.services.store.execute(
-            "UPDATE album_matches SET outcome = ? WHERE album_id = ? AND scope = 'demo.xx'",
-            [new_outcome, ident],
-        )
-        raise ChoiceRefused("the album is no longer a negative match")
-
-    monkeypatch.setattr(world.services.fills, "recheck", changed, raising=False)
-    assert negative_action(admin, negative).status_code == 303
-    wait_for_result(world, UNMATCHED)
-    assert "the match has changed" in admin.get("library").text
-    assert outcome(world, UNMATCHED) == new_outcome
-
-
-def test_no_match_actions_need_admin_authentication_and_csrf(
-    world: DeliveryWorld, admin: Browser, negative: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    endpoint = f"library/no-match/{negative}"
+def test_actions_need_the_session_token(world: DeliveryWorld, admin: Browser) -> None:
+    ident = album_id(world, IRON.title)
+    endpoint = f"library/album/{ident}"
     assert admin.get(endpoint).status_code == 405
-    assert admin.post(endpoint, {"action": "recheck", "csrf": "bad"}).status_code == 403
-    assert admin.post(endpoint, {"action": "recheck"}).status_code == 403
-    token = admin.csrf()
-    assert (
-        admin.post(
-            endpoint, {"action": "recheck", "csrf": token}, headers={"sec-fetch-site": "cross-site"}
-        ).status_code
-        == 403
-    )
-    anonymous = Browser(world.server.base_url)
+    assert admin.post(endpoint, {"action": "dont_complete", "csrf": "x"}).status_code == 403
+    assert admin.post(endpoint, {"action": "dont_complete"}).status_code == 403
+    other = Browser(world.server.base_url)
     try:
-        response = anonymous.post(endpoint, {"action": "recheck", "csrf": token})
-        assert response.status_code == 303 and "/sign-in" in response.headers["location"]
+        anonymous = other.post(endpoint, {"action": "dont_complete"})
+        assert anonymous.status_code == 303 and f"{PATH}/sign-in" in anonymous.headers["location"]
     finally:
-        anonymous.close()
+        other.close()
+    assert outcome(world, IRON) == "deferred"
 
-    from shijhon.access import AccessDenied, AccessService
 
-    async def revoked(*args: Any, **kwargs: Any) -> None:
-        raise AccessDenied
-
-    monkeypatch.setattr(AccessService, "personal", revoked)
-    response = admin.post(endpoint, {"action": "recheck", "csrf": token})
-    assert response.status_code == 303 and "reason=access" in response.headers["location"]
-    assert outcome(world, UNMATCHED) == "none"
-    assert world.app.dashboard.jobs.running(negative) is None
+@pytest.mark.parametrize(
+    "path",
+    ["library/policy", "library/pass", "library/review/x", "library/no-match/x",
+     "library/change/x"],
+)  # fmt: skip
+def test_the_old_actions_are_gone(admin: Browser, path: str) -> None:
+    answer = admin.post(path, {"csrf": admin.csrf(), "action": "keep"})
+    assert answer.status_code in (404, 405), (path, answer.status_code)

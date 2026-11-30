@@ -117,21 +117,31 @@ left out.
 
 ### The Last.fm connection
 
-Shijhon obtains a reusable Navidrome authorization token; it does not retain your
-password. Changing the password invalidates that authorization, so sign in or reconnect
-afterward. By default Shijhon reuses the Last.fm application API key configured in
-Navidrome, which it reads with your Navidrome password when you save the username.
+Playlists use the reusable authorization Navidrome gives at your latest sign-in to the
+dashboard or of a connected agent, its salted token; Shijhon does not retain your
+password. Changing the password invalidates that authorization, so the pages ask you to
+sign in again afterward, and that sign-in ends your other dashboard sessions
+([details](../privacy-and-security.md#the-dashboard)). By default Shijhon reuses the
+Last.fm application API key configured in Navidrome, which it reads with its service
+account when you save. That key is Navidrome's own setting, the same for every account,
+and Navidrome gives it to any signed-in account.
 
 Navidrome does not expose the username of its linked Last.fm account, so the username is
 entered separately; Shijhon does not verify it against the linked account. Reading
 public history does not need the personal scrobbling session or a new Last.fm login.
-The temporary native login and callback token used while reading Navidrome's API key
-are discarded. On later saves, a blank Navidrome password keeps the saved key; enter
-the password again to pick up a changed key. Switching key sources requires a new
-manual key or a password to read Navidrome's key.
+Only Navidrome's 200 answer counts. The link status and callback token in it belong to the
+service account and are discarded, never shown or logged. Each save reads the key again,
+so a key changed in Navidrome is picked up. When it cannot be read, a new username or a
+switch to Navidrome's key is refused and the previous settings stay; other saves keep the
+key saved from Navidrome earlier. A key never moves from one source to the other: a switch
+to a manual key keeps only a key entered with it, and with a username it requires one. A
+blank username turns listening history off and keeps the source's key, which radio from
+catalog items uses. To remove the key too, leave the username blank and switch to a manual
+key without entering one.
 
-For a [radio from a catalog item](../how-it-works.md#radio-from-catalog-items), Shijhon
-sends Last.fm an artist's name, or an artist and a title, with the key. It sends neither
+For a [radio or an artist's similar
+artists](../how-it-works.md#radio-and-similar-artists), Shijhon sends Last.fm an artist's
+name, or an artist and a title, with the key. It sends neither
 your Last.fm username nor anything about what you listened to.
 
 ### Previews and refreshes
@@ -192,11 +202,52 @@ possible; an explicit pause stays in effect on retry.
 
 ## Prepared playlist audio
 
-**Downloads** can reuse a valid discovery connection, or connect separately with a
-Navidrome password and a chosen playlist. It saves a reusable authorization token, not
-the password. A retry uses the saved playlist selection rather than creating a fresh
-discovery mix. Disconnecting forgets this preparation connection; it does not remove a
-discovery connection, history, native playlists or audio.
+**Downloads** keeps its own copy of the authorization of your sign-in; it never asks for
+the password. On the dashboard only a form saves it: **Prepare audio** at the first use,
+**Connect downloads**, or **Prepare audio**, **Resume** or **Retry** when Navidrome
+refuses the copy, when the copy is from before a password change, or when the configured
+library changed. A connected agent with the Downloads permission saves it when it
+prepares, resumes or retries, and takes up the latest saved sign-in whenever that is
+another token than the copy. Loading the page reads your playlists with the copy, or with
+the newer sign-in it would take, and saves nothing. A page or form takes up the saved
+sign-in only while its browser is still signed in: one whose session a sign-in after a
+password change ended is sent to sign in. The copy is saved only if nothing changed while
+Navidrome was asked. Preparation is queued or resumed only while Downloads still hold the
+copy Navidrome accepted, under the same generation, checked in the step that queues it,
+so a Forget, a disconnect or another copy taken up in the meantime wins. A sign-in by
+itself changes the saved sign-in and not the copy, so this check does not see it; the
+worker does, as described next.
+
+The saved sign-in and the copy each record Navidrome's token epoch, which rises each time
+the password is set, also when an administrator enters the same one again. A copy with a
+lower epoch than the saved sign-in is from before a password change. The worker never
+offers that copy to Navidrome: a song not begun yet, and a song already begun at its next
+step, pause with their preparation, and the next **Prepare audio** or **Resume** takes the
+newer sign-in first. Two sign-ins with the same password have the same epoch but give
+different tokens. On the dashboard, while preparation is under way, a copy Navidrome still
+accepts stays, and otherwise the newer sign-in is taken without the copy being offered to
+Navidrome. An agent's Prepare or Resume takes the newer one either way, which pauses
+preparation under way until **Resume**. A copy saved before epochs were recorded is
+checked first while preparation is under way. These precautions exist because each
+refused check counts towards Navidrome's limit on failed logins (5 in 20 seconds from one
+address and username by default), which then refuses the right password too. For the
+same reason, the checks of one token go to Navidrome one at a time, and a token Navidrome
+refused is not offered again for a minute. When Navidrome doesn't answer a check, the
+checks waiting with that token get that answer for a few seconds, and no check waits
+more than half a minute for its turn. Shijhon keeps this backoff in memory only, so a
+restart forgets it.
+
+Paused preparation waits for **Resume**. A song that paused because the copy changed, was
+refused or is from before a password change goes on with **Resume**; it does not need
+**Retry**. A retry uses the saved playlist selection rather than creating a fresh
+discovery mix. Disconnecting deletes this copy until **Connect downloads**, also across
+sign-ins. **Disconnect downloads** is shown while Downloads hold a copy, is refused while
+songs are being prepared, and never waits for Navidrome, also while another account's
+preparation does. It works while Navidrome is not answering, when the Downloads page
+offers only the disconnect and shows no playlists or preparation. It does not remove a
+discovery connection, history, native playlists or audio. Forgetting the playlist
+settings disconnects Downloads too, also before their first use and for an account with
+no saved sign-in.
 
 ## Server AI
 

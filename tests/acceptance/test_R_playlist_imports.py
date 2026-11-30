@@ -58,9 +58,7 @@ def world(
         browser = Browser(w.server.base_url)
         assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
         assert (
-            browser.submit(
-                "playlists", {"password": ADMIN_PASSWORD, "backend": "none"}, "playlists/connection"
-            ).status_code
+            browser.submit("playlists", {"backend": "none"}, "playlists/connection").status_code
             == 303
         )
         yield w, browser
@@ -590,12 +588,12 @@ def crowded(
         return SearchResults(songs=tuple(s for s in SONGS if s.title in term))
 
     catalog.search = search  # type: ignore[method-assign]
-    fill = {"library_pass": "dry_run", "auto_min_songs": 99999, "auto_min_share": 1.0}
+    fill = {"enabled": True}  # (albums are completed only when used)
     with delivery_world(nd, tmp_path / "world", catalog=catalog, fill=fill) as w:
         assert w.services.commits and w.services.commits.owned  # first use looks for albums
         browser = Browser(w.server.base_url)
         assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
-        form = {"password": ADMIN_PASSWORD, "backend": "none"}
+        form = {"backend": "none"}
         assert browser.submit("playlists", form, "playlists/connection").status_code == 303
         yield (w, browser), album_id, paths
         browser.close()

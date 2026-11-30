@@ -160,7 +160,9 @@ async def listed(
         looked.extend(album_ids)
         return {k: v for k, v in SHOWN.items() if k in looked}
 
-    fills = SimpleNamespace(any_shown=AsyncMock(return_value=True), shown=shown)
+    fills = SimpleNamespace(
+        any_shown=AsyncMock(return_value=True), any_shown_known=lambda: None, shown=shown
+    )
     upstream = Upstream("http://native.test")
     upstream.library_answer = AsyncMock(return_value=answer)
     query = b"u=listener&p=fixture-password&v=1.16.1&c=tests&f=" + fmt.encode()

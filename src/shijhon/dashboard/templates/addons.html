@@ -4,7 +4,7 @@
 {% block main %}
 <div class="page-head">
   <h1>Add-ons</h1>
-  <p class="page-summary">Add-ons supply the audio for catalog songs you don't own.</p>
+  <p class="page-summary">Add-ons supply the catalog apps show beyond your library, the audio to play it, or both.</p>
 {% if items %}
   <details class="page-about">
     <summary>How add-ons are used</summary>
@@ -16,6 +16,47 @@
 {% if notices %}
 {{ error_notice(notices, notice_title) }}
 {% endif %}
+{% if steps %}
+{% macro step_mark(done) %}<span class="first-step-mark{% if done %} is-done{% endif %}" aria-hidden="true">{% if done %}✓{% endif %}</span><span class="visually-hidden">{{ "Done: " if done else "To do: " }}</span>{% endmacro %}
+<section class="first-steps" aria-labelledby="first-steps-title">
+  <h2 id="first-steps-title">Three steps to music from outside your library</h2>
+  <p class="first-steps-about">Add-ons are small web services that supply a catalog and audio. Other people publish them, or you run your own, and you add one by its address. For a first look, the <a href="{{ demo_addon_url }}" rel="noreferrer noopener">demo add-on</a> runs beside Shijhon with real Creative Commons music; its page says how to start it.</p>
+  <ol class="first-steps-list">
+    <li{% if steps.addon %} class="is-done"{% endif %}>
+      {{ step_mark(steps.addon) }}<strong>Add an add-on.</strong>
+{% if steps.addon %}
+      <span>You have one in the list.</span>
+{% elif env_list %}
+      <span>The environment sets the list: name one there.</span>
+{% else %}
+      <span>Paste its manifest URL under <a href="#add-title">Add add-on</a>, or start the <a href="{{ demo_addon_url }}" rel="noreferrer noopener">demo add-on</a> and add it by its address.</span>
+{% endif %}
+    </li>
+    <li{% if steps.catalog %} class="is-done"{% endif %}>
+      {{ step_mark(steps.catalog) }}<strong>Choose its catalog.</strong>
+{% if steps.catalog and steps.running %}
+      <span>Apps show it beside your library.</span>
+{% elif steps.catalog %}
+      <span>It is chosen, and apps show it once Shijhon has restarted.</span>
+{% elif steps.addon %}
+      <span>Press Use its catalog on an add-on that has one. Until then apps show only your library.</span>
+{% else %}
+      <span>The catalog is what apps show beyond your library: searches, artists and albums.</span>
+{% endif %}
+    </li>
+    <li{% if steps.song %} class="is-done"{% endif %}>
+      {{ step_mark(steps.song) }}<strong>Play a test song.</strong>
+{% if steps.song %}
+      <span>Your add-ons delivered audio.</span>
+{% elif test_ready %}
+      <span><a href="#test-song">Play a test song</a> below to hear that your add-ons deliver, before you try an app.</span>
+{% else %}
+      <span>Once a catalog is in use, a test song below shows that your add-ons deliver.</span>
+{% endif %}
+    </li>
+  </ol>
+</section>
+{% endif %}
 {% if stale %}
 <div class="notice notice-error" role="alert">
   <p class="notice-title">{{ stale }} settings not saved</p>
@@ -25,9 +66,16 @@
 {% if flash and flash.words %}
 <div class="notice notice-{{ flash.tone }}" role="status"><p>{{ flash.words }}</p></div>
 {% endif %}
+{% if choosing %}
+{% set offers = items|selectattr("catalog_offer")|list %}
+<div class="notice notice-info" role="status">
+  <p class="notice-title">No catalog chosen</p>
+  <p>Apps show only your library until a catalog is chosen.{% if offers %} Press Use its catalog on the add-on whose catalog you want.{% elif items|selectattr("catalog")|list %} Turn on an add-on that supplies one to use its catalog.{% elif items %} None of these add-ons supplies one{% if not env_list %}; add one that does below{% endif %}.{% elif not env_list %} Add an add-on that supplies one below.{% endif %}</p>
+</div>
+{% endif %}
 {% if dash_off %}
 <div class="notice notice-warn" role="status">
-  <p>Add-ons' DASH links are not played: {{ dash_off }}. Shijhon asks the next add-on instead; other links play as usual.</p>
+  <p>Add-ons' DASH and HLS links are not played: {{ dash_off }}. Shijhon asks the next add-on instead; other links play as usual.</p>
 </div>
 {% endif %}
 {% if env_list %}
@@ -35,13 +83,24 @@
   <p>This list is set by the environment: <code>{{ env_list }}</code>. Change it there; Shijhon applies it when it starts.</p>
 </div>
 {% endif %}
+{% macro catalog_tag(item) %}{% if item.catalog_use == "running" %}<span class="tag tag-saved">Catalog in use</span>{% elif item.catalog_use == "chosen" %}<span class="tag tag-restart">Catalog after a restart</span>{% elif item.catalog and not item.catalog_only %}<span class="tag">Has a catalog</span>{% endif %}{% endmacro %}
+{% macro catalog_offer(item) %}
+{% if item.catalog_offer %}
+        <form class="source-use" method="post" action="{{ prefix }}/addons/{{ item.addon.id }}/catalog">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="btn-small" aria-describedby="addon-{{ item.addon.id }}-use">Use its catalog</button>
+          <span class="source-use-note" id="addon-{{ item.addon.id }}-use">{% if can_restart %}Shijhon restarts to connect it; songs playing may stop.{% else %}Apps show it after Shijhon restarts.{% endif %}</span>
+        </form>
+{% endif %}
+{% endmacro %}
 {% macro readonly_row(item) %}
     <li class="source{% if not item.addon.enabled %} source-off{% elif item.health.attention %} source-attention{% endif %}" id="addon-{{ item.addon.id }}">
       <span class="source-order">{% if item.order %}{{ item.order }}{% endif %}</span>
       <span class="led{% if item.health.light %} led-{{ item.health.light }}{% endif %}" aria-hidden="true"></span>
       <div class="source-name">
         <h3>{{ item.addon.name }}</h3>
-        <p class="source-meta"><code>{{ item.host }}</code>{% if item.version %}<span>Version <code>{{ item.version }}</code></span>{% endif %}{% if item.no_downloads and not item.catalog_only %}<span>Not used for downloads (the add-on asks this)</span>{% endif %}</p>
+        <p class="source-meta">{{ catalog_tag(item) }}<code>{{ item.host }}</code>{% if item.version %}<span>Version <code>{{ item.version }}</code></span>{% endif %}{% if item.no_downloads and not item.catalog_only %}<span>Not used for downloads (the add-on asks this)</span>{% endif %}</p>
+{{ catalog_offer(item) }}
       </div>
       <div class="source-health">
         <p{% if item.health.light == "error" %} class="status-error"{% endif %}>{{ item.health.words }}{% if item.health.code %} <code>{{ item.health.code }}</code>{% endif %}{% if item.health.link %} <a class="source-link" href="{{ item.health.link }}" rel="noreferrer noopener">Sign in</a>{% endif %}</p>
@@ -66,7 +125,8 @@
   <span class="led{% if health.light %} led-{{ health.light }}{% endif %}" aria-hidden="true"></span>
   <div class="source-name">
     <h3>{{ addon.name }}</h3>
-    <p class="source-meta"><code>{{ item.host }}</code>{% if item.version %}<span>Version <code>{{ item.version }}</code></span>{% endif %}{% if item.catalog_only %}{% if addon.budget is not none %}<span>Time for catalog answers {{ addon.budget|number }} s</span>{% endif %}{% else %}{% if addon.budget is not none %}<span>Time for a download {{ addon.budget|number }} s</span>{% endif %}{% if item.no_downloads %}<span>Not used for downloads (the add-on asks this)</span>{% endif %}{% endif %}</p>
+    <p class="source-meta">{{ catalog_tag(item) }}<code>{{ item.host }}</code>{% if item.version %}<span>Version <code>{{ item.version }}</code></span>{% endif %}{% if item.catalog_only %}{% if addon.budget is not none %}<span>Time for catalog answers {{ addon.budget|number }} s</span>{% endif %}{% else %}{% if addon.budget is not none %}<span>Time for a download {{ addon.budget|number }} s</span>{% endif %}{% if item.no_downloads %}<span>Not used for downloads (the add-on asks this)</span>{% endif %}{% endif %}</p>
+{{ catalog_offer(item) }}
   </div>
   <div class="source-health">
     <p class="{% if health.light == 'error' %}status-error{% endif %}">{{ health.words }}{% if health.code %} <code>{{ health.code }}</code>{% endif %}{% if health.link %} <a class="source-link" href="{{ health.link }}" rel="noreferrer noopener">Sign in</a>{% endif %}</p>
@@ -233,7 +293,7 @@
 {% else %}
   <div class="empty">
     <p class="empty-title">No add-ons yet</p>
-    <p>Add-ons supply the audio for catalog songs you don't own. Add one by its manifest URL below.</p>
+    <p>Add-ons supply the catalog apps show beyond your library, and the audio to play it. Add one by its manifest URL below.</p>
   </div>
 {% endif %}
 </section>
@@ -253,6 +313,94 @@
 {% endif %}
 {% endfor %}
   </ol>
+</section>
+{% endif %}
+
+{% if items %}
+<section class="group" id="test-song" aria-labelledby="test-title">
+  <div class="group-head">
+    <h2 id="test-title">Play a test song</h2>
+    <p class="group-help">Shijhon searches the catalog for what you type and asks your add-ons for the first song it finds, the way a play in an app does. If the song plays here and not in your app, look at the app's connection; if it doesn't play here, look at the add-ons. Nothing is added to your library.</p>
+  </div>
+{% if test_ready %}
+  <form class="rows row" method="post" action="{{ prefix }}/addons/test-song">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="field">
+      <label for="test-q">Song title, artist or album</label>
+      <div class="inline-form">
+        <input id="test-q" name="q" type="search" autocomplete="off" spellcheck="false" maxlength="200" value="{{ test.term if test else '' }}" required>
+        <button class="btn-primary">Play a test song</button>
+      </div>
+      <p class="field-help">The test waits for audio as long as apps do.</p>
+    </div>
+  </form>
+{% elif not test_catalog %}
+  <div class="empty">
+    <p class="empty-title">No catalog to search yet</p>
+    <p>A test song is found in the catalog. {% if choosing %}Choose a catalog first: press Use its catalog on an add-on that has one.{% else %}Choose one on the <a href="{{ prefix }}/catalog">Catalog page</a>{% if pending %}, or restart Shijhon to connect the one you chose{% endif %}.{% endif %}</p>
+  </div>
+{% else %}
+  <div class="empty">
+    <p class="empty-title">No add-on for audio is on</p>
+    <p>Turn on an add-on that supplies audio, or add one below.</p>
+  </div>
+{% endif %}
+{% if test %}
+  <div class="test-result" role="status" data-outcome="{{ test.outcome }}">
+{% if test.song %}
+    <p class="test-song"><strong>{{ test.song.title }}</strong> by {{ test.song.artist }}{% if test.song.album %}, on {{ test.song.album }}{% endif %} ({{ "%d:%02d"|format(test.song.seconds // 60, test.song.seconds % 60) }})</p>
+{% endif %}
+{% if test.outcome == "played" %}
+    <p class="test-verdict test-ok"><strong>This song plays.</strong> {{ test.addon }} sent audio after {{ "%.1f"|format(test.seconds) }} s{% if test.format %}, as {{ test.format }}{% if test.kbps %} at {{ test.kbps }} kbit/s{% endif %}{% endif %}.</p>
+{% if test.audio %}
+    <audio class="test-player" controls preload="none" src="{{ prefix }}/addons/test-song/audio/{{ test.id }}"></audio>
+    <p class="field-help">{% if test.whole %}The whole song.{% else %}The song's first seconds, as the add-on sent them.{% endif %} Your browser may not play every format an app can.</p>
+{% endif %}
+    <p class="field-help">This shows that {{ test.addon }} delivers this song now. Other songs, formats and add-ons can differ. If the same song doesn't play in your app, one thing to check next is the app's connection: its server address, and that it is set up as a Subsonic server.</p>
+{% elif test.outcome == "no_audio" %}
+    <p class="test-verdict status-error"><strong>No audio.</strong> None of your add-ons sent audio for this song.</p>
+{% if test.reasons %}
+    <ul class="test-steps">
+{% for reason in test.reasons %}
+      <li>{{ reason }}</li>
+{% endfor %}
+    </ul>
+{% endif %}
+    <p class="field-help">Try another song before you conclude anything: an add-on may simply not have this one.</p>
+{% elif test.outcome == "no_results" %}
+    <p class="test-verdict"><strong>The catalog found no song for “{{ test.term }}”.</strong> Try other words.</p>
+{% elif test.outcome == "catalog" %}
+    <p class="test-verdict status-error"><strong>The catalog did not answer.</strong>{% for reason in test.reasons %} <code>{{ reason }}</code>{% endfor %} The <a href="{{ prefix }}/catalog">Catalog page</a> can check it.</p>
+{% elif test.outcome == "no_catalog" %}
+    <p class="test-verdict"><strong>No catalog is in use.</strong></p>
+{% else %}
+    <p class="test-verdict"><strong>No add-on for audio is on.</strong></p>
+{% endif %}
+{% if test.steps %}
+    <details class="inline-about">
+      <summary>What the add-ons did</summary>
+      <ul class="test-steps">
+{% for step in test.steps %}
+        <li>{{ step }}</li>
+{% endfor %}
+      </ul>
+      <p class="field-help"><a href="{{ prefix }}/diagnostics">Diagnostics</a> lists this start with your apps' latest ones.</p>
+    </details>
+{% endif %}
+{% if test.others and test_ready %}
+    <form class="test-others" method="post" action="{{ prefix }}/addons/test-song">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="q" value="{{ test.term }}">
+      <p class="setting-label" id="test-others-label">Try another result</p>
+      <ul class="test-picks" aria-labelledby="test-others-label">
+{% for other in test.others %}
+        <li><button class="btn-small" name="pick" value="{{ other.ref }}">{{ other.title }}<span class="test-pick-artist"> · {{ other.artist }}</span></button></li>
+{% endfor %}
+      </ul>
+    </form>
+{% endif %}
+  </div>
+{% endif %}
 </section>
 {% endif %}
 

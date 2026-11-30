@@ -172,6 +172,19 @@ pkgs.testers.runNixOSTest {
             " -u shijhon-usage-export | tail -60"
         )[1])
 
+    with subtest("active means answering, and shijhon check reads /health"):
+        # Type=notify: once the unit is active, Shijhon answers at once.
+        assert machine.succeed("systemctl show -P Type shijhon.service").strip() == "notify"
+        # (Bounded: a start that never told systemd would hang here.)
+        machine.succeed("timeout 300 systemctl restart shijhon.service")
+        code = machine.succeed(
+            "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4533/health"
+        ).strip()
+        assert code in ("200", "503"), code
+        machine.wait_until_succeeds("curl -fsS http://127.0.0.1:4533/health", timeout=900)
+        report = machine.succeed("shijhon check --url http://127.0.0.1:4533")
+        assert "Ready: apps can use the library." in report, report
+
     with subtest("Navidrome only on its socket, which only Shijhon's units open"):
         machine.succeed(f"test \"$(stat -c '%U %G %a' {socket})\" = 'navidrome shijhon-navidrome 660'")
         machine.succeed("test \"$(stat -c '%a' /run/shijhon-navidrome)\" = 2750")

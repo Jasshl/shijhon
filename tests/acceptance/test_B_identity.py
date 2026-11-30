@@ -419,6 +419,7 @@ def test_album_lists_with_complete_counts_ask_navidrome_once(
             return True
 
         monkeypatch.setattr(fills, "any_shown", shown)
+        monkeypatch.setattr(fills, "any_shown_known", lambda: None)  # (asked: not kept)
         artist = f"sh.ar.demo.{str(fixture('artist-duo')['path']).split('/')[1]}"
         search = {"query": fixture("search-duo")["params"]["term"]}
         for method, params in (("search3", search), ("getArtist", {"id": artist})):

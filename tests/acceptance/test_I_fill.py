@@ -1,15 +1,15 @@
-"""Suite I (and suite H's end-to-end part) - filling partially owned albums
-against a real Navidrome, with the demo catalog's records replayed.
+"""Suite I (and suite H's end-to-end part) - completing partially owned albums against a
+real Navidrome, with the demo catalog's records replayed.
 
 Album details show the complete release with missing catalog songs through both native
-and catalog album IDs. These albums meet the fill policy
-(every album does here), so they are then filled in the background. An owned album a search
-result shows is filled in the background without
-slowing the search. The owned tracks, the album's ID, name and cover stay as they were; the
-placeholders join the album. Each album is matched once; a client viewing many never-matched
-albums in a short time (a sync) gets them matched in the background; a view does not wait
-beyond its budget for a slow catalog. An XML view is a view like a JSON one: the
-album complete at once, nothing written by the view.
+and catalog album IDs, and nothing is written until one of them is used: its first use
+adds the missing songs. An owned album a search result or an artist page shows is matched
+in the background without slowing the search, and nothing is written for it either. The
+owned tracks, the album's ID, name and cover stay as they were; the placeholders join the
+album. Each album is matched once; a client viewing many never-matched albums in a short
+time (a sync) gets them matched in the background; a view does not wait beyond its budget
+for a slow catalog. An XML view is a view like a JSON one: the album complete at once,
+nothing written by the view.
 """
 
 from __future__ import annotations
@@ -118,8 +118,7 @@ def world(
         "enabled": True,
         "open_budget_seconds": 15,
         "background_pause_seconds": 0,
-        "auto_min_songs": 1,  # the mechanics, for every album (the policy: test_I_policy.py)
-        "library_pass": "off",  # its own tests: test_I_library_pass.py
+        "pass_start_seconds": 3600,  # the background check: test_I_library_pass.py
     }
     with delivery_world(
         nd, tmp_path_factory.mktemp("fill"), catalog=replay.catalog(), fill=fill
@@ -154,7 +153,7 @@ def wait_matched(world: DeliveryWorld, ident: str, outcome: str) -> dict[str, An
     raise AssertionError(f"{ident}: {matched(world, ident)}")
 
 
-def test_a_viewed_album_is_complete_at_once_and_filled_in_the_background(
+def test_a_viewed_album_is_complete_at_once_and_filled_on_its_first_use(
     world: DeliveryWorld, replay: Replay
 ) -> None:
     ident = album_id(world, OPENED.title)
@@ -175,8 +174,20 @@ def test_a_viewed_album_is_complete_at_once_and_filled_in_the_background(
         if song["id"] not in owned:
             assert song["coverArt"] == before["coverArt"]
             assert song["albumArtists"] == before["artists"]
-    # The fill follows in the background (the policy allows it here).
-    filled = wait_matched(world, ident, "filled")
+    # Shown complete, and nothing written: not even in the background.
+    shown = wait_matched(world, ident, "deferred")
+    assert shown == {
+        "outcome": "deferred",
+        "release_ref": "demo:900000021",
+        "reason": "2 owned, of 17: shown complete, added when used",
+    }
+    world.server.call(world.services.fills.wait_idle)  # type: ignore[union-attr]
+    assert world.nd.client().ok("getAlbum", {"id": ident})["album"]["songCount"] == 2
+    assert viewer.ok("getAlbum", {"id": ident})["album"]["songCount"] == 17
+    # Its first use (a play's report of one of its catalog songs) adds the missing songs.
+    track = next(s for s in album["song"] if s["id"] not in owned)
+    viewer.ok("scrobble", {"id": track["id"], "submission": "false"})
+    filled = matched(world, ident)
     assert filled == {"outcome": "filled", "release_ref": "demo:900000021", "reason": ""}
     native = world.nd.client().ok("getAlbum", {"id": ident})["album"]
     assert native["songCount"] == 17
@@ -198,7 +209,7 @@ def test_a_viewed_album_is_complete_at_once_and_filled_in_the_background(
     assert [s["title"] for s in again["song"]] == [s["title"] for s in album["song"]]
 
 
-def test_an_album_a_search_shows_is_filled_in_the_background(
+def test_an_album_a_search_shows_is_matched_in_the_background_and_nothing_written(
     world: DeliveryWorld, replay: Replay
 ) -> None:
     ident = album_id(world, EXPOSED.title)
@@ -213,13 +224,15 @@ def test_an_album_a_search_shows_is_filled_in_the_background(
             time.sleep(0.1)
     finally:
         replay.slow.clear()
-    assert took < 1.5  # the search did not wait for the fill
-    assert (matched(world, ident) or {}).get("outcome") == "filled"
+    assert took < 1.5  # the search did not wait for the match
+    assert (matched(world, ident) or {}).get("outcome") == "deferred"
+    world.server.call(world.services.fills.wait_idle)  # type: ignore[union-attr]
     album = world.nd.client().ok("getAlbum", {"id": ident})["album"]
-    assert album["songCount"] == 19
+    assert album["songCount"] == 1  # shown complete in apps, nothing added
+    assert world.client().ok("getAlbum", {"id": ident})["album"]["songCount"] == 19
 
 
-def test_an_album_an_artist_page_shows_is_filled_with_the_owned_kind_of_edition(
+def test_an_album_an_artist_page_shows_is_matched_with_the_owned_kind_of_edition(
     world: DeliveryWorld,
 ) -> None:
     ident = album_id(world, ON_ARTIST_PAGE.title)
@@ -230,9 +243,13 @@ def test_an_album_an_artist_page_shows_is_filled_with_the_owned_kind_of_edition(
     while matched(world, ident) is None and time.monotonic() < deadline:
         time.sleep(0.1)
     # The owned files are not clean: the explicit edition, not its clean twin.
-    assert matched(world, ident) == {"outcome": "filled", "release_ref": "demo:900000117",
-                                     "reason": ""}  # fmt: skip
-    assert world.nd.client().ok("getAlbum", {"id": ident})["album"]["songCount"] == 14
+    assert matched(world, ident) == {
+        "outcome": "deferred",
+        "release_ref": "demo:900000117",
+        "reason": "1 owned, of 14: shown complete, added when used",
+    }
+    world.server.call(world.services.fills.wait_idle)  # type: ignore[union-attr]
+    assert world.nd.client().ok("getAlbum", {"id": ident})["album"]["songCount"] == 1
 
 
 def test_a_client_viewing_many_never_matched_albums_gets_them_matched_in_the_background(
@@ -270,14 +287,13 @@ def test_a_client_viewing_many_never_matched_albums_gets_them_matched_in_the_bac
 
 
 def test_the_owned_files_isrcs_find_an_album_the_search_misses(world: DeliveryWorld) -> None:
-    """The ISRC is on two albums; only the one with the owned album's title fills it."""
+    """The ISRC is on two albums; only the one with the owned album's title completes it."""
     ident = album_id(world, BY_ISRC.title)
     album = world.client(client="isrc-viewer").ok("getAlbum", {"id": ident})["album"]
     assert album["songCount"] == 14
     assert world.client().ok("getAlbum", {"id": "sh.al.demo.900000101"})["album"]["songCount"] == 14
-    assert wait_matched(world, ident, "filled") == {
-        "outcome": "filled", "release_ref": "demo:900000101", "reason": ""
-    }  # fmt: skip
+    found = wait_matched(world, ident, "deferred")
+    assert (found["outcome"], found["release_ref"]) == ("deferred", "demo:900000101")
 
 
 def test_a_view_does_not_wait_beyond_its_budget_for_a_slow_catalog(
@@ -311,20 +327,12 @@ def test_a_view_does_not_wait_beyond_its_budget_for_a_slow_catalog(
 
 def test_an_xml_view_is_complete_at_once_like_a_json_view(world: DeliveryWorld) -> None:
     """The album complete at once, in Navidrome's XML, its own songs as
-    Navidrome wrote them; the view writes nothing, and the fill follows in the background
-    (the policy allows it here), as after a JSON view."""
+    Navidrome wrote them; the view writes nothing, as a JSON view."""
     ident = album_id(world, IN_XML.title)
     direct = world.nd.client().request("getAlbum", {"id": ident}, fmt="xml").content
     viewer = world.client(client="xml-viewer")
-    fills = world.services.fills
-    assert fills is not None
-    previous = fills.auto_fill
-    fills.auto_fill = False
-    try:
-        answer = viewer.request("getAlbum", {"id": ident}, fmt="xml")
-        assert b'songCount="13"' in answer.content and xsd.valid(answer.content)
-    finally:
-        fills.auto_fill = previous
+    answer = viewer.request("getAlbum", {"id": ident}, fmt="xml")
+    assert b'songCount="13"' in answer.content and xsd.valid(answer.content)
     discovery = viewer.request("getAlbum", {"id": "sh.al.demo.900000203"}, fmt="xml")
     assert b'songCount="13"' in discovery.content and xsd.valid(discovery.content)
     assert answer.status_code == 200 and xsd.valid(answer.content)
@@ -335,7 +343,8 @@ def test_an_xml_view_is_complete_at_once_like_a_json_view(world: DeliveryWorld) 
     assert sum((s.get("id") or "").startswith("sh.tr.demo.") for s in songs) == 11  # not filled
     owned = re.findall(rb'<song id="[^"]*".*?</song>', direct, re.DOTALL)
     assert len(owned) == 2 and all(song in answer.content for song in owned)
-    assert wait_matched(world, ident, "filled")["release_ref"] == "demo:900000203"
+    assert wait_matched(world, ident, "deferred")["release_ref"] == "demo:900000203"
+    assert world.nd.client().ok("getAlbum", {"id": ident})["album"]["songCount"] == 2
 
 
 def test_owned_files_that_say_the_album_is_whole_are_complete(

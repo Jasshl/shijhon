@@ -617,6 +617,7 @@ def test_preview_render_uses_the_run_whose_selection_was_shown(tmp_path: Path) -
             dashboard = SimpleNamespace(
                 services=SimpleNamespace(playlists=service),
                 _render=AsyncMock(return_value=Response()),
+                agent_access=lambda: ("", False),
             )
             await Pages(dashboard).render(Session("hash", "owner", "csrf", 0, "owner"), ident=ident)
             values = dashboard._render.call_args.kwargs

@@ -294,9 +294,11 @@ async def test_final_answer_cannot_forward_when_current_grants_unavailable() -> 
 
 @pytest.mark.parametrize("shown", [False, True])
 async def test_complete_counts_require_current_grant_only_with_shown_plans(shown) -> None:
+    """With the installation's flag known (kept), a list with no album shown complete
+    needs no credential proof or grant; with one, the caller comes first."""
     upstream = Upstream("http://native.test")
     upstream.library_answer = AsyncMock(side_effect=AssertionError("unverified metadata"))
-    fills = SimpleNamespace(any_shown=AsyncMock(return_value=shown))
+    fills = SimpleNamespace(any_shown=AsyncMock(return_value=shown), any_shown_known=lambda: shown)
     complete = CompleteAlbums(fills, upstream)
     checker = SimpleNamespace(check=AsyncMock(return_value=Caller("Listener")))
     access = SimpleNamespace(grants=AsyncMock(side_effect=AccessDenied))
@@ -308,5 +310,32 @@ async def test_complete_counts_require_current_grant_only_with_shown_plans(shown
         assert checker.check.await_count == int(shown)
         assert access.grants.await_count == int(shown)
         upstream.library_answer.assert_not_awaited()
+    finally:
+        await upstream.aclose()
+
+
+@pytest.mark.parametrize("verdict", ["refused", "no credentials"])
+async def test_an_unknown_flag_is_never_asked_for_an_unproven_caller(verdict) -> None:
+    """At startup, after a match or once its few seconds are over, the flag is not known:
+    a request whose credentials are refused, or that has none, causes no database read."""
+    upstream = Upstream("http://native.test")
+    upstream.library_answer = AsyncMock(side_effect=AssertionError("unverified metadata"))
+    fills = SimpleNamespace(
+        any_shown=AsyncMock(side_effect=AssertionError("SQL before credentials")),
+        any_shown_known=lambda: None,
+    )
+    complete = CompleteAlbums(fills, upstream)
+    answer = (
+        Refusal(200, [(b"content-type", b"application/json")], b"{}")
+        if verdict == "refused"
+        else None
+    )
+    checker = SimpleNamespace(check=AsyncMock(return_value=answer))
+    asked = RestCall.build("getStarred", "GET", b"/rest/getStarred", b"", [], None)
+    ctx = RequestContext(checker, asked, {})
+    try:
+        assert await complete.wrap_list("getStarred", None)(asked, ctx) is None
+        fills.any_shown.assert_not_awaited()
+        assert checker.check.await_count == 1
     finally:
         await upstream.aclose()

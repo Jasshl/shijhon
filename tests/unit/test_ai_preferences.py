@@ -55,7 +55,7 @@ def test_personal_models_are_isolated_and_persist_without_host_credentials(tmp_p
             assert (
                 await reopened.ai_connection(await reopened.connection("a"))
             ).model == "approved"
-            await reopened.repo.disconnect("a")
+            await reopened.repo.disconnect("a", "a")
             assert await reopened.repo.ai_preferences("a") == AIPreferences()
             assert await reopened.repo.shared_ai() == host
 

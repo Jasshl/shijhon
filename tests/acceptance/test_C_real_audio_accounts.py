@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -286,7 +287,8 @@ def test_placeholders_and_catalog_songs_are_not_found_and_never_delivered(
     # of its own: no fetch ahead of the next songs reaches the other tests' add-on log).
     song, _, audio = library.world.placeholder_track("real-ordinary", [library.addon])
     played = library.world.client().request("stream", {"id": song})
-    assert played.content == audio.read_bytes() and library.addon.requests() != []
+    assert played.content == library.world.final_form(song, audio)
+    assert library.addon.requests() != []
     library.addon.clear()
 
 
@@ -436,7 +438,12 @@ def test_no_parameter_spelling_or_route_reaches_placeholder_audio(
     assert library.addon.requests() == []
 
 
-def test_folder_parameters_do_not_reach_the_native_lists(library: Library) -> None:
+def test_folder_parameters_do_not_reach_the_native_lists(
+    library: Library, caplog: pytest.LogCaptureFixture
+) -> None:
+    # (It has answered "indexing" under heavy load: a failure's captured log says which wait
+    # gave up.)
+    caplog.set_level(logging.DEBUG, logger="shijhon.collection.query_index")
     client = library.analyzer()
     real_albums = {"Owned Record", "Fill Record", "Catalog Record"}
     for folder in ("1", "01", "+1", "abc"):

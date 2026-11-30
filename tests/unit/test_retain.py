@@ -15,7 +15,7 @@ import pytest
 
 from shijhon.delivery import retain
 from shijhon.delivery.dash import Joined
-from shijhon.delivery.playback import Track
+from shijhon.delivery.plays import Track
 from shijhon.delivery.retain import Retention
 
 pytestmark = pytest.mark.anyio
@@ -57,7 +57,9 @@ async def with_retention(
     """The files put in place while ``work`` runs (and a moment after)."""
     kept: list[bytes] = []
 
-    async def keep(track: Track, path: Path, remux: str | None) -> str | None:
+    async def keep(
+        track: Track, path: Path, remux: str | None, prepared: object = None
+    ) -> str | None:
         kept.append(await anyio.Path(path).read_bytes())
         return None
 
@@ -145,7 +147,9 @@ async def test_an_answer_whose_end_is_not_told_is_never_taken_for_the_whole_file
     """A part of an untold size, or a plain answer that ends with its connection (as a
     broken connection does), could be a song cut short."""
 
-    async def keep(track: Track, path: Path, remux: str | None) -> str | None:
+    async def keep(
+        track: Track, path: Path, remux: str | None, prepared: object = None
+    ) -> str | None:
         return None
 
     retention = Retention(keep, tmp_path, enabled=True)
@@ -174,7 +178,9 @@ async def test_an_answer_without_its_link_s_etag_is_of_the_same_file(tmp_path: P
 async def test_without_its_writer_the_audio_still_goes_to_the_client(tmp_path: Path) -> None:
     """Shijhon stopping (or its writer failed): nothing is kept, playback goes on."""
 
-    async def keep(track: Track, path: Path, remux: str | None) -> str | None:
+    async def keep(
+        track: Track, path: Path, remux: str | None, prepared: object = None
+    ) -> str | None:
         return None
 
     retention = Retention(keep, tmp_path, enabled=True)
@@ -224,7 +230,9 @@ async def blocked_handover(
     files: list[Path] = []
     release = anyio.Event()
 
-    async def keep(track: Track, path: Path, remux: str | None) -> str | None:
+    async def keep(
+        track: Track, path: Path, remux: str | None, prepared: object = None
+    ) -> str | None:
         calls.append(track.key)
         await release.wait()
         return None
@@ -248,7 +256,22 @@ async def blocked_handover(
         files.extend([p async for p in anyio.Path(tmp_path / "work").iterdir()])  # type: ignore[misc]
         before = list(calls)
         release.set()
-        await anyio.sleep(0.5)
+
+        def settled() -> bool:
+            """Nothing is being put in place, and no whole song held waits for a place."""
+            waiting = [
+                entry
+                for entry in retention._entries.values()
+                if entry.complete and not retention._recent(entry.track.key)
+            ]
+            return retention._held == 0 and not waiting and not retention._queued
+
+        # (Until every hand-over there is to make has ended - not for a fixed time, which
+        # a busy machine may not keep.)
+        with anyio.fail_after(30):
+            while not settled():  # noqa: ASYNC110 (the retention tells no event for it)
+                await anyio.sleep(0.01)
+        await anyio.sleep(0.05)  # (their files' removal)
         tg.cancel_scope.cancel()
     return retention, calls, bodies, before, files
 
@@ -260,8 +283,9 @@ async def test_whole_songs_held_while_their_library_write_is_slow_are_bounded(
     whole files wait to be put in place at once (copies of the files held for the plays, at
     most ``ENTRIES``); the others held wait for a place and get one once the writes go on -
     the songs no longer held are not kept - and every app still gets its whole audio."""
-    retention, calls, bodies, before, files = await blocked_handover(tmp_path, 3 * retain.HELD)
-    assert bodies == [DATA] * (3 * retain.HELD)
+    songs = retain.ENTRIES + 2 * retain.HELD  # (more than are held at once)
+    retention, calls, bodies, before, files = await blocked_handover(tmp_path, songs)
+    assert bodies == [DATA] * songs
     assert len(before) == retain.HELD and len(files) <= retain.ENTRIES + retain.HELD
     assert len(calls) == retain.ENTRIES == len(set(calls))  # every song still held, in the end
     assert retention.kept == retain.ENTRIES and retention._held == 0
@@ -479,7 +503,9 @@ async def test_a_library_write_that_keeps_failing_is_not_tried_again_in_a_loop(
     hand the same song over again at once; it waits (or a later play of it)."""
     calls: list[str] = []
 
-    async def keep(track: Track, path: Path, remux: str | None) -> str | None:
+    async def keep(
+        track: Track, path: Path, remux: str | None, prepared: object = None
+    ) -> str | None:
         calls.append(track.key)
         return "the library write stopped"
 
@@ -506,7 +532,9 @@ async def test_a_file_chosen_but_not_served_is_not_leased_for_ever(
     """A later range of a play Shijhon does not know, its file told by its first bytes:
     reading them fails, or the request is canceled meanwhile - the file chosen is no longer
     leased (it can be evicted and removed as any other)."""
-    from shijhon.delivery.playback import ByteRange, Deliverer, Known
+    from shijhon.delivery.playback import Deliverer
+    from shijhon.delivery.plays import Known
+    from shijhon.delivery.ranges import ByteRange
 
     leftover: list[int] = []
 
@@ -584,3 +612,42 @@ async def test_files_dropped_while_read_still_count_in_the_bounds(
     assert seen["while read"] is None  # (not held: two files on disk already)
     assert seen["gone"] == [False, False]
     assert seen["after"] is not None
+
+
+async def test_a_file_served_again_is_the_last_to_make_room(tmp_path: Path) -> None:
+    """Past ``ENTRIES`` songs held, the least recently used goes: a song whose file served
+    a range a moment ago stays, though it was the first held."""
+    tracks = [
+        Track(f"song-{n}", None, f"Invented Song {n}", "Invented Artist", 3000, ref=f"demo:{n}")
+        for n in range(retain.ENTRIES + 1)
+    ]
+
+    async def play(retention: Retention, n: int) -> None:
+        total = len(DATA)
+        capture = retention.capture(
+            pin(f"https://cdn.test/{n}"), answer(0, total - 1), total, f'"v{n}"'
+        )
+        assert capture is not None
+        body = capture.tap(chunks(DATA))
+        capture.accept(tracks[n])
+        await read(body)
+        await body.aclose()
+
+    def held(retention: Retention, n: int) -> bool:
+        found = retention.held((tracks[n].key,), lambda r: True, 0, None)
+        if found is not None:
+            retention.release(found[0])
+        return found is not None
+
+    async def work(retention: Retention) -> None:
+        retention.enabled = False
+        for n in range(retain.ENTRIES):
+            await play(retention, n)
+        await anyio.sleep(0.1)  # (written)
+        assert held(retention, 0)  # (served a range: the most recently used now)
+        await play(retention, retain.ENTRIES)
+        await anyio.sleep(0.1)
+        assert held(retention, 0)
+        assert not held(retention, 1)
+
+    await with_retention(tmp_path, work)

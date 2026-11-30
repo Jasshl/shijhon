@@ -30,7 +30,7 @@ from mutagen.mp4 import MP4
 
 from shijhon.delivery.dash import Dash
 from shijhon.delivery.length import PEEK_BYTES, audio_length
-from shijhon.delivery.playback import Track
+from shijhon.delivery.plays import Track
 from tests.conftest import NavidromeFactory
 from tests.harness.dash_fixtures import AAC_320, MP3_192, dash_audio, segment_names
 from tests.harness.dash_fixtures import FLAC as FLAC_ID
@@ -234,7 +234,7 @@ def test_the_playback_page_shows_the_range_in_one_row_and_refuses_it_upside_down
         start = page.index('id="delivery-dash-quality-from"')
         begins = max(at for at in rows if at < start)
         row = page[begins : min((at for at in rows if at > start), default=len(page))]
-        assert "DASH quality: from" in row and ">to</span>" in row
+        assert "DASH and HLS quality: from" in row and ">to</span>" in row
         assert row.count("<select") == 2 and 'id="delivery-dash-quality-to"' in row
         assert page.count('id="delivery-dash-quality-to"') == 1
         refused = browser.submit("playback", {"dash_quality_from": "320", "dash_quality_to": "128"})
@@ -501,7 +501,8 @@ def test_a_seek_after_the_link_expired_gets_the_same_file_kept_or_joined_again(
     seek = stream(world, song, {"range": "bytes=1000-1999"})
     assert seek.status_code == 206 and seek.content == whole.content[1000:2000]
     assert seek.headers["etag"] == etag
-    assert len(a.requests("stream")) == 2 and len(a.requests("mpd")) == 1  # the kept file
+    # The play's own file, kept whole: no link needed.
+    assert len(a.requests("stream")) == 1 and len(a.requests("mpd")) == 1
 
     # Gone from the cache: joined again from a new link, byte for byte the same.
 
@@ -515,7 +516,7 @@ def test_a_seek_after_the_link_expired_gets_the_same_file_kept_or_joined_again(
     again = stream(world, song, {"range": "bytes=-500"})
     assert again.status_code == 206 and again.content == whole.content[-500:]
     assert again.headers["etag"] == etag
-    assert len(a.requests("stream")) == 3 and len(a.requests("mpd")) == 2
+    assert len(a.requests("stream")) == 2 and len(a.requests("mpd")) == 2
 
 
 def test_requests_at_once_share_one_join(
@@ -848,7 +849,7 @@ def test_without_ffmpeg_dash_links_are_refused_and_direct_links_play(
         browser = Browser(other.server.base_url)
         browser.sign_in(ADMIN_USER, ADMIN_PASSWORD)
         page = browser.get("addons").text
-        assert "DASH links are not played: ffmpeg was not found" in page
+        assert "DASH and HLS links are not played: ffmpeg was not found" in page
         browser.close()
 
 

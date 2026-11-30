@@ -1,5 +1,5 @@
-"""Radio from catalog items: what is asked of Last.fm and how its answers are read, and
-the lists a radio is put together from."""
+"""Radio: what is asked of Last.fm and how its answers are read, the lists a radio is put
+together from, and how a library artist's similar artists join Navidrome's."""
 
 from __future__ import annotations
 
@@ -16,7 +16,14 @@ from shijhon.catalog.model import CatalogRef, CatalogTrack
 from shijhon.playlists import similar
 from shijhon.playlists.history import ENDPOINT, History
 from shijhon.playlists.similar import Similarity, SimilarUnavailable
-from shijhon.views.radio import _distinct, _in_turn, _lead, _somebody
+from shijhon.views.radio import (
+    _distinct,
+    _first_named,
+    _in_turn,
+    _lead,
+    _merged_artists,
+    _somebody,
+)
 from tests.harness.fake_lastfm import KEY, FakeLastFm
 
 SECRET = SecretStr(KEY)
@@ -216,6 +223,8 @@ def test_each_song_and_each_recording_once_and_never_the_seed() -> None:
     ]
     assert [t.ref.id for t in _distinct(listed, seed)] == ["2", "5", "6"]
     assert [t.ref.id for t in _distinct(listed)] == ["2", "1", "3", "5", "6"]
+    # A library song as the seed: no catalog song, its recording by its ISRC.
+    assert [t.ref.id for t in _distinct(listed, None, "zzshj9900002")] == ["1", "3", "5", "6"]
 
 
 def test_lists_in_turn() -> None:
@@ -228,3 +237,55 @@ def test_the_name_asked_of_lastfm() -> None:
     assert _lead("Quill & Marrow") == "Quill & Marrow"  # a duo's name stays whole
     assert _somebody("Ana Brandt") and not _somebody("Various Artists")
     assert not _somebody("") and not _somebody(" - ")
+
+
+def test_a_library_entry_s_first_artist() -> None:
+    artists = [{"id": "a1", "name": "Ana Brandt"}, {"id": "a2", "name": "Otto Vance"}]
+    entry = {"artist": "Ana Brandt & Otto Vance", "artists": artists}
+    assert _first_named(entry) == "Ana Brandt"
+    assert _first_named({"artist": "Ana Brandt"}) is None  # no list: the credit is read
+    assert (
+        _first_named({"artists": [{"name": " "}, "junk", {"name": "Otto Vance"}]}) == "Otto Vance"
+    )
+
+
+def test_navidrome_s_similar_artists_fill_up_the_list() -> None:
+    ours = [{"id": "sh.ar.demo.1", "name": "Ilse Marek"}, {"id": "n2", "name": "Otto Vance"}]
+    theirs = [
+        {"id": "n2", "name": "Otto Vance"},  # in the list already, by ID
+        {"id": "n3", "name": "ILSE MAREK"},  # ... by name
+        {"id": "n4", "name": "Quill & Marrow"},
+        {"id": "n5", "name": "Low Tide"},
+    ]
+    assert [e["id"] for e in _merged_artists(ours, theirs, 20)] == [
+        "sh.ar.demo.1",
+        "n2",
+        "n4",
+        "n5",
+    ]
+    assert [e["id"] for e in _merged_artists(ours, theirs, 3)] == ["sh.ar.demo.1", "n2", "n4"]
+    assert [e["id"] for e in _merged_artists(ours, theirs, 1)] == ["sh.ar.demo.1"]
+    assert _merged_artists([], theirs[2:], 5) == theirs[2:]
+
+
+def test_navidrome_s_entries_of_artists_not_in_the_library_are_told_apart_by_name() -> None:
+    ours = [{"id": "sh.ar.demo.1", "name": "Ilse Marek"}]
+    theirs = [
+        {"id": "-1", "name": "Quill & Marrow"},  # Navidrome's ID for one it does not have
+        {"id": "-1", "name": "Low Tide"},
+        {"id": "-1", "name": "ilse marek"},  # the listed one again
+        {"id": "", "name": "Otto Vance"},
+    ]
+    names = [e["name"] for e in _merged_artists(ours, theirs, 20)]
+    assert names == ["Ilse Marek", "Quill & Marrow", "Low Tide", "Otto Vance"]
+
+
+def test_an_artist_navidrome_lists_too_keeps_navidrome_s_entry_for_the_caller() -> None:
+    ours = [{"id": "n1", "name": "Ilse Marek"}, {"id": "sh.ar.demo.2", "name": "Low Tide"}]
+    theirs = [
+        {"id": "n3", "name": "Otto Vance"},
+        {"id": "n1", "name": "Ilse Marek", "starred": "x"},
+    ]
+    merged = _merged_artists(ours, theirs, 20)
+    assert merged[0] == {"id": "n1", "name": "Ilse Marek", "starred": "x"}
+    assert [e["id"] for e in merged] == ["n1", "sh.ar.demo.2", "n3"]

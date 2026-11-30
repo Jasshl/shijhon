@@ -56,20 +56,18 @@
   const input = root.querySelector('[data-selected-input]');
   const count = root.querySelector('[data-selection-count]');
   const summary = root.querySelector('[data-selection-summary]');
-  const selected = root.querySelector('[name=selection][value=selected]');
-  const matching = root.querySelector('[name=selection][value=matching]');
+  // Select every match: one checkbox, which works without scripting too.
+  const matching = root.querySelector('[data-select-matching]');
   const scope = root.dataset.scope || 'album';
   const units = total => `${scope}${total === 1 ? '' : 's'}`;
   const matchingTotal = Number(root.dataset.matchingTotal || 0);
   // With scripting, the bulk bar appears only once something is selected or every match
   // is chosen; without it, the bar is always there (collection.css).
   const bar = root.querySelector('[data-bulk-bar]');
-  const everyMatch = root.querySelector('[data-select-matching]');
   root.dataset.enhanced = '';
-  if (everyMatch) everyMatch.hidden = false;
   const clear = root.querySelector('[data-clear-selection]');
   if (clear) clear.hidden = false;
-  function selectRows() { if (selected) selected.checked = true; }
+  function selectRows() { if (matching) matching.checked = false; }
   // A message that is not the selection count: shown beside the checkboxes and in the bar.
   function say(message) {
     if (count) { count.textContent = message; count.classList.add('is-notice'); }
@@ -88,9 +86,6 @@
     if (count) { count.textContent = active ? status : ''; count.classList.remove('is-notice'); }
     if (summary) summary.textContent = status;
     bar?.toggleAttribute('data-active', active);
-    if (everyMatch) everyMatch.hidden = Boolean(matching?.checked);
-    const selectedLabel = root.querySelector('[data-selected-label]');
-    if (selectedLabel) selectedLabel.textContent = `(${chosen.size})`;
     root.querySelectorAll('[data-bulk-action]').forEach(button => { button.disabled = chosen.size === 0 && !matching?.checked; });
     if (input) input.value = JSON.stringify([...chosen]);
     try { sessionStorage.setItem('collection-selection', JSON.stringify({key,ids:[...chosen]})); } catch (_) {}
@@ -99,7 +94,7 @@
     selectRows();
     if (row.checked && chosen.size >= 1000 && !chosen.has(row.dataset.rowSelect)) {
       update();
-      say(`Select up to 1,000 ${units(1000)}. Choose Every match for larger changes.`);
+      say(`Select up to 1,000 ${units(1000)}. Choose Select every match for larger changes.`);
       return;
     }
     if (row.checked) chosen.add(row.dataset.rowSelect); else chosen.delete(row.dataset.rowSelect);
@@ -109,7 +104,7 @@
     selectRows();
     if (page.checked && new Set([...chosen,...rows.map(row => row.dataset.rowSelect)]).size > 1000) {
       update();
-      say(`This page would exceed the limit of 1,000 selected ${units(1000)}. Choose Every match for larger changes.`);
+      say(`This page would exceed the limit of 1,000 selected ${units(1000)}. Choose Select every match for larger changes.`);
       return;
     }
     rows.forEach(row => {
@@ -120,16 +115,12 @@
   });
   clear?.addEventListener('click', () => {
     chosen.clear(); selectRows(); update();
-    (page || everyMatch)?.focus();
+    (page || matching)?.focus();
   });
-  everyMatch?.addEventListener('click', () => {
-    if (!matching) return;
-    matching.checked = true; update(); matching.focus();
-  });
+  matching?.addEventListener('change', update);
   root.querySelector('[data-selection-form]')?.addEventListener('submit', () => {
     try { sessionStorage.removeItem('collection-selection'); } catch (_) {}
   });
-  root.querySelectorAll('[name=selection]').forEach(radio => radio.addEventListener('change', update));
   root.querySelectorAll('select[name=scope]').forEach(select => select.addEventListener('change', () => {
     if (select.value === 'song') return;
     for (const name of ['album_id', 'artist_id']) {
@@ -166,6 +157,59 @@
     menu.addEventListener('keydown', event => {
       if (event.key === 'Escape' && menu.open) { menu.open = false; menu.querySelector('summary')?.focus(); }
     });
+  }
+  // Disclosures that open and close with a short slide instead of a jump.
+  root.querySelectorAll('details[data-smooth]').forEach(details => {
+    const summary = details.querySelector(':scope > summary');
+    const body = summary?.nextElementSibling;
+    if (!summary || !body) return;
+    let running = null;
+    summary.addEventListener('click', event => {
+      if (matchMedia('(prefers-reduced-motion: reduce)').matches || typeof body.animate !== 'function') return;
+      event.preventDefault();
+      const opening = !details.open || details.dataset.closing === '1';
+      const from = running ? getComputedStyle(body).height : (opening ? '0px' : `${body.offsetHeight}px`);
+      running?.cancel();
+      details.open = true;
+      delete details.dataset.closing;
+      const to = opening ? `${body.scrollHeight}px` : '0px';
+      if (!opening) details.dataset.closing = '1';
+      body.style.overflow = 'hidden';
+      running = body.animate(
+        [{height: from, opacity: opening ? 0 : 1}, {height: to, opacity: opening ? 1 : 0}],
+        {duration: 220, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)'},
+      );
+      running.onfinish = () => {
+        running = null;
+        body.style.overflow = '';
+        if (!opening) { details.open = false; delete details.dataset.closing; }
+      };
+    });
+  });
+  // Filters apply as soon as they change: a choice at once, a search when it is entered
+  // (Enter, leaving the field or clearing it). Without scripting, Apply does it.
+  const filters = root.querySelector('[data-auto-filters]');
+  if (filters) {
+    const apply = filters.querySelector('[data-apply-filters]');
+    if (apply) { apply.classList.add('visually-hidden'); apply.tabIndex = -1; }
+    let sent = false;
+    const send = () => {
+      if (sent) return;
+      sent = true;
+      root.dataset.loading = '';
+      filters.requestSubmit ? filters.requestSubmit(apply || undefined) : filters.submit();
+    };
+    const search = filters.querySelector('input[type=search]');
+    const typed = search ? search.value : '';
+    filters.addEventListener('change', event => {
+      if (event.target === search && search.value === typed) return;
+      // After the listeners above have cleared what the change makes stale.
+      setTimeout(send);
+    });
+    search?.addEventListener('search', () => { if (search.value !== typed) setTimeout(send); });
+    filters.addEventListener('submit', () => { sent = true; root.dataset.loading = ''; });
+    // Coming back to the page from the browser's history shows it as it was left.
+    addEventListener('pageshow', () => { sent = false; delete root.dataset.loading; });
   }
   root.querySelectorAll('[data-cover-image]').forEach(img => { const failed = () => { if (img.dataset.coverFallback) { const fallback = img.dataset.coverFallback; delete img.dataset.coverFallback; img.src = fallback; } else img.hidden = true; }; img.addEventListener('error', failed); if (img.complete && !img.naturalWidth) failed(); });
   update();

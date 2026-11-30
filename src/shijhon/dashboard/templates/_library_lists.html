@@ -1,19 +1,19 @@
-{# The Library page's album lists, with the progress of an action for several albums:
-   part of the page, and what its script fetches alone (?part=lists) while a search is
-   typed or such an action runs. #}
+{# The Library page's album lists, with the progress of the actions on them: part of the
+   page, and what its script fetches alone (?part=lists) while a search is typed or an
+   action runs. #}
 {% macro matching(count) %}{{ count|count }} album{{ "s" if count != 1 }}{% if q %} found{% endif %}{% endmacro %}
-{% macro pager(name, anchor, label, number, pages, first, last, total) %}
-{% if pages > 1 %}
+{% macro pager(name, anchor, label, view) %}
+{% if view.pages > 1 %}
   <nav class="pager" aria-label="{{ label }}">
-    <p class="pager-status">Albums {{ first|count }}–{{ last|count }} of {{ total|count }}</p>
+    <p class="pager-status">Albums {{ view.first|count }}–{{ view.last|count }} of {{ view.total|count }}</p>
     <div class="actions">
-{% if number > 1 %}
-      <a class="btn btn-small" href="{{ page_url(name, number - 1) }}#{{ anchor }}">Previous</a>
+{% if view.page > 1 %}
+      <a class="btn btn-small" href="{{ page_url(name, view.page - 1) }}#{{ anchor }}">Previous</a>
 {% else %}
       <a class="btn btn-small" aria-disabled="true">Previous</a>
 {% endif %}
-{% if number < pages %}
-      <a class="btn btn-small" href="{{ page_url(name, number + 1) }}#{{ anchor }}">Next</a>
+{% if view.page < view.pages %}
+      <a class="btn btn-small" href="{{ page_url(name, view.page + 1) }}#{{ anchor }}">Next</a>
 {% else %}
       <a class="btn btn-small" aria-disabled="true">Next</a>
 {% endif %}
@@ -21,73 +21,63 @@
   </nav>
 {% endif %}
 {% endmacro %}
+{% set action_words = {"change_edition": "Change edition", "dont_complete": "Don't complete", "check_again": "Check again", "complete_again": "Complete again"} %}
 {# The actions for the albums ticked in a list (their boxes belong to this form), or for
-   all the list holds under the search. #}
-{# The lists' albums that such an action can take, as this page shows them, are kept on
-   the server under ``selections[name].token``: the form names that, not the albums. #}
-{% macro bulk_bar(name, number, fill_label) %}
+   all the list holds under the search. The lists' albums as this page shows them are kept
+   on the server under ``selections[name].token``: the form names that, not the albums. An
+   action is offered only when the list holds albums it is for. #}
+{% macro bulk_bar(name, number) %}
 {% set selected = selections[name] %}
+{% set outcomes = selected.albums.values()|map(attribute="outcome")|list %}
 {% if selected.albums|length > 1 %}
   <form class="bulk" id="bulk-{{ name }}" method="post" action="{{ prefix }}/library/bulk" data-bulk>
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <input type="hidden" name="list" value="{{ name }}">
     <input type="hidden" name="page" value="{{ number }}">
     <input type="hidden" name="q" value="{{ q }}">
+{% if changeable_only %}
+    <input type="hidden" name="changeable" value="1">
+{% endif %}
     <input type="hidden" name="selection" value="{{ selected.token }}">
     <label class="bulk-all"><input type="checkbox" name="all" value="1" data-bulk-all> <span>All {{ selected.albums|length|count }}{% if q %} found{% endif %}</span></label>
     <p class="bulk-count muted" data-bulk-count aria-live="polite">For the albums you tick:</p>
     <div class="actions">
-{% if "fill" in bulk[name] %}
-      <button class="btn-small" name="action" value="fill">{{ fill_label }}</button>
-{% endif %}
-{% if "keep" in bulk[name] %}
-      <button class="btn-quiet btn-small" name="action" value="keep">Keep as is</button>
-{% endif %}
-{% if "rematch" in bulk[name] %}
-      <button class="btn-quiet btn-small" name="action" value="rematch">Match again</button>
-{% endif %}
-{% if "recheck" in bulk[name] %}
-      <button class="btn-small" name="action" value="recheck">Match again</button>
-{% endif %}
+{% for action in bulk[name] %}
+{% if action != "complete_again" or "kept" in outcomes %}{% if action != "check_again" or name != "notdone" or "none" in outcomes or "failed" in outcomes %}
+      <button class="{% if not loop.first %}btn-quiet {% endif %}btn-small" name="action" value="{{ action }}">{{ action_words[action] }}</button>
+{% endif %}{% endif %}
+{% endfor %}
     </div>
   </form>
 {% endif %}
 {% endmacro %}
 {% macro tick(name, row) %}{% if selections[name].albums|length > 1 and row.album_id in selections[name].albums %}<input type="checkbox" form="bulk-{{ name }}" name="album:{{ row.album_id }}" value="1" aria-label="Select {{ row.title }}" data-bulk-album>{% endif %}{% endmacro %}
-{% macro working(job) %}
-            <p class="small muted">{{ "Filling" if job.action == "fill" else "Filling from another release" if job.action == "change" else "Keeping" if job.action == "keep" else "Matching again" }} since {{ job.started|when }}…</p>
+{% macro job_line(job) %}
+            <p class="small muted working">{{ {"change_edition": "Changing the edition", "dont_complete": "Leaving it with its own songs", "check_again": "Checking again", "complete_again": "Checking again"}[job.action] }} since {{ job.started|when }}…</p>
 {% endmacro %}
-{# A filled album: another of the releases its match listed, for the wrong edition. #}
-{% macro change(name, number, key, row, options) %}
-{% if options|length > 1 %}
-            <details class="inline-about change-release">
-              <summary>Wrong edition?</summary>
-              <form class="review-actions" method="post" action="{{ prefix }}/library/change/{{ row.album_id|urlencode }}">
-                <input type="hidden" name="csrf" value="{{ csrf }}">
-                <input type="hidden" name="page" value="{{ number }}">
-                <input type="hidden" name="list" value="{{ name }}">
-                <input type="hidden" name="q" value="{{ q }}">
-                <div class="inline-form">
-                  <label class="visually-hidden" for="{{ key }}-release">Release to fill {{ row.title }} from instead</label>
-                  <select id="{{ key }}-release" name="release" class="select-small">
-{% for ref, label in options[1:] %}
-                    <option value="{{ ref }}">{{ label }}</option>
-{% endfor %}
-                  </select>
-                  <button class="btn-small">Fill from it instead</button>
-                </div>
-                <p class="small muted">The songs the current release added are taken out first. That happens only while nobody has played, starred, rated or saved any of them; otherwise the album stays as it is.</p>
-              </form>
-            </details>
-{% else %}
-            <p class="small muted">No other release is known for it.</p>
+{# A form for one album's action: where the page returns to, and the state of the album's
+   match as it is shown (an action on a match changed since does nothing). #}
+{% macro album_form(name, view, row, class="album-actions") %}
+            <form class="{{ class }}" method="post" action="{{ prefix }}/library/album/{{ row.album_id|urlencode }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="list" value="{{ name }}">
+              <input type="hidden" name="page" value="{{ view.page }}">
+              <input type="hidden" name="q" value="{{ q }}">
+{% if changeable_only %}
+              <input type="hidden" name="changeable" value="1">
 {% endif %}
+              <input type="hidden" name="state" value="{{ row.state }}">
+{{ caller() }}
+            </form>
 {% endmacro %}
-<div id="albums"{% if batch and not batch.finished %} data-running{% endif %}>
+<div id="albums"{% if (batch and not batch.finished) or jobs_running %} data-running{% endif %}>
 <div id="library-batch">
+{% for job in jobs %}
+<div class="notice {{ 'notice-ok' if job.ok else 'notice-error' }}" role="{{ 'status' if job.ok else 'alert' }}"><p>{{ job.message }}</p></div>
+{% endfor %}
 {% if batch and not batch.finished %}
   <div class="notice notice-info" role="status">
-    <p class="notice-title">{{ batch.doing }} {{ batch.total|count }} album{{ "s" if batch.total != 1 }}</p>
+    <p class="notice-title">{{ batch.headline }}</p>
     <p>{{ batch.done|count }} of {{ batch.total|count }} done{% if batch.current %}. Now: {{ batch.current }}{% endif %}.{% if batch.stopping %} It stops after this album.{% endif %} <span data-reload-hint>Reload to see how far it is.</span></p>
     <progress max="{{ batch.total }}" value="{{ batch.done }}">{{ batch.done }} of {{ batch.total }}</progress>
 {% if not batch.stopping %}
@@ -116,60 +106,39 @@
 {% endif %}
   </div>
 {% endif %}
-</div>
-
 {% for left in replacing %}
 <div class="notice notice-warn" role="status">
-  <p>{{ left.name }} is not filled from {{ left.release }} yet{% if left.reason %} ({{ left.reason }}){% endif %}. The songs its old release added are out, and it is shown complete with the release you chose. {% if left.again %}Shijhon tries the fill again by itself.{% else %}It is filled when one of its songs is next used, or when Shijhon starts again.{% endif %}</p>
+  <p>{{ left.name }} is shown complete with {{ left.release }}, but its songs are not added yet{% if left.reason %} ({{ left.reason }}){% endif %}. The songs added from its old edition are out. {% if left.again %}Shijhon tries again by itself.{% else %}They are added when one of its songs is next used, or when Shijhon starts again.{% endif %}</p>
 </div>
 {% endfor %}
+</div>
 
-<section class="group" aria-labelledby="review-title" id="review">
+{% if look.total %}
+<section class="group" aria-labelledby="look-title" id="look">
   <div class="group-head">
-    <h2 id="review-title">Review</h2>
-{% if total %}
-    <p class="group-meta">{{ matching(total) }}</p>
-{% endif %}
-    <p class="group-help">Albums without a confident match. Nothing is filled until you decide.</p>
+    <h2 id="look-title">Needs a look</h2>
+    <p class="group-meta">{{ matching(look.total) }}</p>
+    <p class="group-help">Shijhon can't complete these albums safely by itself. Until you decide, they show only your songs.</p>
   </div>
-{% if review %}
-{{ bulk_bar("review", page, "Fill from the most likely release") }}
+{{ bulk_bar("look", look.page) }}
   <div class="table-wrap">
     <table class="table table-stack review">
       <thead>
-        <tr><th scope="col" class="col-album">Album</th><th scope="col" class="num">Owned</th><th scope="col" class="col-reason">Reason</th><th scope="col">Action</th></tr>
+        <tr><th scope="col" class="col-album">Album</th><th scope="col" class="col-reason">What happened</th><th scope="col">Action</th></tr>
       </thead>
       <tbody>
-{% for item in review %}
+{% for item in look["items"] %}
 {% set row = item.row %}
         <tr>
-          <td><span class="cell-pick">{{ tick("review", row) }}<span><span class="cell-title">{{ row.title }}</span><span class="cell-sub">{{ row.artist }}</span></span></span></td>
-          <td class="num" data-label="Owned">{% if row.tracks %}{{ row.owned|count }} of {{ row.tracks|count }}{% else %}{{ row.owned|count }} song{{ "s" if row.owned != 1 }}{% endif %}</td>
-          <td data-label="Reason">{{ row.headline }}{% if row.sentence or row.planned %}<span class="cell-sub">{{ row.sentence }}{% if row.planned %} Found by the dry run.{% endif %}</span>{% endif %}</td>
+          <td><span class="cell-pick">{{ tick("look", row) }}<span><span class="cell-title">{{ row.title }}</span><span class="cell-sub">{{ row.artist }} · {{ row.owned|count }} song{{ "s" if row.owned != 1 }}</span></span></span></td>
+          <td data-label="What happened"><span class="cell-strong">{{ row.question }}</span>{% if row.sentence %}<span class="cell-sub">{{ row.sentence }}</span>{% endif %}</td>
           <td>
 {% if item.job %}
-{{ working(item.job) }}
+{{ job_line(item.job) }}
 {% else %}
-            <form class="review-actions" method="post" action="{{ prefix }}/library/review/{{ row.album_id|urlencode }}">
-              <input type="hidden" name="csrf" value="{{ csrf }}">
-              <input type="hidden" name="page" value="{{ page }}">
-              <input type="hidden" name="q" value="{{ q }}">
-{% if not row.part and item.options %}
-              <div class="inline-form">
-                <label class="visually-hidden" for="r{{ loop.index }}-release">Release to fill {{ row.title }} from</label>
-                <select id="r{{ loop.index }}-release" name="release" class="select-small">
-{% for ref, label in item.options %}
-                  <option value="{{ ref }}">{{ label }}{% if loop.first and row.likely and item.options|length > 1 %} (most likely){% endif %}</option>
-{% endfor %}
-                </select>
-                <button class="btn-small" name="action" value="fill">Fill</button>
-              </div>
-{% endif %}
-              <div class="actions">
-                <button class="btn-quiet btn-small" name="action" value="keep">Keep as is</button>
-                <button class="btn-quiet btn-small" name="action" value="rematch">Match again</button>
-              </div>
-            </form>
+{% call album_form("look", look, row) %}
+              <button class="btn-small" name="action" value="{{ row.action }}">{{ action_words[row.action] }}</button>
+{% endcall %}
 {% endif %}
           </td>
         </tr>
@@ -177,104 +146,67 @@
       </tbody>
     </table>
   </div>
-{{ pager("page", "review", "Review pages", page, pages, first, last, total) }}
-{% elif q %}
-  <div class="empty">
-    <p class="empty-title">No album in review matches “{{ q }}”</p>
-  </div>
-{% else %}
-  <div class="empty">
-    <p class="empty-title">Nothing to review</p>
-    <p>Albums without a confident match appear here, with the releases considered.</p>
-  </div>
-{% endif %}
+{{ pager("look", "look", "Pages of albums that need a look", look) }}
 </section>
+{% endif %}
 
-{% if picks_total %}
-<section class="group" aria-labelledby="picked-title" id="picked">
+<section class="group" aria-labelledby="completed-title" id="completed">
   <div class="group-head">
-    <h2 id="picked-title">Picked automatically</h2>
-    <p class="group-meta">{{ matching(picks_total) }}</p>
-    <p class="group-help">Albums matched with the most likely of the releases that fit. Until one is filled, you can fill it from another release, keep it as it is, or match it again. A filled one can be filled from another release instead.</p>
+    <h2 id="completed-title">Completed albums</h2>
+{% if completed.total %}
+    <p class="group-meta">{{ matching(completed.total) }}</p>
+{% endif %}
+    <p class="group-help">Shown complete in your apps. Until someone uses one of the added songs, you can change the edition or leave an album with only its own songs.</p>
   </div>
-{{ bulk_bar("picked", picks_page, "Fill from the picked release") }}
+  <form class="list-filter" method="get" action="{{ prefix }}/library#completed">
+{% if q %}
+    <input type="hidden" name="q" value="{{ q }}">
+{% endif %}
+    <button class="switch" role="switch" aria-checked="{{ 'true' if changeable_only else 'false' }}" name="changeable" value="{{ '' if changeable_only else '1' }}">
+      <span class="switch-track" aria-hidden="true"></span><span>Only albums I can still change</span>
+    </button>
+  </form>
+{% if completed["items"] %}
+{{ bulk_bar("completed", completed.page) }}
   <div class="table-wrap">
-    <table class="table table-stack review">
+    <table class="table table-stack review completed">
       <thead>
-        <tr><th scope="col" class="col-album">Album</th><th scope="col" class="num">Owned</th><th scope="col" class="col-reason">Release</th><th scope="col">Action</th></tr>
+        <tr><th scope="col" class="col-album">Album</th><th scope="col" class="num">Owned</th><th scope="col" class="col-reason">Edition</th><th scope="col">Actions</th></tr>
       </thead>
       <tbody>
-{% for item in picks %}
+{% for item in completed["items"] %}
 {% set row = item.row %}
         <tr>
-          <td><span class="cell-pick">{{ tick("picked", row) }}<span><span class="cell-title">{{ row.title }}</span><span class="cell-sub">{{ row.artist }}</span></span></span></td>
+          <td><span class="cell-pick">{{ tick("completed", row) }}<span><span class="cell-title">{{ row.title }}</span><span class="cell-sub">{{ row.artist }}</span>{% if row.parts %}<span class="cell-sub">Also plays your songs from {% for part in row.parts %}“{{ part }}”{{ ", " if not loop.last }}{% endfor %}.</span>{% endif %}</span></span></td>
           <td class="num" data-label="Owned">{% if row.tracks %}{{ row.owned|count }} of {{ row.tracks|count }}{% else %}{{ row.owned|count }} song{{ "s" if row.owned != 1 }}{% endif %}</td>
-          <td data-label="Release">{{ item.label or (item.options[0][1] if item.options else "Unknown release") }}<span class="cell-sub">{{ row.sentence }}{% if row.filled %} Filled from it.{% elif row.planned %} Found by the dry run.{% else %} Shown complete; filled when used.{% endif %}</span></td>
+          <td data-label="Edition"><span class="cell-strong">{{ row.edition or "Unknown edition" }}</span><span class="cell-sub">{{ row.how }}</span>{% if item.fixed %}<span class="state-tag is-fixed">Edition fixed: {{ item.fixed }}</span>{% else %}<span class="state-tag {{ 'is-added' if row.added else 'is-shown' }}">{% if row.added %}Songs added{% else %}Nothing added yet{% endif %}</span>{% endif %}</td>
           <td>
 {% if item.job %}
-{{ working(item.job) }}
-{% elif row.filled %}
-{{ change("picked", picks_page, "pc%d"|format(loop.index), row, item.options) }}
+{{ job_line(item.job) }}
+{% elif item.fixed %}
+{% elif item.held %}
+            <p class="small muted">{{ item.held }}</p>
 {% else %}
-            <form class="review-actions" method="post" action="{{ prefix }}/library/review/{{ row.album_id|urlencode }}">
-              <input type="hidden" name="csrf" value="{{ csrf }}">
-              <input type="hidden" name="page" value="{{ picks_page }}">
-              <input type="hidden" name="list" value="picked">
-              <input type="hidden" name="q" value="{{ q }}">
+            <div class="album-actions-set">
 {% if item.options %}
-              <div class="inline-form">
-                <label class="visually-hidden" for="p{{ loop.index }}-release">Release to fill {{ row.title }} from</label>
-                <select id="p{{ loop.index }}-release" name="release" class="select-small">
+            <details class="change-release" data-animate>
+              <summary class="btn btn-small">Change edition</summary>
+{% call album_form("completed", completed, row, "change-form") %}
+                <label class="visually-hidden" for="c{{ loop.index }}-release">Edition to complete {{ row.title }} from</label>
+                <select id="c{{ loop.index }}-release" name="release" class="select-small">
 {% for ref, label in item.options %}
                   <option value="{{ ref }}">{{ label }}</option>
 {% endfor %}
                 </select>
-                <button class="btn-small" name="action" value="fill">Fill</button>
-              </div>
+                <button class="btn-small" name="action" value="change_edition">Use this edition</button>
+                <p class="small muted">{% if row.added %}The songs added from the current edition are taken out first, only if nobody has used any of them.{% else %}Nothing is added yet, so only what your apps show changes.{% endif %}</p>
+{% endcall %}
+            </details>
 {% endif %}
-              <div class="actions">
-                <button class="btn-quiet btn-small" name="action" value="keep">Keep as is</button>
-                <button class="btn-quiet btn-small" name="action" value="rematch">Match again</button>
-              </div>
-            </form>
-{% endif %}
-          </td>
-        </tr>
-{% endfor %}
-      </tbody>
-    </table>
-  </div>
-{{ pager("picks", "picked", "Pages of albums picked automatically", picks_page, picks_pages, picks_first, picks_last, picks_total) }}
-</section>
-{% endif %}
-
-{% if filled_total or (filled_shown and q) %}
-<section class="group" aria-labelledby="filled-title" id="filled">
-  <div class="group-head">
-    <h2 id="filled-title">Filled</h2>
-    <p class="group-meta">{{ matching(filled_total) }}</p>
-    <p class="group-help">Albums filled from a confident match or from a release you chose. If one was filled from the wrong edition, fill it from another release that fits it.</p>
-  </div>
-{% if not filled_shown %}
-  <p><a class="btn btn-small" href="{{ page_url('filled', 1) }}#filled">Show {{ "it" if filled_total == 1 else "them" }}</a></p>
-{% elif filled %}
-  <div class="table-wrap">
-    <table class="table table-stack review">
-      <thead>
-        <tr><th scope="col" class="col-album">Album</th><th scope="col" class="num">Owned</th><th scope="col" class="col-reason">Release</th><th scope="col">Action</th></tr>
-      </thead>
-      <tbody>
-{% for item in filled %}
-{% set row = item.row %}
-        <tr>
-          <td><span class="cell-title">{{ row.title }}</span><span class="cell-sub">{{ row.artist }}</span></td>
-          <td class="num" data-label="Owned">{% if row.tracks %}{{ row.owned|count }} of {{ row.tracks|count }}{% else %}{{ row.owned|count }} song{{ "s" if row.owned != 1 }}{% endif %}</td>
-          <td data-label="Release">{{ item.label or (item.options[0][1] if item.options else "Unknown release") }}<span class="cell-sub">Filled from it.</span></td>
-          <td>
-{% if item.job %}
-{{ working(item.job) }}
-{% else %}
-{{ change("filled", filled_page, "fc%d"|format(loop.index), row, item.options) }}
+{% call album_form("completed", completed, row) %}
+              <button class="btn-quiet btn-small" name="action" value="dont_complete">Don't complete</button>
+{% endcall %}
+            </div>
 {% endif %}
           </td>
         </tr>
@@ -282,47 +214,48 @@
       </tbody>
     </table>
   </div>
-{{ pager("filled", "filled", "Pages of filled albums", filled_page, filled_pages, filled_first, filled_last, filled_total) }}
+{{ pager("completed", "completed", "Pages of completed albums", completed) }}
+{% elif q or changeable_only %}
+  <div class="empty">
+    <p class="empty-title">{% if changeable_only and q %}No completed album you can still change matches “{{ q }}”{% elif changeable_only %}No completed album can still be changed{% else %}No completed album matches “{{ q }}”{% endif %}</p>
+  </div>
 {% else %}
   <div class="empty">
-    <p class="empty-title">No filled album matches “{{ q }}”</p>
+    <p class="empty-title">No completed albums yet</p>
+    <p>Albums you own part of appear here once a catalog release completes them.</p>
   </div>
 {% endif %}
 </section>
-{% endif %}
 
-<section class="group" aria-labelledby="no-match-title" id="no-match">
+<section class="group" aria-labelledby="not-completed-title" id="not-completed">
   <div class="group-head">
-    <h2 id="no-match-title">No match</h2>
-{% if no_match_total %}
-    <p class="group-meta">{{ matching(no_match_total) }}</p>
+    <h2 id="not-completed-title">Not completed</h2>
+{% if notdone.total %}
+    <p class="group-meta">{{ matching(notdone.total) }}</p>
 {% endif %}
-    <p class="group-help">No catalog release matched the songs you own. Match again to check the current catalog; this adds no files.</p>
+    <p class="group-help">These albums show only your own songs, either because the catalog has no release that matches them or because someone chose Don't complete. Shijhon looks for a match again after a week, or sooner when an album's files change; Check again looks right away. To complete one of them yourself, add its missing songs to your library.</p>
   </div>
-{% if no_matches %}
-{{ bulk_bar("none", no_match_page, "") }}
+{% if notdone["items"] %}
+{{ bulk_bar("notdone", notdone.page) }}
   <div class="table-wrap">
     <table class="table table-stack review">
       <thead>
-        <tr><th scope="col" class="col-album">Album</th><th scope="col" class="num">Owned</th><th scope="col" class="col-reason">Reason</th><th scope="col">Action</th></tr>
+        <tr><th scope="col" class="col-album">Album</th><th scope="col" class="num">Owned</th><th scope="col" class="col-reason">Why</th><th scope="col">Action</th></tr>
       </thead>
       <tbody>
-{% for item in no_matches %}
+{% for item in notdone["items"] %}
 {% set row = item.row %}
         <tr>
-          <td><span class="cell-pick">{{ tick("none", row) }}<span><span class="cell-title">{{ row.title }}</span><span class="cell-sub">{{ row.artist }}</span></span></span></td>
+          <td><span class="cell-pick">{{ tick("notdone", row) }}<span><span class="cell-title">{{ row.title }}</span><span class="cell-sub">{{ row.artist }}</span></span></span></td>
           <td class="num" data-label="Owned">{% if row.owned %}{{ row.owned|count }} song{{ "s" if row.owned != 1 }}{% else %}Unknown{% endif %}</td>
-          <td data-label="Reason">{{ row.headline }}{% if row.sentence %}<span class="cell-sub">{{ row.sentence }}</span>{% endif %}</td>
+          <td data-label="Why"><span class="cell-strong">{{ row.headline }}</span>{% if row.sentence %}<span class="cell-sub">{{ row.sentence }}</span>{% endif %}</td>
           <td>
 {% if item.job %}
-            <p class="small muted">Matching again since {{ item.job.started|when }}…</p>
+{{ job_line(item.job) }}
 {% else %}
-            <form class="review-actions" method="post" action="{{ prefix }}/library/no-match/{{ row.album_id|urlencode }}">
-              <input type="hidden" name="csrf" value="{{ csrf }}">
-              <input type="hidden" name="page" value="{{ no_match_page }}">
-              <input type="hidden" name="q" value="{{ q }}">
-              <button class="btn-quiet btn-small" name="action" value="recheck">Match again</button>
-            </form>
+{% call album_form("notdone", notdone, row) %}
+              <button class="btn-quiet btn-small" name="action" value="{{ row.action }}">{{ action_words[row.action] }}</button>
+{% endcall %}
 {% endif %}
           </td>
         </tr>
@@ -330,15 +263,14 @@
       </tbody>
     </table>
   </div>
-{{ pager("no_match", "no-match", "No match pages", no_match_page, no_match_pages, no_match_first, no_match_last, no_match_total) }}
+{{ pager("notdone", "not-completed", "Pages of albums not completed", notdone) }}
 {% elif q %}
   <div class="empty">
     <p class="empty-title">No album in this list matches “{{ q }}”</p>
   </div>
 {% else %}
   <div class="empty">
-    <p class="empty-title">No albums without a match</p>
-    <p>Albums for which no release matches appear here.</p>
+    <p class="empty-title">Every album checked is completed or complete</p>
   </div>
 {% endif %}
 </section>

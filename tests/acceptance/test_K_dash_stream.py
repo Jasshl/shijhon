@@ -1,14 +1,18 @@
 """Suite K (continued) — DASH songs start at once.
 
 An add-on's DASH link (made-up audio: ffmpeg's dash muxer over a synthetic tone, the
-segments on another origin than the manifest) is served from its first segments on, as
-one MP4 file of known size: its init segment, an index of its media segments (``sidx``),
-the segments. Each segment's size is asked for first (one byte each, a few at once, as
-audio openings at the add-on); a range waits only for the segments it covers, and the rest
-is fetched in the background into the kept file, which is byte for byte the one served.
-Segments without a size fall back to the complete file (as ``dash_start = "complete"``,
-which is unchanged: ``test_K_dash.py``); download-first still places a native FLAC or a
-fast-start M4A in the library.
+segments on another origin than the manifest) is served from its first segments on, as one
+file of known size: its audio as a native file (``delivery.native``: a FLAC, an MP3 or a
+fast-start M4A, the placeholder's tags written in), assembled while the segments arrive,
+so that the bytes served are the song's library file. Each segment's first bytes are asked
+for first (one range each, a few at once, as audio openings at the add-on - of byte ranges
+of one file, in one multi-range request); a range waits only for the segments it covers,
+and the rest is fetched in the background into the kept file, which is byte for byte the
+one served. Segments of several movie fragments, and byte ranges whose server answers no
+multi-range request, are served as before: one MP4 file of the init segment, an index of
+the segments (``sidx``) and the segments. Segments without a size fall back to the
+complete file (as ``dash_start = "complete"``: ``test_K_dash.py``); download-first still
+places a native FLAC or a fast-start M4A in the library.
 """
 
 from __future__ import annotations
@@ -27,8 +31,9 @@ import pytest
 from defusedxml import ElementTree
 
 from shijhon.delivery.dash import Dash
+from shijhon.delivery.native import PREFIX
 from shijhon.delivery.pacing import Limits
-from shijhon.delivery.playback import Track
+from shijhon.delivery.plays import Track
 from shijhon.delivery.segmented import neutral
 from tests.conftest import NavidromeFactory
 from tests.harness.dash_fixtures import FLAC as FLAC_ID
@@ -186,30 +191,20 @@ def complete(dash: Dash, timeout: float = 10) -> None:
         time.sleep(0.05)
 
 
-def test_a_dash_song_is_one_mp4_file_init_index_segments(
+def test_a_dash_song_is_its_audio_as_one_native_file(
     world: DeliveryWorld, a_and_b: tuple[FakeAddon, FakeAddon], dash: Dash
 ) -> None:
     a, _ = a_and_b
     song, _, folder = dash_song(world, "s-basic", a)
     whole = stream(world, song)
     assert whole.status_code == 200
-    assert whole.headers["content-type"] == "audio/mp4"
+    assert whole.headers["content-type"] == "audio/flac"
     assert whole.headers["accept-ranges"] == "bytes"
     assert whole.headers["content-length"] == str(len(whole.content))
     etag = whole.headers["etag"]
-    assert etag.startswith('"') and not etag.startswith("W/")
-    init, segments = expected(folder)
+    assert etag.startswith('"sf-')  # (Shijhon's own: the file in its final form)
     data = whole.content
-    assert data.startswith(init)
-    kinds = [kind for kind, _, _ in boxes(data[len(init) :])]
-    assert kinds[0] == b"sidx" and b"sidx" not in kinds[1:]  # one index: the file's
-    index = data[len(init) : len(init) + boxes(data[len(init) :])[0][2]]
-    assert data == init + index + b"".join(segments)
-    # One reference a segment: its size, its duration (the timeline's), a SAP at its start.
-    count = struct.unpack_from(">H", index, 30)[0]
-    refs = [struct.unpack_from(">III", index, 32 + 12 * n) for n in range(count)]
-    assert [r[0] for r in refs] == [len(s) for s in segments]
-    assert [r[1] for r in refs] == timeline(folder) and {r[2] for r in refs} == {0x90000000}
+    assert data == world.dash_form(song, folder)  # its tags, its seek table, its audio
     assert pcm(data) == pcm(tone(frequency_for("s-basic"), SECONDS, "flac").read_bytes())
     for header, wanted in (
         ("bytes=0-99", data[:100]),
@@ -227,10 +222,10 @@ def test_a_dash_song_is_one_mp4_file_init_index_segments(
     assert head.status_code == 200 and head.content == b""
     for name in ("content-length", "content-type", "accept-ranges", "etag"):
         assert head.headers[name] == whole.headers[name], name
-    # The manifest once; each media segment's size once (one byte), and its audio once.
+    # The manifest once; each media segment's first bytes once, and its audio once.
     assert len(a.requests("mpd")) == 1
     assert sorted(r["name"] for r in probes(a)) == segment_names(folder, FLAC_ID)
-    assert all(r["range"] == "bytes=0-0" for r in probes(a))
+    assert all(r["range"] == f"bytes=0-{PREFIX - 1}" for r in probes(a))
     assert sorted(r["name"] for r in media(a)) == segment_names(folder, FLAC_ID)
     assert {r["origin"] for r in a.requests("segment")} == {"cdn"}
 
@@ -243,8 +238,8 @@ def test_the_first_byte_does_not_wait_for_later_segments(
     names = segment_names(folder, FLAC_ID)
     slow = {name: 2.5 for name in names[2:]}  # every segment after the second is slow
     song, _, _ = dash_song(world, "s-first", a, seconds=LONG, segment_delays=slow)
-    _, segments = expected(folder)
-    later = sum(len(s) for s in segments[2:])
+    _, made = world.dash_native(song, folder)
+    later = sum(made.sizes[2:])
     started = time.monotonic()
     response = world.client().request("stream", {"id": song}, stream=True)
     try:
@@ -274,19 +269,19 @@ def test_a_range_is_answered_with_only_the_segments_it_covers(
     key = f"s-range-{where}"
     folder = dash_audio(key, LONG)
     names = segment_names(folder, FLAC_ID)
-    init, segments = expected(folder)
     fast = {names[5], names[6]} if where == "mid-file" else {names[-1]}
     slow = {name: 3.0 for name in names if name not in fast}
     song, _, _ = dash_song(world, key, a, seconds=LONG, segment_delays=slow)
-    total = len(init) + 32 + 12 * len(segments) + sum(len(s) for s in segments)
-    start = total - sum(len(s) for s in segments[5:])  # segment 5's first byte
+    data, made = world.dash_native(song, folder)
+    total = len(data)
+    start = len(made.head) + sum(made.sizes[:5])  # segment 5's first byte
     if where == "mid-file":
         header, wanted = (
-            f"bytes={start + 7}-{start + len(segments[5]) + 99}",
-            (segments[5] + segments[6][:100])[7:],
+            f"bytes={start + 7}-{start + made.sizes[5] + 99}",
+            data[start + 7 : start + made.sizes[5] + 100],
         )
     else:
-        header, wanted = "bytes=-500", segments[-1][-500:]
+        header, wanted = "bytes=-500", data[-500:]
     started = time.monotonic()
     answer = stream(world, song, {"range": header})
     assert time.monotonic() - started < 2.0
@@ -301,14 +296,14 @@ def test_ffprobe_reads_the_length_and_ffmpeg_seeks_by_the_index(
 ) -> None:
     a, _ = a_and_b
     song, _, _ = dash_song(world, "s-ffprobe", a, seconds=LONG)
-    path = tmp_path / "served.mp4"
+    path = tmp_path / "served.flac"
     path.write_bytes(stream(world, song).content)
     said = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
         capture_output=True, text=True, check=True,
     ).stdout  # fmt: skip
     assert abs(float(said) - LONG) < 0.05
-    sought = pcm(path, "-ss", "14")  # from 14 s on: six seconds, by the index
+    sought = pcm(path, "-ss", "14")  # from 14 s on: six seconds, by its seek table
     assert 5.5 * 44100 * 4 < len(sought) < 6.5 * 44100 * 4
 
 
@@ -349,8 +344,8 @@ def test_a_seek_after_a_new_link_gets_the_same_bytes_or_is_refused(
         dash._served.clear()
 
     world.server.call(forget)
-    if changed:  # the add-on's audio is another file now (the same size)
-        fake.dash_init_edit = lambda data: data.replace(b"Lavf", b"Lavg")
+    if changed:  # the add-on's audio is another file now (another tone of the same length)
+        fake.dash = dash_audio(f"s-relink-{changed}-other", SECONDS)
     time.sleep(2.5)
     seek = stream(world, song, {"range": "bytes=-500"})
     if not changed:  # planned again from the new link: the same file, the same ETag
@@ -362,30 +357,39 @@ def test_a_seek_after_a_new_link_gets_the_same_bytes_or_is_refused(
     assert fresh.status_code == 200 and fresh.headers["etag"] != etag
 
 
+@pytest.mark.parametrize("tags", [True, False], ids=["strong-etags", "no-etags"])
 def test_a_new_link_while_the_file_is_fetched_reprobes_and_keeps_its_bytes(
-    world: DeliveryWorld, a_and_b: tuple[FakeAddon, FakeAddon], dash: Dash
+    world: DeliveryWorld, a_and_b: tuple[FakeAddon, FakeAddon], dash: Dash, tags: bool
 ) -> None:
     """The link expires while the file's segments are still being fetched: a seek takes a
     new link, whose manifest offers the same representation - the segments still missing
     come from it (the old link's answer 403 now). Its sizes and validators are probed
-    afresh, while the bytes and served ETag remain the play's."""
+    afresh, while the bytes and served ETag remain the play's - when every segment has the
+    same size and strong ETag as before. Segments without a strong ETag are
+    not continued on another link: the seek is never answered with the file under its
+    ETag, and a new play at byte zero gets the song again."""
     a, _ = a_and_b
     world.services.deliverer.settings.dash_segments_at_once = 1
-    folder = dash_audio("s-relink-fill", LONG)
+    folder = dash_audio(f"s-relink-fill-{tags}", LONG)
     names = segment_names(folder, FLAC_ID)
     slow = {name: 0.6 for name in names[1:]}
     song, _, _ = dash_song(
-        world, "s-relink-fill", a, seconds=LONG, link_seconds=7, segment_delays=slow
-    )
+        world, f"s-relink-fill-{tags}", a, seconds=LONG, link_seconds=7, segment_delays=slow,
+        segment_etag=tags,
+    )  # fmt: skip
     first = stream(world, song, {"range": "bytes=0-99"})
     assert first.status_code == 206
     time.sleep(2.5)  # the pin counts the link gone; a few segments are still missing
     assert any(not s.file.complete for s in dash._served.values())
     seek = stream(world, song, {"range": "bytes=-300"})
+    if not tags:
+        assert failed(seek) or seek.headers.get("etag") != first.headers["etag"]
+        assert stream(world, song).status_code == 200
+        return
     assert seek.status_code == 206 and seek.headers["etag"] == first.headers["etag"]
     complete(dash)
-    _, segments = expected(folder)
-    assert seek.content == segments[-1][-300:]
+    data = world.dash_form(song, folder)
+    assert seek.content == data[-300:]
     assert len(a.requests("stream")) == 2 and len(a.requests("mpd")) == 2
     assert len(probes(a)) == 2 * len(names)  # each link has its own size/validator probes
     # A segment asked of the old link once the new one came is refused; its bytes come
@@ -394,18 +398,18 @@ def test_a_new_link_while_the_file_is_fetched_reprobes_and_keeps_its_bytes(
     assert {r["generation"] for r in last if not r.get("expired")} == {2}
     assert all(r.get("expired") for r in last if r["generation"] == 1)
     whole = stream(world, song)
-    assert whole.content[:100] == first.content and whole.content.endswith(segments[-1])
+    assert whole.content[:100] == first.content and whole.content == data
 
 
 @pytest.mark.parametrize(
     "layout,sets,base,kind",
     [
-        ("timeline", 1, True, "audio/mp4"),  # the segments' host as a BaseURL
-        ("duration", 1, False, "audio/mp4"),
-        ("list", 1, False, "audio/mp4"),
-        ("ranges", 1, False, "audio/mp4"),  # byte ranges of one file: their sizes known
+        ("timeline", 1, True, "audio/flac"),  # the segments' host as a BaseURL
+        ("duration", 1, False, "audio/flac"),
+        ("list", 1, False, "audio/flac"),
+        ("ranges", 1, False, "audio/flac"),  # byte ranges of one file: one request
         ("base", 1, True, "audio/flac"),  # one file: joined first
-        ("timeline", 2, False, "audio/mp4"),  # the FLAC in an AdaptationSet of its own
+        ("timeline", 2, False, "audio/flac"),  # the FLAC in an AdaptationSet of its own
     ],
     ids=["timeline-baseurl", "duration", "list", "ranges", "segmentbase", "two-sets"],
 )
@@ -420,12 +424,69 @@ def test_every_standard_layout_plays_at_once(
 ) -> None:
     a, _ = a_and_b
     key = f"s-layout-{layout}-{sets}-{base}"
-    song, _, _ = dash_song(world, key, a, layout=layout, sets=sets, dash_base=base)
+    song, _, folder = dash_song(world, key, a, layout=layout, sets=sets, dash_base=base)
     whole = stream(world, song)
     assert whole.status_code == 200 and whole.headers["content-type"] == kind
     assert pcm(whole.content) == pcm(tone(frequency_for(key), SECONDS, "flac").read_bytes())
+    if layout != "base":
+        assert whole.content == world.dash_form(song, folder)  # served at once, in final form
     if layout == "ranges":
-        assert probes(a) == []  # (the manifest's byte ranges are the sizes)
+        # The init segment and every segment's first bytes in one multi-range request.
+        assert len(probes(a)) == 1 and probes(a)[0]["range"].count(",") == 3
+
+
+def test_segments_answered_up_to_their_audio_are_served_in_final_form(
+    world: DeliveryWorld, a_and_b: tuple[FakeAddon, FakeAddon], dash: Dash
+) -> None:
+    """An add-on that decrypts a song's audio as it comes has each segment's boxes before
+    its audio: it answers a segment's first range with them alone (fewer bytes than were
+    asked for). That is all a native file needs of it before the first byte - one range a
+    segment -, and the song is served in final form."""
+    a, _ = a_and_b
+    song, _, folder = dash_song(world, "s-heads", a, segment_heads=True)
+    whole = stream(world, song)
+    assert whole.status_code == 200 and whole.headers["content-type"] == "audio/flac"
+    assert whole.content == world.dash_form(song, folder)
+    assert sorted(r["name"] for r in probes(a)) == segment_names(folder, FLAC_ID)
+
+
+@pytest.mark.parametrize("answer", ["whole", "first", "broken"])
+def test_byte_ranges_whose_server_answers_no_multi_range_request_keep_today_s_mp4(
+    world: DeliveryWorld, a_and_b: tuple[FakeAddon, FakeAddon], dash: Dash, answer: str
+) -> None:
+    """A manifest whose segments are byte ranges of one file: their first bytes are asked
+    for in one multi-range request. A server that answers it with the whole file, or with
+    the first range alone, or with parts it cannot use, keeps today's MP4 of the segments -
+    which needs no request before the first byte -, and its origin is remembered: the next
+    song from there is not asked so again."""
+    a, _ = a_and_b
+    dash._single.clear()
+    key = f"s-ranges-{answer}"
+    song, _, _ = dash_song(world, key, a, layout="ranges", multirange=answer)
+    whole = stream(world, song)
+    assert whole.status_code == 200 and whole.headers["content-type"] == "audio/mp4"
+    assert pcm(whole.content) == pcm(tone(frequency_for(key), SECONDS, "flac").read_bytes())
+    assert len(probes(a)) == 1  # (the one multi-range request, answered otherwise)
+    other, _, _ = dash_song(world, f"{key}-next", a, layout="ranges", multirange=answer)
+    a.clear()
+    assert stream(world, other).headers["content-type"] == "audio/mp4"
+    assert probes(a) == []  # (remembered for its origin)
+    dash._single.clear()
+
+
+def test_byte_ranges_of_more_samples_than_a_native_file_takes_keep_today_s_mp4(
+    world: DeliveryWorld,
+    a_and_b: tuple[FakeAddon, FakeAddon],
+    dash: Dash,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(The samples are counted as each segment's first bytes are read: past the limit no
+    more are taken, and the song is served as before.)"""
+    a, _ = a_and_b
+    monkeypatch.setattr("shijhon.delivery.native.MAX_SAMPLES", 100)
+    song, _, _ = dash_song(world, "s-ranges-cap", a, layout="ranges")
+    whole = stream(world, song)
+    assert whole.status_code == 200 and whole.headers["content-type"] == "audio/mp4"
 
 
 def test_a_full_length_manifest_over_a_short_timeline_is_a_preview(
@@ -485,8 +546,11 @@ def test_download_first_still_places_a_flac_or_a_fast_start_m4a(
     if quality == "aac":
         settings.dash_quality_from, settings.dash_quality_to = "192", "320"
     song, _, _ = dash_song(world, f"s-download-{quality}", a)
+    # A conversion is streamed as the native file arrives (an M4A has its index first).
     response = stream(world, song, maxBitRate=96, format="mp3")
     assert response.status_code == 200 and response.headers["content-type"] == "audio/mpeg"
+    assert response.headers.get("accept-ranges") == "none"  # (a fresh conversion's answer)
+    assert world.client().request("download", {"id": song}).status_code == 200
     info = world.client().ok("getSong", {"id": song})["song"]
     assert info["suffix"] == ("flac" if quality == "lossless" else "m4a")
     assert info["duration"] == SECONDS  # Navidrome reads its length: not a fragmented file
@@ -516,8 +580,8 @@ def library_file(world: DeliveryWorld, song: str) -> bytes:
 def test_a_play_keeps_its_file_when_the_song_is_saved_while_it_plays(
     world: DeliveryWorld, a_and_b: tuple[FakeAddon, FakeAddon], dash: Dash
 ) -> None:
-    """The app saves the song as MP3 while it plays at once (an offline quality):
-    download-first puts a native FLAC copied out of it in the library. The play's seeks -
+    """The app saves the song while it plays at once (a download): download-first puts
+    the native FLAC in the library. The play's seeks -
     during that and after it - get its own file's bytes, size and ETag (from the kept
     file); a new play of the song gets the library's FLAC, and so do its seeks and another
     app's."""
@@ -529,8 +593,7 @@ def test_a_play_keeps_its_file_when_the_song_is_saved_while_it_plays(
     assert first.status_code == 206
     etag, total = first.headers["etag"], first.headers["content-range"].rsplit("/", 1)[1]
     with ThreadPoolExecutor(1) as pool:
-        params = {"id": song, "format": "mp3", "maxBitRate": 96}
-        saving = pool.submit(world.client().request, "stream", params)
+        saving = pool.submit(world.client().request, "download", {"id": song})
         time.sleep(0.5)
         during = stream(world, song, {"range": "bytes=1000-1999"})
         assert not saving.done()  # (the seek came while the song was being saved)
@@ -563,9 +626,9 @@ def test_a_play_keeps_its_file_when_the_song_is_saved_while_it_plays(
 def test_once_the_play_s_link_expires_its_seeks_still_get_its_own_file(
     world: DeliveryWorld, a_and_b: tuple[FakeAddon, FakeAddon], dash: Dash
 ) -> None:
-    """The song went into the library (another file) and the play's link expired: the
-    play's seeks still get the file it played, never the library's at the same offsets; a
-    new play gets the library's."""
+    """The song went into the library (a download, tagged anew) and the play's link
+    expired: the play's seeks still get the file it played, from the file Shijhon keeps;
+    a new play gets the library's."""
     a, _ = a_and_b
     song, _, _ = dash_song(world, "s-saved-expiry", a, seconds=LONG)
     first = stream(world, song, {"range": "bytes=0-999"})
@@ -584,7 +647,6 @@ def test_once_the_play_s_link_expires_its_seeks_still_get_its_own_file(
         settings.pin_ttl_seconds = ttl
     assert seek.status_code == 206 and seek.content == kept.content
     assert seek.headers["etag"] == first.headers["etag"]
-    assert library[1000:2000] != kept.content
     assert stream(world, song).content == library  # a new play
 
 
@@ -598,7 +660,8 @@ def test_with_dash_start_complete_a_play_keeps_its_joined_file(
     assert whole.status_code == 200 and whole.headers["content-type"] == "audio/flac"
     assert world.client().request("download", {"id": song}).status_code == 200
     library = library_file(world, song)
-    assert library[100:] != whole.content[100:]  # retagged in the library: another file
+    # (The download took the file Shijhon had joined, which has the song's tags already.)
+    assert library == whole.content
     a.clear()
     seek = stream(world, song, {"range": "bytes=100-"})
     assert seek.status_code == 206 and seek.content == whole.content[100:]
@@ -652,8 +715,7 @@ def test_a_segment_that_fails_once_is_asked_again_and_a_probe_too(
         world, "s-retry", a, b, segment_faults={second: [503]}, probe_faults={second: [503]}
     )
     whole = stream(world, song)
-    init, segments = expected(folder)
-    assert whole.content.startswith(init) and whole.content.endswith(b"".join(segments))
+    assert whole.content == world.dash_form(song, folder)
     assert not b.requests("audio")
     assert [r["name"] for r in media(a)].count(second) == 2
     assert [r["name"] for r in probes(a)].count(second) == 2
@@ -697,7 +759,7 @@ def test_warm_ahead_prepares_the_next_song_whole(
     complete(dash)
     a.clear()
     second = world.client(client="warm-stream").request("stream", {"id": songs[1]})
-    assert second.status_code == 200 and second.headers["content-type"] == "audio/mp4"
+    assert second.status_code == 200 and second.headers["content-type"] == "audio/flac"
     assert a.requests("mpd") == [] and a.requests("segment") == []
 
 

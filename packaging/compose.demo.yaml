@@ -1,0 +1,108 @@
+# A throwaway first look at Shijhon: a new Navidrome with an empty library, Shijhon in front
+# of it, and the separate demo add-on (https://github.com/Jasshl/shijhon-addon-demo) with its
+# catalog chosen, so that searching and playing work at once with real, Creative Commons
+# music (docs/quick-start.md, "A first look without your music"). Nothing of it touches a
+# music folder or an installation you have.
+#
+# The demo add-on is built from its own checkout, beside this one: clone it next to the
+# shijhon folder (../shijhon-addon-demo), or name its folder in DEMO_ADDON_CONTEXT. Then:
+#
+#   DEMO_PASSWORD=<a password you choose> docker compose -p shijhon-demo -f packaging/compose.demo.yaml up -d --build
+#
+# Sign in as "admin" with that password: the dashboard is at
+# http://127.0.0.1:4534/shijhon/, and apps connect to http://127.0.0.1:4534 as a Subsonic
+# server. It listens on this machine only (DEMO_PORT names another port). To remove it
+# with everything it stored:
+#
+#   docker compose -p shijhon-demo down --volumes
+#
+# Always give "-p shijhon-demo", on both commands. The project's name is what keeps the
+# demo apart from an installation on this machine: without it, a COMPOSE_PROJECT_NAME in
+# your shell or in packaging/.env would make Compose treat the demo as that installation.
+# Its services have names of their own for the same reason. If "docker compose ls" already
+# lists a project named shijhon-demo that is not this demo, use another name in both
+# commands. For an installation you keep, use ./setup.sh instead.
+name: shijhon-demo
+
+x-hardening: &hardening
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+
+services:
+  # New volumes belong to root, and the other containers run as 10001. This gives them to
+  # that user and makes Shijhon's folder in the empty library, then ends.
+  demo-owner:
+    # Navidrome's image, for its shell and tools.
+    image: &navidrome-image docker.io/deluan/navidrome:0.64.2@sha256:38dc2727bfcfd5ede290f8ada114fc90368146f265ae4701ddddbcbe2a44ee52
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    network_mode: none
+    restart: "no"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - mkdir -p /music/_shijhon && chown 10001:10001 /data /shijhon-data /music /music/_shijhon
+    volumes:
+      - demo-navidrome-data:/data
+      - demo-shijhon-data:/shijhon-data
+      - demo-music:/music
+
+  demo-navidrome:
+    <<: *hardening
+    # Unmodified Navidrome at the version Shijhon is tested against, pinned by digest.
+    image: *navidrome-image
+    user: "10001:10001"
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      ND_LOGLEVEL: info
+      # A new Navidrome makes its first account by itself: "admin", with the password you
+      # chose. Shijhon uses the same account here, which only a throwaway setup should.
+      ND_DEVAUTOCREATEADMINPASSWORD: ${DEMO_PASSWORD:?choose a password - DEMO_PASSWORD=... docker compose -p shijhon-demo -f packaging/compose.demo.yaml up -d}
+    depends_on:
+      demo-owner: {condition: service_completed_successfully}
+    volumes:
+      - demo-navidrome-data:/data
+      - demo-music:/music:ro
+
+  demo-shijhon:
+    <<: *hardening
+    # The image of this release. SHIJHON_DEMO_IMAGE names another one, such as an image
+    # built from a development checkout (docker build -t shijhon:dev .).
+    image: ${SHIJHON_DEMO_IMAGE:-ghcr.io/jasshl/shijhon:0.11.0}
+    user: "10001:10001"
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      SHIJHON_NAVIDROME__PASSWORD: ${DEMO_PASSWORD:?choose a password}
+    depends_on:
+      demo-owner: {condition: service_completed_successfully}
+      demo-navidrome: {condition: service_started}
+      demo-addon: {condition: service_started}
+    stop_grace_period: 30s
+    ports:
+      # On this machine only: a first look needs no other device.
+      - "127.0.0.1:${DEMO_PORT:-4534}:8765"
+    volumes:
+      - ./demo:/config:ro
+      - demo-shijhon-data:/data
+      - demo-music:/music
+
+  # The demo add-on: its own service, built from its checkout (nothing is pulled). It asks
+  # the Internet Archive for what is searched and played.
+  demo-addon:
+    <<: *hardening
+    build:
+      context: ${DEMO_ADDON_CONTEXT:-../../shijhon-addon-demo}
+    image: shijhon-demo-addon:local
+    read_only: true
+    tmpfs: [/tmp]
+
+volumes:
+  demo-navidrome-data:
+  demo-shijhon-data:
+  demo-music:

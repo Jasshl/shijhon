@@ -47,8 +47,7 @@ def completion(
             catalog=replay.catalog(),
             fill={
                 "enabled": True,
-                "auto_min_songs": 50,
-                "library_pass": "off",
+                "pass_start_seconds": 3600,  # (no background check while the test runs)
                 "open_budget_seconds": 15,
             },
         ) as world:

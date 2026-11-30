@@ -161,8 +161,7 @@ def test_partial_album_opens_complete_before_and_after_fill_without_enabling_tra
         catalog=replay.catalog(),
         fill={
             "enabled": True,
-            "auto_min_songs": 50,
-            "library_pass": "off",
+            "pass_start_seconds": 3600,  # (no background check while the test runs)
             "open_budget_seconds": 15,
         },
     ) as world:
@@ -312,8 +311,8 @@ def partly_owned(navidrome_factory: NavidromeFactory, tmp: Path) -> Iterator[Par
     album, other = ids[OPENED.title], ids[planless.title]
     original = native.ok("getAlbum", {"id": album})["album"]
     companion = native.ok("getAlbum", {"id": other})["album"]
-    fill = {"enabled": True, "auto_min_songs": 50, "library_pass": "off",
-            "open_budget_seconds": 15}  # fmt: skip
+    # (No background check while the test runs.)
+    fill = {"enabled": True, "pass_start_seconds": 3600, "open_budget_seconds": 15}
     with delivery_world(nd, tmp, catalog=replay.catalog(), fill=fill) as world:
         client = world.client()
         owner = prepare_collection(nd, world.server)
@@ -495,6 +494,13 @@ def test_a_filled_album_lists_navidrome_s_counts_while_its_own_songs_are_selecte
         assert library_counts(case.client, "json") == [own, own]
         assert library_counts(case.client, "xml") == [own, own]
         assert library_counts(case.client, "jsonp") == [selected, selected]
+        # The artist's folder (selected, as the lists) counts the album as they do.
+        artist = native.ok("getAlbum", {"id": album})["album"]["artistId"]
+        children = case.client.ok("getMusicDirectory", {"id": artist})["directory"]["child"]
+        [card] = [c for c in children if c["id"] == album]
+        assert (card["songCount"], card["duration"]) == own[album]
+        as_xml = case.client.request("getMusicDirectory", {"id": artist}, fmt="xml").text
+        assert f'id="{album}"' in as_xml and f'songCount="{own[album][0]}"' in as_xml
         heads: list[bytes] = []
         reply = LibraryAnswer.reply
 

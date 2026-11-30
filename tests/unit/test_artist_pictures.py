@@ -638,6 +638,25 @@ async def test_an_upload_not_known_is_told_minutes_later_not_hours(
 async def test_an_upload_whose_record_fails_is_removed(store: Store, quick_reads: None) -> None:
     nd = FakeNavidrome()
     pictures = ArtistPictures(nd, OneArtist(), store)  # type: ignore[arg-type]
+    note = pictures._note
+
+    async def broken(*args: Any, **kwargs: Any) -> None:
+        if args[2] == "set":  # (the upload's record; its intent before it is kept)
+            raise OSError("disk full")
+        await note(*args, **kwargs)
+
+    pictures._note = broken  # type: ignore[method-assign]
+    assert await pictures.once() == 0  # (that artist failed; said, and tried again later)
+    assert nd.uploads == 1 and not nd.state["a1"].get("uploadedImage")
+    [row] = await store.fetchall("SELECT * FROM artist_pictures")
+    assert row["state"] != "set"
+
+
+async def test_an_upload_whose_intent_cannot_be_recorded_is_not_made(
+    store: Store, quick_reads: None
+) -> None:
+    nd = FakeNavidrome()
+    pictures = ArtistPictures(nd, OneArtist(), store)  # type: ignore[arg-type]
 
     async def broken(*args: Any, **kwargs: Any) -> None:
         raise OSError("disk full")
@@ -645,7 +664,7 @@ async def test_an_upload_whose_record_fails_is_removed(store: Store, quick_reads
     pictures._note = broken  # type: ignore[method-assign]
     with pytest.raises(OSError):
         await pictures.once()
-    assert nd.uploads == 1 and not nd.state["a1"].get("uploadedImage")
+    assert nd.uploads == 0 and not nd.state["a1"].get("uploadedImage")
 
 
 async def test_an_artist_failing_unexpectedly_holds_up_no_other(store: Store) -> None:

@@ -151,7 +151,7 @@ def music(
         assert (
             browser.submit(
                 "playlists",
-                {"password": ADMIN_PASSWORD, "history_user": "", "backend": "none"},
+                {"history_user": "", "backend": "none"},
                 "playlists/connection",
             ).status_code
             == 303
@@ -312,7 +312,7 @@ def test_a_request_like_a_playlist_but_livelier_uses_sound_and_publishes(
 
     first, second = model.asked("Ordered")
     candidates = {c["title"]: c for c in first["candidates"]}
-    # The model's own picks, and the library songs sound analysis added, labelled.
+    # The model's own picks, and the library songs sound analysis added, labeled.
     assert set(candidates) == {
         "Loud Window",
         "Fast Door",

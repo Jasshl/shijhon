@@ -24,10 +24,11 @@ album itself (a star, a rating, a share of its ID) fills it too. A track of the 
 owned in another album plays that owned song until the fill.
 
 The daily cap on adding (``placeholders/daily_cap.py``): what a request adds is added
-for its account. The places for every release it would add are taken in one step before
-its first write - with those of the old IDs it uses (``cleanup.OldIds``, which takes them
-all) - so a request adds all its releases or none: one that does not fit is answered
-with an error, nothing written. A plain ``stream`` commits nothing and so plays as ever.
+for its account - except the songs that complete an owned album shown complete, which count
+for nobody (``counted``). The places for every other release it would add are taken in one
+step before its first write - with those of the old IDs it uses (``cleanup.OldIds``, which
+takes them all) - so a request adds all its releases or none: one that does not fit is
+answered with an error, nothing written. A plain ``stream`` commits nothing and so plays as ever.
 
 No work where it would be wasted: removing a star or a rating from something that is not
 in the library changes nothing; jukebox commands go through only when the jukebox is on;
@@ -102,8 +103,10 @@ _PARALLEL = 4  # releases materialized at the same time for one request
 REFUSED_DOWNLOAD = "downloading a whole album or artist with catalog tracks is not supported"
 
 
-# (call, context, catalog song) -> the song served from the add-ons; None: commit first
-CatalogPlay = Callable[[RestCall, RequestContext, CatalogTrack], Awaitable[HandlerResult]]
+# (call, context, catalog song, the tags its placeholder will have - computed beside the
+# play: None when not to be had) -> the song served from the add-ons; None: commit first
+CatalogPlay = Callable[..., Awaitable[HandlerResult]]
+ComingTags = Callable[[], Awaitable[str | None]]
 # A stream's start noted for its song's key, as soon as its caller is known (before the
 # catalog is asked): how it compares with the client's other starts.
 Begin = Callable[[RestCall, RequestContext, str], Awaitable[None]]
@@ -130,9 +133,13 @@ class OwnedAlbums(Protocol):
 
     async def saved_release(self, release_ref: str) -> CatalogRelease | None: ...
 
+    async def owner(self, release_ref: str) -> str | None: ...
+
     async def matched_release(self, release: CatalogRelease) -> CatalogRelease | None: ...
 
     async def fill_album(self, album_id: str, trigger: str) -> object: ...
+
+    async def claims(self, release: CatalogRelease) -> bool: ...
 
 
 class CommitError(Exception):
@@ -291,7 +298,31 @@ class Commits:
             song = await self.owned.backed(str(track.album), cid.ref)
             if song is not None:  # owned in another album of the release
                 return Forward(rewrite(call, {"id"}, {text: song}))
-        return await self.play(call, ctx, track)
+        return await self.play(call, ctx, track, tags=self._coming(track, cid))
+
+    def _coming(self, track: CatalogTrack, cid: CatalogId) -> ComingTags | None:
+        """How the tags the song's placeholder will have are computed for a play that
+        begins before its commit (its file is served in that form from the start): from
+        the release the commit takes (the same catalog request, cached), with the function
+        the commit writes them with (``PlaceholderEngine.coming_tags``). None of them for
+        a song of another catalog, one without an album, or a release that would complete
+        an owned album (its album tags are that album's files')."""
+        album = track.album
+        catalog = None if album is None else self._catalog(album.catalog, None)
+        if album is None or catalog is None:
+            log.info(
+                "a catalog song played before its commit is served as the add-on sends it: %s",
+                "the catalog named no album for it" if album is None else "another catalog's",
+            )
+            return None
+
+        async def coming() -> str | None:
+            release = await catalog.album(album.id)
+            if self.owned is not None and await self.owned.claims(release):
+                return None
+            return await self.engine.coming_tags(release, cid.ref)
+
+        return coming
 
     async def _fill_albums(self, method: str, call: RestCall, ctx: RequestContext) -> None:
         """``_album_action`` for the methods that have one; whatever fails, the action
@@ -408,10 +439,32 @@ class Commits:
             return {current} if current in wanted and _kind(current) == "tr" else set()
         return wanted
 
+    async def counted(self, ref: CatalogRef) -> bool:
+        """Whether adding the release counts against the daily cap of the account it is
+        added for: not when its songs complete an owned album shown complete with it (owner's
+        decision 2026-11-26; the fill adds them for nobody). One small query."""
+        if self.owned is None or self._catalog(ref.catalog, None) is None:
+            return True
+        return await self.owned.owner(str(ref)) is None
+
+    async def completes_own(self, ref: CatalogRef) -> bool:
+        """Whether a release that ``counted`` counts would complete an owned album after all
+        (``Fills.claims``: the background check may not have saved that album's match yet):
+        then it is added for nobody. A catalog request (usually cached) and an owned-album
+        lookup - asked only where the account's cap refused a place for it."""
+        if self.owned is None or self.catalog is None or self._catalog(ref.catalog, None) is None:
+            return False
+        try:
+            release = await self.catalog.album(ref.id)
+        except CatalogError:
+            return False
+        return await self.owned.claims(release)
+
     async def new_releases(self, texts: Iterable[str]) -> list[str]:
-        """The releases of the catalog items ``texts`` that are not in the library: what
-        committing them would add (a look: nothing is written), in the items' order. The
-        items are looked up as many at a time as ``natives`` commits them."""
+        """The releases of the catalog items ``texts`` that are not in the library and whose
+        addition counts against the daily cap (``counted``): what committing them would add
+        (a look: nothing is written), in the items' order. The items are looked up as many
+        at a time as ``natives`` commits them."""
         ordered = sorted(set(texts))
         found: dict[int, str] = {}
         limiter = anyio.CapacityLimiter(_PARALLEL)
@@ -433,7 +486,11 @@ class Commits:
                         )
                 except CommitError:
                     return  # answered with its own error when it is committed
-                if album is not None and await self.materialized.album(album) is None:
+                if (
+                    album is not None
+                    and await self.materialized.album(album) is None
+                    and await self.counted(album)
+                ):
                     found[at] = str(album)
 
         async with anyio.create_task_group() as tg:
@@ -456,7 +513,17 @@ class Commits:
             try:
                 await taken.enter_async_context(cap.places(new))
             except MaterializeError:
-                raise _limit() from None
+                # Refused (also when another request took the room since): of the releases,
+                # those that complete an owned album of the person's after all take no place
+                # - the background check may not have saved its match -, asked only now. A
+                # release added as an album of its own is counted at its write.
+                counting = [r for r in new if not await self.completes_own(CatalogRef.parse(r))]
+                if len(counting) == len(new):
+                    raise _limit() from None
+                try:
+                    await taken.enter_async_context(cap.places(counting))
+                except MaterializeError:
+                    raise _limit() from None
             yield
 
     async def natives(
@@ -560,13 +627,20 @@ class Commits:
             found = await self.materialized.album(ref)
             if found is not None and only is None:
                 return found
-            if found is None and (cap := self.engine.daily_cap) is not None and cap.on:
+            if (
+                found is None
+                and (cap := self.engine.daily_cap) is not None
+                and cap.on
+                and await self.counted(ref)
+            ):
                 # New to the library: the account's daily cap is looked at before the
-                # catalog is asked for the release and its cover (the write asks again).
+                # catalog is asked for the release and its cover (the write asks again) -
+                # unless the release would complete the person's own album after all.
                 try:
                     await cap.check([str(ref)])
                 except MaterializeError:
-                    raise _limit() from None
+                    if not await self.completes_own(ref):
+                        raise _limit() from None
             started = time.monotonic()
             release = None
             # Owned albums are matched and filled from the installation's catalog: a

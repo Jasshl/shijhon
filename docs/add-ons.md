@@ -2,8 +2,9 @@
 
 Add-ons are small web services that supply the music outside the library. An add-on can
 supply audio, a catalog (a search, albums and artists), or both. An add-on's catalog can
-be the one apps show ([catalogs](catalogs.md#the-catalog-of-an-add-on)). Shijhon
-includes no add-ons, so what shows and plays depends on the ones you add. Several can be
+be the one apps show ([catalogs](catalogs.md#the-catalog-of-an-add-on)). For a
+first look before you have add-ons of your own, there is [the demo add-on](#the-demo-add-on).
+What shows and plays depends on the add-ons you add. Several can be
 used together, and [the plan](#the-plan) sets how they are asked. Shijhon uses existing
 add-on protocols instead of a new one: the one [Eclipse Music](https://eclipsemusic.app/docs) uses, and [BitChord](https://bitchord.kushagrasingh.in/docs)'s
 close variant of it. Shijhon is an independent project, not affiliated with or endorsed by
@@ -11,10 +12,19 @@ Eclipse Music or BitChord.
 
 ## Adding an add-on
 
+On a new installation, the Add-ons page opens with three steps: add an add-on, choose its
+catalog, and play a test song. Each is ticked once it is done, and the list goes away when
+all three are. An installation whose add-ons have already delivered audio counts the third
+step as done.
+
 On the dashboard's **Add-ons** page, you add an add-on by its URL. There you can also
-reorder, enable, disable or remove it, and fill in the settings its manifest declares. An
-enabled add-on with a catalog of its own is also searched by [playlist
-imports](playlist-imports.md#add-on-catalogs).
+reorder, enable, disable or remove it, and fill in the settings its manifest declares.
+Add-ons that supply audio and a catalog of their own are marked **Has a catalog**, and
+those with a catalog only are listed under **Catalog only**. While no catalog is chosen,
+apps show only your library, and each add-on with a catalog has a **Use its catalog**
+button, which makes its catalog the one apps show and restarts Shijhon
+([catalogs](catalogs.md#the-catalog-of-an-add-on)). An enabled add-on with a catalog of
+its own is also searched by [playlist imports](playlist-imports.md#add-on-catalogs).
 
 The separate [Shijhon Mornye extension bridge](https://github.com/Jasshl/shijhon-mornye-bridge)
 makes Mornye extensions usable as add-ons for audio, catalog data or both. It is not
@@ -61,6 +71,66 @@ settings = {}           # the add-on's own settings, if it has any: single value
 | `"loopback"` | Also Shijhon's own machine. In a container that is the container itself |
 | `"private"` | Also Shijhon's own machine and your network. In a container, an add-on on the Docker host or in another container needs this |
 
+## The demo add-on
+
+The [demo add-on](https://github.com/Jasshl/shijhon-addon-demo) is a separate add-on for
+a first look: it lets you see searching, playing and adding work before you have add-ons
+of your own. It runs as its own small service, needs no account or key, and has a catalog
+and audio. Its music is real: releases that netlabels and artists published at the
+[Internet Archive](https://archive.org/details/netlabels) under Creative Commons licenses,
+including the NonCommercial ones, which allow no commercial use. Its README says how to
+run it and which licenses it serves. Add it on the Add-ons page by its address like any
+other add-on, press **Use its catalog** on its row to show its music in apps, and
+[play a test song](#play-a-test-song) to hear one. While it is on, it asks the Internet
+Archive for what you search, open and play.
+
+It is meant for a first look. Turn it off, or remove it, once your own add-ons are in
+place: beside other add-ons it would be searched for every song they are asked for.
+
+A [disposable Compose setup](quick-start.md#a-first-look-without-your-music) runs
+Shijhon with an empty library and the demo add-on beside it.
+
+## Licenses and credits
+
+An add-on can give each album a license, the license's address and the release's page
+(`license`, `licenseUrl` and `sourceUrl` in [the protocol](reference/add-on-protocol.md)).
+**Licenses and credits**, under **More** on the Collection page and linked from such an
+add-on's row, lists the albums in the library that have a declared license: the album's
+credit, a credit for each song by another artist, the license and the release's page. A
+license there is what the add-on passed on, often an uploader's declaration; Shijhon does
+not verify it. When an album joins the library, the files Shijhon writes for it carry each
+song's credit in their tags: the copyright field, in the form Creative Commons recommends,
+the license field with the license's address, and the comment field with a one-line
+credit, which apps that show a song's comment display. A song played before its album is
+in the library has no file of its own; its artist shows in apps, and the credits page has
+the rest. Music already in your library stays when its source withdraws it, but plays no
+audio once the source is gone.
+
+## After removing an add-on
+
+Albums an add-on added to your library stay when you remove it, without audio once no
+other add-on delivers them. To take them out, use the [cleanup](how-it-works.md#the-cleanup)
+on the Cleanup page: it removes catalog releases nobody has used after the number of days
+you set, and its dry run ("Run a dry run now") lists what it would take out first. Albums
+someone used (a favorite, a rating, a play, a playlist entry and the like) stay. The
+cleanup needs the [usage export](deployment.md#the-usage-export).
+
+## Play a test song
+
+**Play a test song**, on the Add-ons page, checks the add-ons without an app. Type a
+song's title, an artist or an album. Shijhon searches the catalog in use and asks your
+add-ons for the first song it finds, through [the plan](#the-plan) and with the same
+limits as a play in an app. The page then names the add-on that sent audio, the time to
+the first byte and the audio's format, and plays the song's first seconds. The other
+results of the search can be tried with one click each. **What the add-ons did** lists the
+steps, and Diagnostics keeps the start among the latest ones.
+
+The test tells two problems apart. When the song plays here and not in your app, the
+add-ons work, and the app's server address or type is the place to look. When it doesn't
+play here, the add-ons had no audio for it; try a second song before concluding anything,
+because an add-on may lack one song. A test adds nothing to your library, and the audio
+it reads is not kept. It needs a catalog and one add-on for audio that is on.
+
 ## The plan
 
 <picture>
@@ -86,7 +156,14 @@ for you: Fastest (all in one step), Fastest three (the three quickest right now,
 rest one at a time), Main with backups (the first alone, then the rest together), One at a
 time, and Ready first. The page shows each add-on's recent speed. For the latest song
 starts, Diagnostics lists every add-on asked, when each later step joined, what each
-add-on answered and how long it took.
+add-on answered and how long it took. Opened, a start also shows what came later in its
+play: how its first answer ended, and each seek with the range the app asked for. A seek
+whose range begins where the last answer's bytes stopped is shown as a resume. Each one
+says where the answer came from (the copy Shijhon holds, the add-on's link, a new link, or
+Navidrome's library copy once the song was kept), how long its first audio took, and how
+much was sent before the answer ended, the app disconnected or the delivery failed. This
+is what Shijhon sent, not what the player decoded, and it is kept in memory for the latest
+plays only.
 
 An add-on that times out twice in a row is passed over for 30 seconds. One that said it
 doesn't have a song is not asked for that song again for a day. When another add-on's
@@ -178,23 +255,34 @@ it fails at once when its add-ons are paused. The [detailed
 rules](reference/add-on-protocol.md#downloads-and-playlist-preparation) cover the waiting
 and cached copies.
 
-## DASH links
+## DASH and HLS links
 
-An add-on's audio link can be a file or a DASH stream. HLS links do not play.
+An add-on's audio link can be a file, a DASH stream or an HLS stream.
 
-By default a DASH link plays from its first segments, served as one MP4 file. With
-`[delivery] dash_start = "complete"`, it plays once its segments are joined into a FLAC,
-M4A or MP3 file. Songs saved to the library are always such files. ffmpeg does the
-joining, and the Docker image includes it. When a stream is unsupported, or its audio
+By default a DASH link plays from its first segments. The app is sent the song's library
+file, a FLAC, MP3 or M4A file that Shijhon assembles from the segments while they arrive,
+with the song's tags already in it, so the file kept in the library is the file the app
+was sent. With `[delivery] dash_start = "complete"`, the song plays once that file is
+complete. Segments that each hold several movie fragments, and segments that are byte
+ranges of one file on a server that answers no request for several ranges at once, are
+served from their first segments as one MP4 file instead, and the library gets a FLAC,
+M4A or MP3 copied out of it. ffmpeg does that copying, and the Docker image includes it. When a stream is unsupported, or its audio
 length differs from the song's ([`length_tolerance_seconds`,
 `length_tolerance_percent`](reference/settings.md#delivery)), the next add-on is asked
 ([details](reference/add-on-protocol.md#dash-links)).
 
+An HLS link always plays once its segments are joined into a FLAC, M4A, MP3 or Opus file,
+and is then like a joined DASH song. Segments encrypted with AES-128 are decrypted.
+Protected streams (DRM), live streams and playlists in several parts (with
+discontinuities) are not played, and the next add-on is asked
+([details](reference/add-on-protocol.md#hls-links)).
+
 ## `allowDownloads`
 
 When an add-on's manifest has `"allowDownloads": 0` (or `false`, or `"0"`), Shijhon fetches
-no whole songs from it: downloads, conversions, share links and the jukebox use your other
-add-ons. Plays, and preparing the next songs in the queue, still use it.
+no whole songs from it: downloads, conversions that are fetched whole first, share links and
+the jukebox use your other add-ons. Plays, conversions streamed as the audio arrives (which
+are plays), and preparing the next songs in the queue still use it.
 
 ## When an add-on fails
 

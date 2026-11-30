@@ -33,6 +33,14 @@ log = logging.getLogger(__name__)
 # A selected view's check of library items: (kind - "song" or "album" -, IDs) -> those of
 # them the caller's selection shows.
 Shown = Callable[[str, Sequence[str]], Awaitable[frozenset[str]]]
+# Where a request's handlers keep Navidrome's answer to it (``RequestContext.kept``),
+# read once for the caller and shared: a native ``getMusicDirectory``, which album
+# completion reads to tell an album's directory from an artist's, and the artist's
+# directory additions then build on.
+KEPT_DIRECTORY = "native directory"
+# A selected view's albums listed with every original song: album IDs -> each such album
+# with its original songs (asked only for an answer that does not tell them itself).
+Originals = Callable[[Sequence[str]], Awaitable[Mapping[str, frozenset[str]]]]
 # Headers that no longer describe a body Shijhon changed.
 _CHANGED_BODY = {b"content-length", b"content-encoding", b"etag", b"last-modified"}
 MIN_COMPRESSED = 1024  # smaller answers are sent as they are
@@ -68,6 +76,10 @@ class _Reply:
     send_response: Reply
     selected_view: bool
     original_songs: Mapping[str, frozenset[str]] | None = None
+    originals: Originals | None = None
+    # Navidrome's answer as it came, when that is what this reply sends (uncompressed):
+    # a wrapper can look at it without reading the reply.
+    plain: bytes | None = None
 
     async def __call__(self, receive: Receive, send: Send) -> None:
         await self.send_response(receive, send)
@@ -79,7 +91,8 @@ class LibraryAnswer:
     selected library's answer instead (``collection/visibility.py``); ``original_songs``:
     its album list's albums listed with all of their original songs, and those songs;
     ``shown``: for a selected search, which songs or albums the caller's selection shows
-    (None: the answer is no selection's - nothing is hidden from it)."""
+    (None: the answer is no selection's - nothing is hidden from it); ``originals``: for a
+    selected artist's directory, which says no ``original_songs``, a way to ask for them."""
 
     status: int
     headers: list[tuple[bytes, bytes]]
@@ -87,6 +100,7 @@ class LibraryAnswer:
     selected_view: bool = False
     original_songs: Mapping[str, frozenset[str]] | None = None
     shown: Shown | None = field(default=None, repr=False, compare=False)
+    originals: Originals | None = field(default=None, repr=False, compare=False)
     _document: Any = field(default=None, init=False, repr=False, compare=False)
     _read: bool = field(default=False, init=False, repr=False, compare=False)
 
@@ -154,7 +168,13 @@ class LibraryAnswer:
                 sent += [(b"content-encoding", b"gzip"), (b"vary", b"Accept-Encoding")]
             await send_bytes(send, self.status, out, sent, head=head)
 
-        return _Reply(reply, self.selected_view, self.original_songs)
+        return _Reply(
+            reply,
+            self.selected_view,
+            self.original_songs,
+            self.originals,
+            self.body if document is None else None,
+        )
 
 
 def _found(document: Any, key: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
@@ -195,6 +215,7 @@ async def captured(reply: Reply) -> LibraryAnswer:
         body,
         selected_view=bool(getattr(reply, "selected_view", False)),
         original_songs=getattr(reply, "original_songs", None),
+        originals=getattr(reply, "originals", None),
     )
 
 

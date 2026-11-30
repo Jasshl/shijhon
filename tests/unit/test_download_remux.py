@@ -11,7 +11,7 @@ import pytest
 
 import shijhon.delivery.download_first as download_module
 from shijhon.delivery.download_first import DownloadFirst
-from shijhon.delivery.playback import PlaybackSettings
+from shijhon.delivery.plays import PlaybackSettings
 
 
 def remuxer(
@@ -68,7 +68,7 @@ async def test_remux_failure_does_not_include_command_or_paths(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("suffix", [".aac", ".mka", ".m4a", ".oga"])
-async def test_cancelled_remux_removes_its_copy(
+async def test_canceled_remux_removes_its_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
 ) -> None:
     fetcher, partial, name = remuxer(tmp_path, monkeypatch, suffix)
@@ -76,14 +76,14 @@ async def test_cancelled_remux_removes_its_copy(
 
     with anyio.CancelScope() as scope:
 
-        def cancelled(source: Path, out: Path) -> float:
+        def canceled(source: Path, out: Path) -> float:
             out.write_bytes(b"unfinished copy")
             copies.append(out)
             anyio.from_thread.run_sync(scope.cancel)
             return 3.0
 
-        monkeypatch.setattr(download_module, name, cancelled)
+        monkeypatch.setattr(download_module, name, canceled)
         await convert(fetcher, partial, suffix)
-        raise AssertionError("the cancelled conversion must stop")
+        raise AssertionError("the canceled conversion must stop")
     assert scope.cancelled_caught and copies
     assert all(not copy.exists() for copy in copies)

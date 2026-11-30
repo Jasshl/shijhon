@@ -133,6 +133,7 @@ from shijhon.catalog.model import (
     CatalogRelease,
     CatalogTrack,
     ReleaseKind,
+    link,
 )
 from shijhon.catalog.plugin import Adapter, Context, Problem, Words, denied
 from shijhon.delivery import pacing
@@ -170,6 +171,7 @@ LABEL = "An add-on's catalog"
 MAX_ARTWORK_BYTES = 10 * 1024 * 1024
 MAX_ADDRESS = 1000  # characters of an artwork address
 MAX_TEXT = 500  # characters of a title, a name or a credit (the rest is cut)
+MAX_LICENSE = 80  # ... of a license's short name
 # Items read of a list at most: a search's tracks, albums and artists, an artist's top
 # tracks; an album's tracks, an artist's albums.
 MAX_LISTED = 100
@@ -249,6 +251,10 @@ def _isrc(value: Any) -> str | None:
 def _count(value: Any) -> int | None:
     count = number(value)
     return int(count) if count is not None and 0 <= count <= 100_000 else None
+
+
+def _link(value: Any) -> str | None:
+    return link(text(value))
 
 
 def _mark(key: str, address: str) -> str:
@@ -490,6 +496,9 @@ def read_release(
         genres=_genres(item) if space.full else (),
         label=_words(item.get("label")) if space.full else None,
         upc=_words(item.get("upc")) if space.full else None,
+        license=((_words(item.get("license")) or "")[:MAX_LICENSE] or None) if space.full else None,
+        license_url=_link(item.get("licenseUrl")) if space.full else None,
+        source_url=_link(item.get("sourceUrl")) if space.full else None,
         artwork_template=full_artwork(key, item)
         if space.full
         else artwork_address(key, item.get("artworkURL"), item.get("cover")),
@@ -737,9 +746,12 @@ class AddonCatalog:
         kept = max(MIN_KEPT, ttl)
         # A search's whole answer (cut to the count asked for on the way out) and an artist
         # request's: asked once, whoever asks and for which part.
-        self._found = alru_cache(maxsize=ANSWERS, ttl=kept)(self._search)
-        self._page = alru_cache(maxsize=ANSWERS, ttl=kept)(self._artist_page)
-        self._release_page = alru_cache(maxsize=ANSWERS, ttl=kept)(self._releases_page)
+        # (Each shared by its callers at the most urgent one's urgency: ``pacing.shared``.)
+        self._found = pacing.shared(alru_cache(maxsize=ANSWERS, ttl=kept)(self._search))
+        self._page = pacing.shared(alru_cache(maxsize=ANSWERS, ttl=kept)(self._artist_page))
+        self._release_page = pacing.shared(
+            alru_cache(maxsize=ANSWERS, ttl=kept)(self._releases_page)
+        )
         self._artwork_host = alru_cache(maxsize=1024, ttl=300)(self._public_artwork_host)
 
     async def aclose(self) -> None:
@@ -825,9 +837,12 @@ class AddonCatalog:
         return space
 
     async def _refresh_identity(self, source: Source, *, force: bool = False) -> None:
+        # Background work - and, for a radio's request, leaving half the burst as it does.
+        asking = pacing.current()
+        urgency = pacing.Urgency(pacing.WARM, yields=asking is not None and asking.yields)
         try:
             self._not_asked(source)
-            with pacing.urgent(pacing.WARM), anyio.fail_after(min(self.timeout, 2)):
+            with pacing.urgent(urgency), anyio.fail_after(min(self.timeout, 2)):
                 await source.addon.refresh_manifest(300, force=force)
         except (AddonError, CatalogError, TimeoutError):
             # Refresh failure keeps the known declaration and ordinary request behavior.
@@ -843,6 +858,17 @@ class AddonCatalog:
     async def validate_identity(self) -> None:
         if self.identity:
             await self._current()
+
+    async def requests_at_once(self) -> int | None:
+        """How many requests the add-on takes at once without waiting: its request limit's
+        burst (``pacing``: its own limits, else the installation's). None: no add-on to
+        ask, or no limit known."""
+        try:
+            source = await self._source()
+        except CatalogError:
+            return None
+        pace = source.pace
+        return pace.burst if pace is not None else None
 
     def _space(self, service: str) -> Space:
         """Whose items the add-on's answers hold now. When it is another service than

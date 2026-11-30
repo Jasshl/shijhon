@@ -330,7 +330,7 @@ def test_a_backing_whose_owned_file_is_missing_falls_back_to_the_add_ons(cross: 
     world.nd.scan(targets=[single.relative_folder])
     forget_presence(world)  # as after a while: checked again
     played = world.client().request("stream", {"id": placeholder})
-    assert played.content == audio.read_bytes()  # from the add-on
+    assert played.content == world.final_form(placeholder, audio)  # from the add-on
     # Navidrome keeps the missing song (it may come back: a disk away): so does the backing.
     assert world.server.call(backing) is not None
 
@@ -368,8 +368,10 @@ def test_a_file_in_the_placeholder_folder_is_never_an_owned_recording(cross: Cro
     audio = world.audio("l-encore", seconds=6)
     cross.addon.add(FakeTrack(isrc=track.isrc, audio=audio))
     try:
-        answer = world.client().request("stream", {"id": f"sh.tr.test.{track.ref.id}"})
-        assert answer.content == audio.read_bytes()  # the add-on's audio, not that file
+        song = f"sh.tr.test.{track.ref.id}"
+        answer = world.client().request("stream", {"id": song})
+        # (The add-on's audio, not that file - in the form its library file will have.)
+        assert answer.content == world.catalog_play(answer, song, audio)
     finally:
         shutil.rmtree(world.nd.music / unrecorded.relative_folder)
         world.nd.scan(targets=[unrecorded.relative_folder])

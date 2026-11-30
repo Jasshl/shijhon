@@ -5,10 +5,24 @@
 <p class="legal">Shijhon <code>{{ version }}</code> · {{ copyright }} · {{ license }} · <a href="{{ source_url }}" rel="noreferrer">Source</a></p>
 {% endmacro %}
 
+{# A number's or a choice's control (row: as for ``setting``), also the second of a pair. #}
+{% macro control(row, owner, described) %}
+{% if row.kind == "select" %}
+<select{{ owner }} id="{{ row.id }}" name="{{ row.name }}"{% if described %} aria-describedby="{{ described|join(' ') }}"{% endif %}{% if row.problem %} aria-invalid="true"{% endif %}>
+{% for value, label in row.options %}
+      <option value="{{ value }}"{% if value == row.chosen %} selected{% endif %}>{{ label }}</option>
+{% endfor %}
+    </select>
+{%- else %}
+{% if row.unit %}<span class="unit-field">{% endif %}<input{{ owner }} id="{{ row.id }}" name="{{ row.name }}" type="text" inputmode="{{ 'numeric' if row.kind == 'whole' else 'decimal' }}" autocomplete="off" spellcheck="false" value="{{ row.text }}"{% if described %} aria-describedby="{{ described|join(' ') }}"{% endif %}{% if row.problem %} aria-invalid="true"{% endif %}>{% if row.unit %}<span class="unit" aria-hidden="true">{{ row.unit }}</span></span>{% endif %}
+{%- endif %}
+{% endmacro %}
+
 {# One setting row. row: id, name, kind (decimal | whole | text |
    path | numbers | names | select | switch | secret | mapping | locked), label, help, unit, spoken, default,
    problem, modified, restart, saved; per kind: text, options/chosen, checked, state/clear_label;
-   a select's pair (another select's row, shown after the word joiner: a range's two ends);
+   a number's or a select's pair (another such row, shown after the word joiner: a range's
+   two ends, two limits of one check, a count and the time it is counted within);
    locked (set by the environment): text (its value), locked (the variable), hidden (a value
    saved here that it hides). A switch sends a hidden "false" first, so a checkbox left off
    is told apart from a missing one. form: the id of the form its controls belong to, when
@@ -54,31 +68,20 @@
 {% if row.hidden %}
     <label class="small"><input type="checkbox" name="{{ row.name }}-clear" value="true"{{ owner }}> Remove the saved value</label>
 {% endif %}
-{% elif row.kind in ("decimal", "whole") and row.unit %}
-    <span class="unit-field"><input{{ owner }} id="{{ row.id }}" name="{{ row.name }}" type="text" inputmode="{{ 'numeric' if row.kind == 'whole' else 'decimal' }}" autocomplete="off" spellcheck="false" value="{{ row.text }}"{% if described %} aria-describedby="{{ described|join(' ') }}"{% endif %}{% if row.problem %} aria-invalid="true"{% endif %}><span class="unit" aria-hidden="true">{{ row.unit }}</span></span>
-{% elif row.kind in ("decimal", "whole") %}
-    <input{{ owner }} id="{{ row.id }}" name="{{ row.name }}" type="text" inputmode="{{ 'numeric' if row.kind == 'whole' else 'decimal' }}" autocomplete="off" spellcheck="false" value="{{ row.text }}"{% if described %} aria-describedby="{{ described|join(' ') }}"{% endif %}{% if row.problem %} aria-invalid="true"{% endif %}>
-{% elif row.kind in ("text", "path", "numbers", "names") %}
-    <input{{ owner }}{% if row.short %} class="input-short" autocapitalize="none"{% endif %}{% if row.max_length is defined and row.max_length %} maxlength="{{ row.max_length }}"{% endif %} id="{{ row.id }}" name="{{ row.name }}" type="text" autocomplete="off" spellcheck="false" value="{{ row.text }}"{% if described %} aria-describedby="{{ described|join(' ') }}"{% endif %}{% if row.problem %} aria-invalid="true"{% endif %}>
-{% elif row.kind == "select" %}
+{% elif row.kind in ("decimal", "whole", "select") %}
 {% if pair %}
     <div class="control-pair">
 {% endif %}
-    <select{{ owner }} id="{{ row.id }}" name="{{ row.name }}"{% if described %} aria-describedby="{{ described|join(' ') }}"{% endif %}{% if row.problem %} aria-invalid="true"{% endif %}>
-{% for value, label in row.options %}
-      <option value="{{ value }}"{% if value == row.chosen %} selected{% endif %}>{{ label }}</option>
-{% endfor %}
-    </select>
+    {{ control(row, owner, described) }}
 {% if pair %}
+{% set pair_spoken = pair.label|spoken_unit(pair.spoken) %}
     <span aria-hidden="true">{{ row.joiner }}</span>
-    <label class="visually-hidden" for="{{ pair.id }}">{{ pair.label }}</label>
-    <select{{ owner }} id="{{ pair.id }}" name="{{ pair.name }}"{% if described %} aria-describedby="{{ described|join(' ') }}"{% endif %}{% if pair.problem %} aria-invalid="true"{% endif %}>
-{% for value, label in pair.options %}
-      <option value="{{ value }}"{% if value == pair.chosen %} selected{% endif %}>{{ label }}</option>
-{% endfor %}
-    </select>
+    <label class="visually-hidden" for="{{ pair.id }}">{{ pair.label }}{% if pair_spoken %} ({{ pair_spoken }}){% endif %}</label>
+    {{ control(pair, owner, described + ([pair.id ~ "-error"] if pair.problem else [])) }}
     </div>
 {% endif %}
+{% elif row.kind in ("text", "path", "numbers", "names") %}
+    <input{{ owner }}{% if row.short %} class="input-short" autocapitalize="none"{% endif %}{% if row.max_length is defined and row.max_length %} maxlength="{{ row.max_length }}"{% endif %} id="{{ row.id }}" name="{{ row.name }}" type="text" autocomplete="off" spellcheck="false" value="{{ row.text }}"{% if described %} aria-describedby="{{ described|join(' ') }}"{% endif %}{% if row.problem %} aria-invalid="true"{% endif %}>
 {% elif row.kind == "switch" %}
     <input{{ owner }} type="hidden" name="{{ row.name }}" value="false">
     <input{{ owner }} id="{{ row.id }}" name="{{ row.name }}" type="checkbox" value="true"{% if row.checked %} checked{% endif %}{% if described %} aria-describedby="{{ described|join(' ') }}"{% endif %}>
@@ -120,10 +123,23 @@
 
 {# The summary of a page's "Advanced settings" (sections.Fold): how many of them are not
    at their default, and what is inside (its groups' titles; first: titles of groups shown
-   in it outside fold.groups, the Catalog page's wait). #}
+   in it outside fold.groups, the Catalog page's wait; last: "Rarely changed"). #}
 {% macro more_summary(fold, first=()) %}
-{% set titles = first|list + fold.groups|map(attribute="0.title")|list %}
+{% set titles = first|list + fold.groups|map(attribute="0.title")|list + (["Rarely changed"] if fold.rare else []) %}
 <summary><span class="more-title">Advanced settings</span>{% if fold.changed %}<span class="more-changed">{{ fold.changed|count }} changed</span>{% endif %}{% if titles|length > 1 %}<span class="more-contents">{{ titles|join(" · ") }}</span>{% endif %}</summary>
+{% endmacro %}
+
+{# The deeper level inside "Advanced settings" (sections.Fold.rare): the settings virtually
+   nobody changes, collapsed again, with what is inside said on its closed bar. #}
+{% macro rare_settings(fold) %}
+{% if fold.rare %}
+  <details class="more-settings more-rare" data-animate{% if fold.rare_open %} open{% endif %}>
+    <summary><span class="more-title">Rarely changed</span>{% if fold.rare_changed %}<span class="more-changed">{{ fold.rare_changed|count }} changed</span>{% endif %}<span class="more-contents">{{ fold.rare|map(attribute="0.title")|join(" · ") }}</span></summary>
+{% for group, rows in fold.rare %}
+{{ settings_group(group, rows) }}
+{% endfor %}
+  </details>
+{% endif %}
 {% endmacro %}
 
 {# The error summary after a failed save: (field id, label, rule) per setting. #}

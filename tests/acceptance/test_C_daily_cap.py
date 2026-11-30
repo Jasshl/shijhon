@@ -3,7 +3,8 @@ an account that is not an administrator adds releases up to the cap; at it, ever
 that would add one is answered with a Subsonic error (JSON and XML) and writes nothing,
 while catalog views, music in the library and plain streams go on as ever. Administrators
 and the installation's own work are not counted, and requests at the same time never pass
-the cap.
+the cap. A person's own use that completes an album they own part of is not counted
+either (owner's decision 2026-11-26).
 
 The catalog is invented: small releases served by ID, audio from a fake add-on.
 """
@@ -12,8 +13,9 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from typing import Any
 from xml.etree import ElementTree
 
@@ -23,10 +25,12 @@ import pytest
 from shijhon.catalog.base import CatalogError, SearchResults
 from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack, ReleaseKind
 from shijhon.placeholders.daily_cap import MESSAGE, DailyLimitReached, adding_for
+from shijhon.playlists.model import Track as PlaylistTrack
 from tests.acceptance.test_C_interception import CLIENT_INFO
 from tests.conftest import NavidromeFactory
 from tests.harness.delivery import DeliveryWorld, delivery_world
 from tests.harness.fake_addon import FakeTrack
+from tests.harness.library import Album, Track, write_album
 from tests.harness.replay import Replay
 from tests.harness.subsonic import SubsonicClient
 
@@ -323,9 +327,12 @@ def test_every_request_that_adds_a_release_is_refused_at_the_cap(
             assert failed is not None and failed.attrib["message"] == MESSAGE, label
     assert nothing_of(world, 5), label
     assert len(additions(world)) == 2, label
-    # Refused before the catalog is asked for the release or its cover.
+    # Refused before the catalog is asked for the release or its cover - except that a
+    # stream that may be converted as it arrives first reads its first bytes as a plain
+    # play does, in the form the song's library file will have: its album's tags.
     assert replay.artwork_requests == covers, label
-    assert "album cap5" not in replay.log[asked:], label
+    if method != "stream":
+        assert "album cap5" not in replay.log[asked:], label
 
 
 def test_a_playlist_entry_and_a_transcode_decision_are_refused_at_the_cap(
@@ -604,3 +611,284 @@ def test_an_administrator_demoted_while_the_catalog_answers_is_counted(
         SLOW.clear()
         cap.role_seconds = seconds
         client.close()
+
+
+# --- an owned album completed by a person's own use ---------------------------------------
+
+OWNED_NUMBER = 41  # the release that completes the owned album (its first song is owned)
+
+
+@pytest.fixture
+def completing(
+    navidrome_factory: NavidromeFactory, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[DeliveryWorld, str]]:
+    """A library with the first song of "Capped Letters 41" as an album of its own, shown
+    complete with that release, and a cap of one release a day for lena, who has used it
+    up already: (the world, the owned album's ID)."""
+    nd = navidrome_factory()
+    whole = release(OWNED_NUMBER)
+    first = whole.tracks[0]
+    write_album(
+        nd.music,
+        Album(
+            whole.artist,
+            whole.title,
+            (Track(first.title, 1, isrc=first.isrc),),
+            recording_date="2021",
+        ),
+    )
+    nd.scan(full=True)
+    releases = {f"cap{n}": release(n) for n in (OWNED_NUMBER, 42)}
+    songs = {t.ref.id: t for r in releases.values() for t in r.tracks}
+    catalog = Replay().catalog()
+
+    async def by_album(ident: str) -> CatalogRelease:
+        if ident not in releases:
+            raise CatalogError("not_found", "no such album")
+        return releases[ident]
+
+    async def by_song(ident: str) -> CatalogTrack:
+        if ident not in songs:
+            raise CatalogError("not_found", "no such song")
+        return songs[ident]
+
+    async def search(term: str, limit: int = 20) -> SearchResults:
+        found = tuple(r for r in releases.values() if r.title.lower() in term.lower())
+        return SearchResults(albums=found)
+
+    async def by_isrc(isrc: str) -> tuple[CatalogTrack, ...]:
+        return tuple(t for t in songs.values() if t.isrc == isrc)
+
+    catalog.album, catalog.song, catalog.search = by_album, by_song, search  # type: ignore[method-assign]
+    catalog.songs_by_isrc = by_isrc  # type: ignore[method-assign]
+    with delivery_world(
+        nd,
+        tmp_path_factory.mktemp("daily-cap-completing"),
+        catalog=catalog,
+        catalog_settings={"user_releases_per_day": 1},
+        fill={"enabled": True, "pass_start_seconds": 3600},  # (no background check)
+        warm_ahead_depth=0,
+    ) as w:
+        w.users = {"lena": nd.create_user(*LENA)}  # type: ignore[attr-defined]
+        addon = w.addon("Source")
+        w.add_source(addon)
+        audio = w.audio("completing-audio")
+        for track in songs.values():
+            assert track.isrc
+            addon.add(FakeTrack(isrc=track.isrc, audio=audio))
+        listed = nd.client().ok("search3", {"query": whole.title, "songCount": 0})
+        [owned] = [a["id"] for a in listed["searchResult3"]["album"] if a["name"] == whole.title]
+        fills = w.services.fills
+        assert fills is not None
+        shown = call(w, lambda: fills.fill(str(owned)))  # matched: shown complete, nothing added
+        assert shown is not None and shown.outcome == "deferred"
+
+        async def used_up() -> None:
+            await w.services.store.execute(
+                "INSERT INTO release_additions (user_id, release_ref, added_at) VALUES (?, ?, ?)",
+                [user_id(w, "lena"), "demo:earlier", time.time() - 3600],
+            )
+
+        call(w, used_up)
+        yield w, str(owned)
+
+
+def test_a_persons_own_use_that_completes_their_album_is_not_counted(
+    completing: tuple[DeliveryWorld, str],
+) -> None:
+    """lena is at her limit. Starring a missing song of an album she owns part of adds the
+    album's missing songs, for nobody: nothing is counted, and the request is not refused.
+    A catalog album of its own is still refused. The completion taken out again and added
+    back by a use of one of its old song IDs is not counted either."""
+    world, owned = completing
+    lena = SubsonicClient(world.server.base_url, *LENA)
+    native = world.nd.client()
+    engine, fills = world.services.engine, world.services.fills
+    assert fills is not None
+    completing_ref = ref(OWNED_NUMBER)
+    try:
+        lena.ok("star", {"id": song(OWNED_NUMBER, 2)})
+        assert len(native.ok("getAlbum", {"id": owned})["album"]["song"]) == 2
+        row = call(
+            world,
+            lambda: world.services.store.fetchone(
+                "SELECT owned_album_id FROM releases WHERE ref = ?", [completing_ref]
+            ),
+        )
+        assert row is not None and row["owned_album_id"] == owned
+        assert additions(world) == [("lena", "demo:earlier")]
+        # A catalog album of its own still counts: at the limit, it is refused.
+        assert refusal(lena.request("star", {"id": song(42)})) == {"code": 0, "message": MESSAGE}
+        assert additions(world) == [("lena", "demo:earlier")]
+        # Taken out again (as the cleanup takes out a completion nobody uses) ...
+        [added] = [
+            s["id"]
+            for s in native.ok("getAlbum", {"id": owned})["album"]["song"]
+            if s["track"] == 2
+        ]
+        lena.ok("unstar", {"id": added})
+
+        async def taken_out() -> int:
+            also = await fills.taken_out(owned, completing_ref)
+            assert also is not None
+            return (await engine.remove_release(completing_ref, also=also)).removed
+
+        assert call(world, taken_out) == 1
+        assert engine.removed_release(added) == completing_ref
+        # ... and added back by lena's use of its old song ID: the same song, not counted.
+        lena.ok("scrobble", {"id": added, "submission": "false"})
+        assert engine.removed_release(added) is None
+        assert native.ok("getSong", {"id": added})["song"]["albumId"] == owned
+        assert additions(world) == [("lena", "demo:earlier")]
+    finally:
+        lena.close()
+
+
+def test_a_persons_own_completion_is_not_refused_before_its_album_is_matched(
+    completing: tuple[DeliveryWorld, str],
+) -> None:
+    """lena is at her limit, and the album she owns part of has no saved match yet (the
+    background check has not reached it): her use of a missing song is classified before
+    the cap is asked - it completes her own album - so it is neither refused nor counted,
+    whatever came first. A playlist entry the same way; a catalog album of its own is
+    still refused."""
+    world, owned = completing
+    lena = SubsonicClient(world.server.base_url, *LENA)
+    native = world.nd.client()
+
+    async def unmatched() -> None:
+        await world.services.store.execute("DELETE FROM album_matches WHERE album_id = ?", [owned])
+
+    try:
+        call(world, unmatched)
+        answer = lena.request(
+            "createPlaylist", {"name": "lena's own", "songId": song(OWNED_NUMBER, 2)}
+        )
+        assert answer.json()["subsonic-response"]["status"] == "ok", answer.text[:300]
+        assert len(native.ok("getAlbum", {"id": owned})["album"]["song"]) == 2
+        assert additions(world) == [("lena", "demo:earlier")]
+        assert refusal(lena.request("star", {"id": song(42)})) == {"code": 0, "message": MESSAGE}
+        assert additions(world) == [("lena", "demo:earlier")]
+    finally:
+        lena.close()
+
+
+@contextmanager
+def another_request_first(world: DeliveryWorld, wanted: str) -> Iterator[list[Any]]:
+    """Another request of the same account takes a place for ``wanted`` (a release of its
+    own) just before the first place this block asks for is taken - after any look found
+    room: the block's reservation sees the cap as that request left it. Its place is given
+    back at the end."""
+    cap = world.services.daily_cap
+    assert cap is not None
+    original = cap.places
+    taken: list[Any] = []
+
+    @asynccontextmanager
+    async def places(refs: Any, *, partial: bool = False) -> AsyncIterator[Any]:
+        if not taken:
+            taken.append(await cap.reserve_all([wanted]))
+        async with original(refs, partial=partial) as got:
+            yield got
+
+    cap.places = places  # type: ignore[method-assign]
+    try:
+        yield taken
+    finally:
+        del cap.places
+
+        async def give_back() -> None:
+            for batch in taken:
+                cap.give_back(batch)
+
+        call(world, give_back)
+
+
+def unmatched_with_room(world: DeliveryWorld, owned: str, limit: int = 1) -> None:
+    """The owned album without a saved match, and lena with ``limit`` places left."""
+    cap = world.services.daily_cap
+    assert cap is not None
+    cap.limit = limit
+
+    async def clear() -> None:
+        await world.services.store.execute("DELETE FROM album_matches WHERE album_id = ?", [owned])
+        await world.services.store.execute("DELETE FROM release_additions")
+
+    call(world, clear)
+
+
+def test_a_persons_own_completion_goes_on_when_another_request_takes_the_last_place(
+    completing: tuple[DeliveryWorld, str],
+) -> None:
+    """lena has one place left; the album she owns part of has no saved match yet. Another
+    request of hers takes that place as her use of a missing song asks for one: the
+    refusal itself has the release classified - it completes her own album -, so her use
+    goes on and counts nothing."""
+    world, owned = completing
+    unmatched_with_room(world, owned)
+    lena = SubsonicClient(world.server.base_url, *LENA)
+    native = world.nd.client()
+    try:
+        with another_request_first(world, ref(42)) as taken:
+            lena.ok("star", {"id": song(OWNED_NUMBER, 2)})
+            assert taken  # (the other request did take the place first)
+        assert len(native.ok("getAlbum", {"id": owned})["album"]["song"]) == 2
+        assert additions(world) == []
+    finally:
+        lena.close()
+
+
+def test_a_persons_own_completion_first_leaves_the_place_to_the_next_request(
+    completing: tuple[DeliveryWorld, str],
+) -> None:
+    """The other order: lena's use of a missing song of her own album comes first, while
+    she has one place left - it is added for nobody -, then a catalog album of its own:
+    that one takes the place and is counted."""
+    world, owned = completing
+    unmatched_with_room(world, owned)
+    lena = SubsonicClient(world.server.base_url, *LENA)
+    native = world.nd.client()
+    try:
+        lena.ok("star", {"id": song(OWNED_NUMBER, 2)})
+        assert len(native.ok("getAlbum", {"id": owned})["album"]["song"]) == 2
+        assert additions(world) == []
+        lena.ok("star", {"id": song(42)})
+        assert additions(world) == [("lena", ref(42))]
+    finally:
+        lena.close()
+
+
+def test_a_playlist_s_own_completion_leaves_no_song_out_when_the_room_shrinks(
+    completing: tuple[DeliveryWorld, str],
+) -> None:
+    """A playlist with a missing song of lena's own album and a song of a catalog album of
+    its own, published while she has two places left; another request takes one of them
+    as the publication takes its places. Its own completion takes none - asked before any
+    song is left out -, so both songs stay and the catalog album has the place left."""
+    world, owned = completing
+    unmatched_with_room(world, owned, limit=2)
+    playlists, cap = world.services.playlists, world.services.daily_cap
+    assert playlists is not None and cap is not None
+    lena = user_id(world, "lena")
+    tracks = (release(OWNED_NUMBER).tracks[1], release(42).tracks[0])
+    selected = [
+        PlaylistTrack(
+            id=f"sh.tr.demo.{t.ref.id}", artist=t.artist, title=t.title, release=str(t.album)
+        )
+        for t in tracks
+    ]
+    catalog_ids = {s.id for s in selected}
+    leave_out: dict[str, str] = {}
+
+    async def take() -> tuple[Any, int]:
+        with adding_for(lena):
+            async with AsyncExitStack() as taken:
+                beyond = await playlists._take_places(
+                    taken, selected, catalog_ids, leave_out, False
+                )
+                return beyond, cap._held[lena]
+
+    with another_request_first(world, "demo:elsewhere"):
+        beyond, held = call(world, take)
+    assert beyond is None and leave_out == {} and catalog_ids == {s.id for s in selected}
+    assert held == 2  # the other request's place and the catalog album's

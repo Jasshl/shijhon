@@ -14,7 +14,7 @@
 #
 # For the usage export, name your Navidrome's data in .env, as a folder
 # (EXISTING_NAVIDROME_DATA) or a Docker volume (EXISTING_NAVIDROME_VOLUME), and add
-# COMPOSE_PROFILES=usage-export.
+# COMPOSE_PROFILES=usage-export. The backup job (COMPOSE_PROFILES=backup) reads it too.
 services:
   navidrome:
     profiles: [bundled-navidrome]  # never started: yours is used
@@ -25,6 +25,7 @@ services:
     volumes: !override
       - ${SHIJHON_DATA:-shijhon-data}:/shijhon-data
       - ${USAGE_EXPORT_DATA:-usage-export}:/usage
+      - ${BACKUP_DATA:-backups}:/backups
 
   shijhon:
     depends_on: !override
@@ -38,6 +39,16 @@ services:
       - ${EXISTING_NAVIDROME_DATA:-existing-navidrome-data}:/navidrome-data:ro
       - ${USAGE_EXPORT_DATA:-usage-export}:/usage
 
+  backup:
+    depends_on: !override
+      data-owner: {condition: service_completed_successfully}
+    volumes: !override
+      - ./config:/config:ro
+      - ${SHIJHON_DATA:-shijhon-data}:/data:ro
+      - ${EXISTING_NAVIDROME_DATA:-existing-navidrome-data}:/navidrome-data:ro
+      - ${MUSIC_DIR:?set MUSIC_DIR}/_shijhon:/music/_shijhon:ro
+      - ${BACKUP_DATA:-backups}:/backups
+
 networks:
   default:
     name: ${COMPOSE_PROJECT_NAME:-shijhon}-navidrome
@@ -45,8 +56,8 @@ networks:
     ipam: !reset {}
 
 volumes:
-  # Your Navidrome's Docker volume, read by the usage export alone (read-only), when
-  # EXISTING_NAVIDROME_VOLUME names it.
+  # Your Navidrome's Docker volume, read by the usage export and the backup job alone
+  # (read-only), when EXISTING_NAVIDROME_VOLUME names it.
   existing-navidrome-data:
     external: true
     name: ${EXISTING_NAVIDROME_VOLUME:-set-EXISTING_NAVIDROME_VOLUME-or-EXISTING_NAVIDROME_DATA}

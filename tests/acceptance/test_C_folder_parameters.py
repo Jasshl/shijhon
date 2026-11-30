@@ -53,7 +53,7 @@ def test_a_placeholder_plays_from_the_add_ons_whatever_the_folder(
     client = world.client(auth=auth)
     asked = len(addon.requests())
     played = client.request("stream", {"id": song, "musicFolderId": folder})
-    assert played.status_code == 200 and played.content == audio.read_bytes()
+    assert played.status_code == 200 and played.content == world.final_form(song, audio)
     assert len(addon.requests()) > asked  # its audio, from the add-ons
     assert state(world, song) == "placeholder"  # (a plain stream writes nothing)
     downloaded = client.request("download", {"id": song, "musicFolderId": folder})

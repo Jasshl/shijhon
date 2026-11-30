@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block main %}
+<div class="page-head">
+  <h1>Find a setting</h1>
+  <p class="page-summary">Every setting the Server pages can change, found by its name, its description or its key in the configuration file.</p>
+</div>
+<form class="find-page" method="get" action="{{ prefix }}/settings/find" role="search" aria-label="Settings">
+  <label class="visually-hidden" for="find-page-field">Find a setting</label>
+  <input id="find-page-field" name="q" type="search" value="{{ query }}" placeholder="Find a setting" autocomplete="off" spellcheck="false" maxlength="200">
+  <button>Find</button>
+</form>
+{% if query.strip() %}
+<p class="find-count" role="status">{% if found %}{{ found|length }} setting{{ "s" if found|length != 1 }} found{% else %}No setting matches “{{ query }}”. Try fewer or other words.{% endif %}</p>
+{% if found %}
+<ol class="find-results">
+{% for place, url in found %}
+  <li><a href="{{ url }}">{{ place.label }}</a><span class="find-where">{{ place.where }}</span>{% if place.help %}<span class="find-help">{{ place.help }}</span>{% endif %}<code class="find-key">{{ place.key }}</code></li>
+{% endfor %}
+</ol>
+{% endif %}
+{% endif %}
+{% endblock %}

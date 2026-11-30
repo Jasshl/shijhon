@@ -6,6 +6,7 @@ endpoint that returns catalog entries - search3, getAlbum, getSong, getArtist (c
 artists and library artists' pages with additions) - each catalog entry must have the
 keys Navidrome 0.64.2 always emits for its type and every key its own entries of that type
 have in the same answer, with the same JSON types; every artist reference has an ID.
+The folder methods' entries (search2, directories): ``test_J_folders.py``.
 Lists (getAlbumList2, getRandomSongs, getStarred2) carry no catalog entries: Navidrome
 answers them alone - but for the newest albums of an account that follows artists, whose
 new releases are the artist page's entries checked here (``test_G_new_releases.py``).
@@ -492,7 +493,9 @@ def test_music_directories_of_catalog_items(world: DeliveryWorld, client: Subson
     artist_id = navidrome.ok("search3", {"query": TERM, "albumCount": 0})["searchResult3"]
     own_artist = client.ok("getMusicDirectory", {"id": artist_id["artist"][0]["id"]})
     artist = client.ok("getMusicDirectory", {"id": f"sh.ar.demo.{item('artist-band')}"})
-    own_albums, albums = own_artist["directory"]["child"], artist["directory"]["child"]
+    # (The library artist's directory holds its catalog releases too: test_J_folders.py.)
+    own_albums = [c for c in own_artist["directory"]["child"] if not catalog_entry(c)]
+    albums = artist["directory"]["child"]
     assert albums and all(a["isDir"] for a in albums)
     assert check("song", [*own_albums, *albums])[1] == len(albums)
     assert set(artist["directory"]) == set(own_artist["directory"]) - EXCEPTIONS

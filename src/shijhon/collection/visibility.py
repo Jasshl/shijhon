@@ -26,6 +26,7 @@ from shijhon.collection.query_index import (
     SetupRequired,
     SourcePage,
     digest,
+    patience,
 )
 from shijhon.proxy.app import ProxyApp, RequestContext
 from shijhon.proxy.auth import Caller, CredentialChecker, Refusal
@@ -230,6 +231,8 @@ class Visibility:
         # nothing is known against it). A library without a snapshot then answers that it
         # is being prepared, or that reason - never to sign in.
         self.source_problem: Callable[[], str] | None = None
+        # The dashboard's path at the public address, for an answer that says to sign in.
+        self.dashboard = "/shijhon"
 
     def attach(self, proxy: ProxyApp) -> None:
         """Call after existing catalog/audio handlers have been installed."""
@@ -237,14 +240,16 @@ class Visibility:
         proxy.final_library_answer = self.final_answer
 
     def whole_albums(self, call: RestCall, mode: Selection | None = None) -> bool:
-        """``[fill] complete_lists``: the ID3 library lists' JSON and XML GET count an album
-        listed with all of its original songs as Navidrome does, the songs Shijhon added
-        to it (a fill's placeholders) included; HEAD and JSONP keep the selected counts,
-        and an account that gets real audio only its own."""
+        """``[fill] complete_lists``: the library lists' JSON and XML GET (the ID3 ones and
+        their folder twins) count an album listed with all of its original songs as
+        Navidrome does, the songs Shijhon added to it (a fill's placeholders) included;
+        HEAD and JSONP keep the selected counts, and an account that gets real audio only
+        its own."""
         return (
             self.complete_albums
             and mode != REAL_AUDIO
-            and call.name in ("getAlbumList2", "search3")
+            and call.name
+            in ("getAlbumList", "getAlbumList2", "search2", "search3", "getMusicDirectory")
             and call.fmt != "jsonp"
             and call.http_method != "HEAD"
         )
@@ -374,35 +379,37 @@ class Visibility:
             # An account that gets real audio only: its own selection, also of the
             # album, artist and folder pages.
             mode: Selection | None = REAL_AUDIO if real else None
+            # One deadline for its list and its reads (a real-audio account's patience).
+            with patience(self._patience(mode)):
 
-            async def validate() -> None:
-                current = await self.access.verify(
-                    principal.username, expected_user_id=principal.user_id
-                )
-                if frozenset(str(i) for i in current.library_ids) != frozenset(
-                    str(i) for i in principal.library_ids
-                ):
-                    raise AccessDenied
-                # A new snapshot of the library meanwhile is no reason to throw the list
-                # away: it is published over the facts it was built with, which stay, and is
-                # refreshed beside its next request, answering meanwhile (``ensure``).
-                found = await self.binding(current, frozenset(folders) if folders else None)
-                if found.scope != binding.scope:
-                    raise IndexPending()
+                async def validate() -> None:
+                    current = await self.access.verify(
+                        principal.username, expected_user_id=principal.user_id
+                    )
+                    if frozenset(str(i) for i in current.library_ids) != frozenset(
+                        str(i) for i in principal.library_ids
+                    ):
+                        raise AccessDenied
+                    # A new snapshot of the library meanwhile is no reason to throw the list
+                    # away: it is published over the facts it was built with, which stay, and is
+                    # refreshed beside its next request, answering meanwhile (``ensure``).
+                    found = await self.binding(current, frozenset(folders) if folders else None)
+                    if found.scope != binding.scope:
+                        raise IndexPending()
 
-            if call.name == "getScanStatus":
-                answer = await raw_library_answer(self.upstream, read_call, max_bytes=32 << 20)
-                if answer is None or (found := await answer.parsed("scanStatus")) is None:
-                    return external_failure(call, answer)
-                count = await self.index.count(binding, mode)
-                found[1]["count"] = count
-                return response(call, 200, found[0]["subsonic-response"])
-            if call.name in ("search2", "search3"):
-                return await self._search(call, binding, mode, validate)
-            if call.name in ("getAlbum", "getArtist", "getMusicDirectory"):
-                assert direct is not None
-                return await self._direct(call, binding, mode, direct)
-            return await self._list(call, binding, mode, validate)
+                if call.name == "getScanStatus":
+                    answer = await raw_library_answer(self.upstream, read_call, max_bytes=32 << 20)
+                    if answer is None or (found := await answer.parsed("scanStatus")) is None:
+                        return external_failure(call, answer)
+                    count = await self.index.count(binding, mode)
+                    found[1]["count"] = count
+                    return response(call, 200, found[0]["subsonic-response"])
+                if call.name in ("search2", "search3"):
+                    return await self._search(call, binding, mode, validate)
+                if call.name in ("getAlbum", "getArtist", "getMusicDirectory"):
+                    assert direct is not None
+                    return await self._direct(call, binding, mode, direct)
+                return await self._list(call, binding, mode, validate)
         except FAILURES as exc:
             return self.failure(call, exc)
 
@@ -415,7 +422,8 @@ class Visibility:
                 {"error": {"code": 50, "message": "Library access could not be verified."}},
             )
         if isinstance(exc, SetupRequired):
-            return response(call, 503, {"error": {"code": 0, "message": str(exc)}})
+            message = exc.text(self.dashboard)
+            return response(call, 503, {"error": {"code": 0, "message": message}})
         if isinstance(exc, IndexPending):
             answer = response(call, 503, {"error": {"code": 0, "message": str(exc)}})
             answer.headers.append((b"x-shijhon-view-state", b"indexing"))
@@ -661,6 +669,7 @@ class Visibility:
             if call.name in ("getAlbum", "getMusicDirectory")
             else "",
             artist_count_role=self.artist_count_role,
+            whole_albums=self.whole_albums(call, mode),
         )
         if mode == REAL_AUDIO and not page.rows:
             # No song of it has its audio in the library: as Navidrome answers for an
@@ -670,15 +679,36 @@ class Visibility:
                 raise IndexFailed("Navidrome did not answer.")
             return missing
         native_count = data.get("albumCount") if call.name == "getArtist" else data.get("songCount")
-        if (
-            call.fmt != "jsonp"
+        shown: Shown | None = None
+        if call.name == "getMusicDirectory" and mode != REAL_AUDIO:
+
+            async def selected(kind: str, idents: Sequence[str]) -> frozenset[str]:
+                """What the selection shows of these albums: an artist's directory lists
+                the selected library, so the catalog's additions to it leave out a release
+                the library has only when its album is among them (as a selected search)."""
+                return await self.index.shown(binding, mode, kind, idents)
+
+            shown = selected
+
+        answer = (
+            selected_native(native, page.total)
+            if call.fmt != "jsonp"
             and page.rows == rows
             and (native_count is None or native_count == page.total)
-        ):
             # Keep full selected/discovery answers byte for byte. This also keeps
             # per-request caller ratings, plays, favorites and native row annotations.
-            return selected_native(native, page.total)
-        return self._render(call, page, container, field)
+            else self._render(call, page, container, field)
+        )
+        answer.shown = shown
+        if shown is not None and self.complete_albums:
+
+            async def originals(albums: Sequence[str]) -> Mapping[str, frozenset[str]]:
+                """The albums among these the directory lists with every original song (for
+                the complete counts of those shown complete, ``views/complete.py``)."""
+                return await self.index.originals(binding, mode, albums)
+
+            answer.originals = originals
+        return answer
 
     def _render(self, call: RestCall, page: Page, container: str, field: str) -> LibraryAnswer:
         meta = dict(page.envelope.get("meta") or {})

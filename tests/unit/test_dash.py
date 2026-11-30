@@ -7,7 +7,10 @@ and what a stop left behind goes at start."""
 
 from __future__ import annotations
 
+import json
 import shutil
+import struct
+import subprocess
 import time
 from collections.abc import Callable, Coroutine
 from pathlib import Path
@@ -18,9 +21,20 @@ import httpx
 import pytest
 
 from shijhon.delivery import dash as dash_module
-from shijhon.delivery import pacing
+from shijhon.delivery import finalform, pacing
 from shijhon.delivery.dash import Dash, DashError, Joined, Link, Stream, _Job, _process
+from shijhon.delivery.native import PREFIX
 from tests.harness.dash_fixtures import dash_audio
+from tests.harness.library import frequency_for, tone
+
+
+def pcm_of(data: bytes) -> bytes:
+    return subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-f", "s16le", "-ac", "2",
+         "-ar", "44100", "pipe:1"],
+        input=data, capture_output=True, check=True,
+    ).stdout  # fmt: skip
+
 
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 MANIFEST = "https://manifests.example/t/1/out.mpd?sig=made-up"
@@ -411,8 +425,13 @@ async def test_a_join_past_its_deadline_is_a_timeout_and_leaves_nothing(tmp_path
 
 @pytest.mark.anyio
 async def test_a_remux_that_fails_is_an_error_and_ffmpeg_is_killed_when_canceled(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def refused(data: bytes, kind: str) -> Any:
+        raise dash_module.native.Unsupported("audio of another kind")
+
+    # (Audio a native file is not written of: copied out by ffmpeg.)
+    monkeypatch.setattr(dash_module.native, "read_init", refused)
     server = Server(dash_audio("unit-remux", 6))
     with pytest.raises(DashError, match="could not be remuxed") as failed:
         await joined(Dash(tmp_path, shutil.which("false") or "false"), link(server))
@@ -529,7 +548,11 @@ async def read(joiner: Dash, stream: Stream, first: int = 0, last: int | None = 
 
 
 @pytest.mark.anyio
-async def test_a_file_served_at_once_is_its_segments_behind_their_index(tmp_path: Path) -> None:
+async def test_a_file_served_at_once_is_its_segments_audio_as_a_native_file(
+    tmp_path: Path,
+) -> None:
+    """Each segment's first bytes (one range each) before the first byte; the file is a
+    native FLAC of the segments' audio, its tag Shijhon's own."""
     folder = dash_audio("unit-served", 6)
     server = Server(folder)
     the_link = link(server, authorization="Bearer made-up")
@@ -540,11 +563,11 @@ async def test_a_file_served_at_once_is_its_segments_behind_their_index(tmp_path
         with anyio.fail_after(5):
             while not stream.file.complete:  # noqa: ASYNC110
                 await anyio.sleep(0.01)
-    init = (folder / "init-stream2.m4s").read_bytes()
-    assert data.startswith(init) and data[len(init) + 4 : len(init) + 8] == b"sidx"
-    assert stream.file.path.read_bytes() == data and stream.file.content_type == "audio/mp4"
-    probes = [r for r in server.seen if r.headers.get("range") == "bytes=0-0"]
-    assert len(probes) == 3
+    assert data.startswith(b"fLaC") and stream.file.native and stream.file.form is None
+    assert stream.file.path.read_bytes() == data and stream.file.content_type == "audio/flac"
+    assert stream.file.etag.startswith('"sf-')
+    scans = [r for r in server.seen if r.headers.get("range") == f"bytes=0-{PREFIX - 1}"]
+    assert len(scans) == 3
     cdn = [r for r in server.seen if r.url.host == "cdn.example"]
     assert all("authorization" not in r.headers for r in cdn)  # (the link's origin only)
     # Asked for again: the kept file, nothing fetched.
@@ -683,7 +706,7 @@ async def test_a_segment_keeps_its_probed_etag(tmp_path: Path, changed: bool | s
     async def handle(request: httpx.Request) -> httpx.Response:
         response = await server.handle(request)
         if request.url.host == "cdn.example":
-            probe = request.headers.get("range") == "bytes=0-0"
+            probe = "range" in request.headers  # (a segment's first bytes, its size)
             response.headers["etag"] = '"original"' if probe or not changed else '"changed"'
             if not probe:
                 counts[request.url.path] = counts.get(request.url.path, 0) + 1
@@ -710,7 +733,9 @@ async def test_a_segment_keeps_its_probed_etag(tmp_path: Path, changed: bool | s
             joiner = Dash(tmp_path, FFMPEG, spawn=group.start_soon)
             stream = await served(joiner, the_link)
             assert stream.file.validators[0] == '"original"'
-            if changed is True:
+            if changed in (True, "missing", "weak"):
+                # (Another tag, or none where its first bytes had one: not shown to be the
+                # segment that was read.)
                 with pytest.raises(httpx.ReadError, match="segment changed"):
                     await read(joiner, stream)
                 assert stream.file.fetched == 0 and not stream.file.complete
@@ -721,7 +746,15 @@ async def test_a_segment_keeps_its_probed_etag(tmp_path: Path, changed: bool | s
 
 
 @pytest.mark.anyio
-async def test_relink_reprobes_validators_on_a_new_cdn(tmp_path: Path) -> None:
+@pytest.mark.parametrize("new_tags", ["same", "other", "none", "tagless"])
+async def test_a_renewed_link_goes_on_only_with_segments_shown_to_be_the_same(
+    tmp_path: Path, new_tags: str
+) -> None:
+    """The segments' link expires while the file is fetched, and a newer link is on
+    another CDN. The file goes on there only when every segment has the same
+    size and the strong ETag it had ("same"); another ETag, or none where there was one,
+    is another file - dropped, never served on under its ETag; and a file whose segments
+    had no strong ETag ("tagless") is not continued on another link."""
     server = Server(dash_audio("unit-relink-validator", 6))
     segments = anyio.Event()
     stale = False
@@ -733,14 +766,16 @@ async def test_relink_reprobes_validators_on_a_new_cdn(tmp_path: Path) -> None:
             if request.url.params.get("new"):
                 text = text.replace(CDN, "https://other-cdn.example/seg/")
             return httpx.Response(200, text=text)
-        probe = request.headers.get("range") == "bytes=0-0"
+        probe = "range" in request.headers  # (a segment's first bytes, its size)
         if not probe and not request.url.path.rsplit("/", 1)[1].startswith("init"):
             await segments.wait()
             if stale and request.url.host == "cdn.example":
                 return httpx.Response(410)
-        response.headers["etag"] = (
-            '"new-cdn"' if request.url.host == "other-cdn.example" else '"old-cdn"'
-        )
+        name = request.url.path.rsplit("/", 1)[1]
+        newer = request.url.host == "other-cdn.example"
+        if new_tags != "tagless" and not (newer and new_tags == "none"):
+            changed = newer and new_tags == "other"
+            response.headers["etag"] = f'"{"changed" if changed else "seg"}-{name}"'
         return response
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
@@ -749,10 +784,263 @@ async def test_relink_reprobes_validators_on_a_new_cdn(tmp_path: Path) -> None:
         async with anyio.create_task_group() as group:
             joiner = Dash(tmp_path, FFMPEG, spawn=group.start_soon)
             stream = await served(joiner, first)
+            etag = stream.file.etag
             assert await served(joiner, newer) is stream
             stale = True
             segments.set()
-            assert await read(joiner, stream)
-            assert stream.file.complete and stream.link is newer
-            assert stream.file.validators == ('"new-cdn"',) * len(stream.plan.media)
+            if new_tags == "same":
+                assert await read(joiner, stream)
+                assert stream.file.complete and stream.link is newer
+                assert stream.file.etag == etag
+            else:
+                with pytest.raises(httpx.ReadError):
+                    await read(joiner, stream)
+                assert not stream.file.complete and stream.name not in joiner._served
             group.cancel_scope.cancel()
+
+
+# --- review findings (G5) -----------------------------------------------------------------
+
+RECIPE = finalform.Recipe(json.dumps({"title": ["Made-up"], "shijhon_ref": ["demo:1"]}))
+
+
+async def tagged(joiner: Dash, the_link: Link, recipe: finalform.Recipe | None = RECIPE,
+                 *, any_file: bool = False) -> Stream:  # fmt: skip
+    async def wanted() -> tuple[finalform.Recipe | None, int | None]:
+        return recipe, None
+
+    return await joiner.served(
+        the_link, quality=("any", "lossless"), at_once=4, seconds=6.0, tolerance=1.0,
+        deadline=time.monotonic() + 30, lasting=30.0, limited=lambda named: None,
+        wanted=wanted, any_file=any_file,
+    )  # fmt: skip
+
+
+def edited_copy(folder: Path, tmp: Path) -> Path:
+    copy = tmp / "dash"
+    shutil.copytree(folder, copy)
+    return copy
+
+
+@pytest.mark.anyio
+async def test_a_tagged_file_survives_segments_whose_link_expires_at_once(tmp_path: Path) -> None:
+    """Several segments of a file with tags (kept under a name of its own) get their old
+    link's 410 together: the first takes the new link, the others find it taken - the file
+    goes on, never dropped as another one."""
+    server = Server(dash_audio("unit-relink-tagged", 6))
+    segments, stale = anyio.Event(), False
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        response = await server.handle(request)
+        if request.url.host in ("manifests.example", "mirror.example"):
+            text = response.text
+            if request.url.params.get("new"):
+                text = text.replace(CDN, "https://other-cdn.example/seg/")
+            return httpx.Response(200, text=text)
+        if "range" not in request.headers and "init" not in request.url.path:
+            await segments.wait()
+            if stale and request.url.host == "cdn.example":
+                return httpx.Response(410)
+        response.headers["etag"] = f'"seg-{request.url.path.rsplit("/", 1)[1]}"'  # (on both)
+        return response
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        first = Link("k" * 64, MANIFEST, {}, http, None, "Made-up")
+        newer = Link(first.key, MANIFEST + "&new=1", {}, http, None, "Made-up")
+        async with anyio.create_task_group() as group:
+            joiner = Dash(tmp_path, FFMPEG, spawn=group.start_soon)
+            stream = await tagged(joiner, first)
+            assert stream.name != stream.key and stream.file.form is not None
+            assert await tagged(joiner, newer) is stream
+            stale = True
+            segments.set()
+            assert await read(joiner, stream)
+            assert stream.file.complete and joiner._served.get(stream.name) is stream
+            group.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_a_list_of_files_and_byte_ranges_reads_each_in_its_own_place(
+    tmp_path: Path,
+) -> None:
+    """A segment list mixing a segment file and segments stored after an init segment in a
+    bundle: each segment's first bytes are asked for where it is, its size the range's."""
+    folder = edited_copy(dash_audio("unit-mixed", 6, "list"), tmp_path)
+    init = (folder / "init-stream2.m4s").read_bytes()
+    chunks = [(folder / f"chunk-stream2-0000{n}.m4s").read_bytes() for n in (1, 2, 3)]
+    (folder / "bundle2.mp4").write_bytes(init + chunks[1] + chunks[2])
+    second = (len(init), len(init) + len(chunks[1]) - 1)
+    third = (second[1] + 1, second[1] + len(chunks[2]))
+    manifest = (folder / "out.mpd").read_text()
+    for number, (a, b) in ((2, second), (3, third)):
+        manifest = manifest.replace(
+            f'<SegmentURL media="chunk-stream2-0000{number}.m4s" />',
+            f'<SegmentURL media="bundle2.mp4" mediaRange="{a}-{b}" />',
+        )
+    (folder / "out.mpd").write_text(manifest.replace('sourceURL="', f'sourceURL="{CDN}'))
+    server = Server(folder)
+    async with anyio.create_task_group() as group:
+        joiner = Dash(tmp_path / "files", FFMPEG, spawn=group.start_soon)
+        stream = await served(joiner, link(server))
+        data = await read(joiner, stream)
+        group.cancel_scope.cancel()
+    assert stream.file.native and stream.shape is not None
+    assert stream.shape.sizes == tuple(len(chunk) for chunk in chunks)
+    assert pcm_of(data) == pcm_of(tone(frequency_for("unit-mixed"), 6, "flac").read_bytes())
+
+
+def with_gap(segment: bytes) -> bytes:
+    """A segment whose decode time is one tick later than the one before ends."""
+    data = bytearray(segment)
+    at = segment.index(b"tfdt") + 4
+    if data[at] == 1:
+        struct.pack_into(">Q", data, at + 4, struct.unpack_from(">Q", data, at + 4)[0] + 1)
+    else:
+        struct.pack_into(">I", data, at + 4, struct.unpack_from(">I", data, at + 4)[0] + 1)
+    return bytes(data)
+
+
+@pytest.mark.anyio
+async def test_segments_a_native_file_is_not_written_of_are_joined_and_served_as_before(
+    tmp_path: Path,
+) -> None:
+    """Each segment is a valid one, but they do not follow each other (a one-tick gap):
+    the join copies the audio out by ffmpeg, and at once today's MP4 is served."""
+    folder = edited_copy(dash_audio("unit-gap", 6), tmp_path)
+    name = folder / "chunk-stream2-00002.m4s"
+    name.write_bytes(with_gap(name.read_bytes()))
+    joiner = Dash(tmp_path / "joined", FFMPEG)
+    found = await joined(joiner, link(Server(folder)))
+    assert found.content_type == "audio/flac" and found.form is None
+    async with anyio.create_task_group() as group:
+        other = Dash(tmp_path / "at-once", FFMPEG, spawn=group.start_soon)
+        stream = await served(other, link(Server(folder)))
+        assert not stream.file.native and stream.file.content_type == "audio/mp4"
+        group.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_a_play_without_tags_gets_the_plain_file_and_a_library_fetch_any(
+    tmp_path: Path,
+) -> None:
+    server = Server(dash_audio("unit-plain", 6))
+    async with anyio.create_task_group() as group:
+        joiner = Dash(tmp_path, FFMPEG, spawn=group.start_soon)
+        with_tags = await tagged(joiner, link(server))
+        assert with_tags.file.form is not None
+        plain = await tagged(joiner, link(server), None)  # (a play whose tags were not had)
+        assert plain is not with_tags and plain.file.form is None and plain.tags is None
+        assert plain.owner is not with_tags.owner  # (an acquisition of its own)
+        assert await tagged(joiner, link(server), None, any_file=True) in (plain, with_tags)
+        group.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_segments_of_several_fragments_keep_the_mp4_whatever_the_first_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dash_module.native, "PREFIX", 1 << 20)  # (all of each in one range)
+    server = Server(dash_audio("unit-frag", 6, mix="frag"))
+    async with anyio.create_task_group() as group:
+        joiner = Dash(tmp_path, FFMPEG, spawn=group.start_soon)
+        stream = await served(joiner, link(server))
+        assert not stream.file.native
+        group.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_a_join_that_fails_after_its_file_was_begun_leaves_no_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dash_module, "_length", lambda path, kind: None)
+    joiner = Dash(tmp_path, FFMPEG)
+    with pytest.raises(DashError):
+        await joined(joiner, link(Server(dash_audio("unit-leftover", 6))))
+    assert [p.name for p in tmp_path.iterdir()] == []  # noqa: ASYNC240
+
+
+@pytest.mark.anyio
+async def test_a_play_without_tags_never_gets_a_tagged_join(tmp_path: Path) -> None:
+    """A join with tags is kept; a play without tags then gets a join of its own without
+    them, and a fetch for the library takes the file there is."""
+    server = Server(dash_audio("unit-plain-join", 6))
+    joiner = Dash(tmp_path, FFMPEG)
+
+    async def join(recipe: finalform.Recipe | None, any_file: bool = False) -> Joined:
+        return await joiner.joined(
+            link(server), quality=("any", "lossless"), at_once=4, seconds=6.0, tolerance=1.0,
+            deadline=time.monotonic() + 30, limited=lambda named: None, recipe=recipe,
+            any_file=any_file,
+        )  # fmt: skip
+
+    with_tags = await join(RECIPE)
+    assert with_tags.form is not None
+    plain = await join(None)
+    assert plain is not with_tags and plain.form is None
+    assert await join(None, any_file=True) in (plain, with_tags)
+
+
+def edited(folder: Path, tmp: Path, seconds: int) -> Path:
+    """A copy of the fixture whose FLAC init segment's edit lasts ``seconds``."""
+    copy = edited_copy(folder, tmp)
+    init = copy / "init-stream1.m4s"  # (AAC 320: an M4A copies the edit)
+    raw = bytearray(init.read_bytes())
+    mvhd = raw.index(b"mvhd") + 4
+    movie = struct.unpack_from(">I", raw, mvhd + (20 if raw[mvhd] == 1 else 12))[0]
+    elst = raw.index(b"elst") + 4
+    struct.pack_into(">I", raw, elst + 8, seconds * movie)
+    init.write_bytes(bytes(raw))
+    return copy
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("catalog", [6.0, 2.0])
+async def test_an_edit_that_shows_a_preview_is_one(tmp_path: Path, catalog: float) -> None:
+    """Segments of six seconds whose edit shows two: a preview of a six-second song - not
+    joined, not served at once -, and a two-second song as it is."""
+    folder = edited(dash_audio("unit-edit-preview", 6), tmp_path, 2)
+    quality = ("320", "320")
+
+    async def join() -> Joined:
+        return await Dash(tmp_path / "joined", FFMPEG).joined(
+            link(Server(folder)), quality=quality, at_once=4, seconds=catalog, tolerance=1.0,
+            deadline=time.monotonic() + 30, limited=lambda named: None,
+        )  # fmt: skip
+
+    async def at_once(joiner: Dash) -> Stream:
+        return await joiner.served(
+            link(Server(folder)), quality=quality, at_once=4, seconds=catalog, tolerance=1.0,
+            deadline=time.monotonic() + 30, lasting=30.0, limited=lambda named: None,
+        )  # fmt: skip
+
+    async with anyio.create_task_group() as group:
+        joiner = Dash(tmp_path / "at-once", FFMPEG, spawn=group.start_soon)
+        if catalog > 2.0 + 1.0:
+            with pytest.raises(DashError) as refused:
+                await join()
+            assert refused.value.kind == "short"
+            with pytest.raises(DashError) as also:
+                await at_once(joiner)
+            assert also.value.kind == "short"
+        else:
+            found = await join()  # (a song as long as its edit shows it)
+            assert found.seconds == pytest.approx(2.0, abs=0.05)
+            stream = await at_once(joiner)
+            assert stream.file.native and stream.seconds == pytest.approx(2.0, abs=0.05)
+        group.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_more_samples_than_a_native_file_takes_stop_its_scans_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Segments each acceptable, more samples in all than the limit: the join copies the
+    audio out by ffmpeg, and at once today's MP4 is served."""
+    monkeypatch.setattr(dash_module.native, "MAX_SAMPLES", 100)
+    found = await joined(Dash(tmp_path / "joined", FFMPEG), link(Server(dash_audio("unit-cap", 6))))
+    assert found.content_type == "audio/flac"
+    async with anyio.create_task_group() as group:
+        joiner = Dash(tmp_path / "at-once", FFMPEG, spawn=group.start_soon)
+        stream = await served(joiner, link(Server(dash_audio("unit-cap", 6))))
+        assert not stream.file.native  # (byte ranges of one file: test_K_dash_stream.py)
+        group.cancel_scope.cancel()

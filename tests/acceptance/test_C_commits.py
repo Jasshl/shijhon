@@ -42,6 +42,7 @@ AS_IS = "album-feat-anniversary"  # a format its audio already meets
 AROUND = "album-editions-super-deluxe"  # two requests around its commit, the first link failing
 UNLISTED = "album-anniversary-super-deluxe"  # named as the album of a song it does not list
 KEPT = "album-twins-edition-clean"  # streamed in full before it is in the library
+CONVERTED = "album-duo-deluxe-clean"  # streamed converted before it is in the library
 CURRENT, OTHER, THIRD = (  # a saved queue
     "album-anniversary-standard",
     "album-soundtrack-expanded",
@@ -86,6 +87,7 @@ def world(
         audio = w.audio("commit-audio")
         for name in (
             ALBUM, SINGLE, FIRST_PLAY, FAILING, RETRY, TOGETHER, QUEUED, SHOWN, AS_IS, KEPT,
+            CONVERTED,
         ):  # fmt: skip
             for track in tracks(name):
                 addon.add(FakeTrack(isrc=track["isrc"], audio=audio))
@@ -240,6 +242,19 @@ def in_library(world: DeliveryWorld, catalog_song: str) -> bool:
     return world.server.call(lambda: views.materialized.song(ref)) is not None
 
 
+def sent(world: DeliveryWorld, catalog_song: str, audio: bytes) -> bytes:
+    """What a play of the catalog song is sent: its final form - its placeholder's tags
+    written in -, also while the song is not in the library (the tags its placeholder will
+    have)."""
+    if not in_library(world, catalog_song):
+        return world.coming_form(catalog_song, audio)
+    client = world.client()
+    try:
+        return world.final_form(native(client, catalog_song), audio)
+    finally:
+        client.close()
+
+
 def test_a_catalog_play_commits_nothing_until_the_client_reports_it(
     world: DeliveryWorld, client: SubsonicClient
 ) -> None:
@@ -250,7 +265,9 @@ def test_a_catalog_play_commits_nothing_until_the_client_reports_it(
     before = materializations(world)
     answer = client.request("stream", {"id": first})
     assert answer.status_code == 200
-    assert answer.content == world.audio("commit-audio").read_bytes()
+    # (In the form its library file will have: with the tags its placeholder will carry.)
+    assert answer.content == world.coming_form(first, world.audio("commit-audio"))
+    assert answer.headers["etag"].startswith('"sf-')
     assert materializations(world) == before and not in_library(world, first)
     assert client.ok("getSong", {"id": first})["song"]["id"] == first  # still virtual
     client.ok("scrobble", {"id": first, "submission": "false"})
@@ -315,15 +332,43 @@ def test_a_playback_report_commits_too(world: DeliveryWorld, client: SubsonicCli
     assert materializations(world) == before + 1 and in_library(world, track)
 
 
+def test_a_play_that_needs_converting_commits_first_and_streams_converted(
+    world: DeliveryWorld, client: SubsonicClient
+) -> None:
+    """Another format or a lower bitrate is a use: the song is committed first, then
+    converted as the add-on's audio arrives (``delivery/converting.py``) from the answer
+    its first bytes came from - nothing downloaded first, the link asked once."""
+    addon = world.addons[0]
+    addon.clear()
+    track = song(CONVERTED, 0)
+    before = materializations(world)
+    fetches = world.services.download_first.fetches
+    answer = client.request("stream", {"id": track, "maxBitRate": 96, "format": "mp3"})
+    assert answer.status_code == 200 and answer.headers["content-type"] == "audio/mpeg"
+    assert answer.headers["accept-ranges"] == "none"
+    assert materializations(world) == before + 1 and in_library(world, track)
+    assert world.services.download_first.fetches == fetches
+    isrc = tracks(CONVERTED)[0]["isrc"]
+    assert uses_of(addon, CONVERTED, 0) == 1
+    assert len([r for r in addon.requests("audio") if r["isrc"] == isrc]) == 1
+
+
 def test_a_play_that_needs_the_placeholder_commits_first(
     world: DeliveryWorld, client: SubsonicClient
 ) -> None:
-    """Another format or a lower bitrate goes download-first: Navidrome serves the file."""
+    """With no conversion streamed, another format or a lower bitrate goes download-first:
+    Navidrome serves the file."""
     addon = world.addons[0]
     addon.clear()
     track = song(TOGETHER, 9)
     before = materializations(world)
-    answer = client.request("stream", {"id": track, "maxBitRate": 96, "format": "mp3"})
+    conversions = world.services.interceptor.conversions
+    assert conversions is not None
+    conversions.limit = 0
+    try:
+        answer = client.request("stream", {"id": track, "maxBitRate": 96, "format": "mp3"})
+    finally:
+        conversions.limit = 4
     assert answer.status_code == 200 and answer.headers["content-type"] == "audio/mpeg"
     assert materializations(world) == before + 1 and in_library(world, track)
     # Its first bytes told it needs converting before the commit; the fetch after the
@@ -344,7 +389,8 @@ def test_a_format_its_audio_meets_plays_as_it_is_and_commits_nothing(
     before = materializations(world)
     fetches = world.services.download_first.fetches
     answer = client.request("stream", {"id": track, "format": "flac"})
-    assert answer.content == world.audio("commit-audio").read_bytes()
+    # (In the form its library file will have, as a plain play's.)
+    assert answer.content == world.catalog_play(answer, track, world.audio("commit-audio"))
     assert materializations(world) == before and not in_library(world, track)
     client.ok("scrobble", {"id": track, "submission": "false"})
     ident = native(client, track)
@@ -366,7 +412,8 @@ def test_a_seek_after_the_commit_stays_on_the_first_representation(
     addon = world.addons[0]
     track = song(RETRY, 7)
     isrc = tracks(RETRY)[7]["isrc"]
-    assert client.request("stream", {"id": track}).status_code == 200
+    played = client.request("stream", {"id": track})
+    assert played.status_code == 200
     client.ok("scrobble", {"id": track, "submission": "false"})
     ident = native(client, track)
     settings = world.services.deliverer.settings
@@ -378,7 +425,7 @@ def test_a_seek_after_the_commit_stays_on_the_first_representation(
     finally:
         settings.pin_ttl_seconds = 1800.0
         addon.tracks[isrc].audio = original
-    assert seek.status_code == 206 and seek.content == original.read_bytes()[100:]
+    assert seek.status_code == 206 and seek.content == played.content[100:]  # the same file
 
 
 def test_a_catalog_song_that_cannot_be_looked_up_is_an_error(
@@ -443,6 +490,7 @@ def test_a_request_by_the_native_id_joins_the_catalog_play(world: DeliveryWorld)
     addon.tracks[isrc].resolve_delay = 3.0
     first = song(RETRY, 0)
     audio = world.audio("commit-audio").read_bytes()
+    before = sent(world, first, audio)  # (its album may be in the library already)
     try:
         with ThreadPoolExecutor(2) as pool:
             one = pool.submit(lambda: world.client().request("stream", {"id": first}))
@@ -454,7 +502,10 @@ def test_a_request_by_the_native_id_joins_the_catalog_play(world: DeliveryWorld)
             answers = [one.result(), two.result()]
     finally:
         addon.tracks[isrc].resolve_delay = 0.0
-    assert [a.content for a in answers] == [audio, audio]
+    # A play that began before its song was in the library gets the add-on's file as it
+    # is; the request by the native ID is a placeholder's, sent as the song's final form.
+    # One link for both.
+    assert [a.content for a in answers] == [before, world.final_form(ident, audio)]
     assert uses_of(addon, RETRY, 0) == 1
 
 
@@ -473,7 +524,7 @@ def test_concurrent_catalog_plays_share_one_routing_and_commit_nothing(
             )
         )
     assert [a.status_code for a in answers] == [200, 200, 200]
-    audio = world.audio("commit-audio").read_bytes()
+    audio = sent(world, first, world.audio("commit-audio").read_bytes())
     assert answers[1].content == answers[2].content == audio
     assert answers[0].headers["content-length"] == str(len(audio))
     assert materializations(world) == before
@@ -595,7 +646,7 @@ def test_a_song_just_shown_plays_while_the_catalog_fails(
             for path in paths:
                 replay.failing.pop(path, None)
     assert answer.status_code == 200
-    assert answer.content == world.audio("commit-audio").read_bytes()
+    assert answer.content == world.coming_form(song(SHOWN, 3), world.audio("commit-audio"))
     title = tracks(SHOWN)[3]["title"]
     assert f"catalog unavailable (HTTP 503): {title!r} as a recent answer showed it" in cache_log
     failed = unknown.json()["subsonic-response"]
@@ -647,7 +698,9 @@ def test_a_request_after_the_commit_gets_the_catalog_plays_next_link(
                 await sources.set_enabled(stored.id, True)
 
         world.server.call(as_before)
-    assert [a.content for a in answers] == [audio.read_bytes()] * 2
+    # (The catalog play began before the commit, in the form its placeholder's file will
+    # have; the request by the native ID is a placeholder's: the same file.)
+    assert [a.content for a in answers] == [world.final_form(ident, audio)] * 2
     # One lookup and one link at each source, for both requests together.
     for source in (then, first_source):
         asked = [r["path"] for r in source.requests("stream")]

@@ -1,0 +1,28 @@
+# The configuration of the throwaway demo (compose.demo.yaml): an empty library, the
+# separate demo add-on listed and its catalog chosen. The password of Navidrome's "admin"
+# account comes from the environment (DEMO_PASSWORD). Not a configuration to keep: an installation of
+# your own starts from ./setup.sh and shijhon.example.toml.
+
+state_dir = "/data"
+
+[server]
+host = "0.0.0.0"             # inside the container; the Compose file publishes it on
+port = 8765                  # this machine only
+
+[navidrome]
+url = "http://demo-navidrome:4533"
+user = "admin"
+library_path = "/music"
+
+[placeholders]
+folder = "_shijhon"
+
+# The demo add-on, the Compose file's own service (on its network: "private").
+[[addons]]
+name = "Demo: free music (Internet Archive)"
+base_url = "http://demo-addon:8080"
+reach = "private"
+
+[catalog]
+kind = "addon"
+addon = "Demo: free music (Internet Archive)"

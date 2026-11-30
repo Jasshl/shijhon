@@ -9,7 +9,7 @@ import pytest
 
 from shijhon.catalog.addon import AddonCatalog
 from shijhon.catalog.cache import CachedCatalog
-from shijhon.delivery.playback import Track
+from shijhon.delivery.plays import Track
 from tests.acceptance.test_J_xml import both
 from tests.conftest import NavidromeFactory
 from tests.harness.collection import prepare_collection
@@ -112,17 +112,18 @@ def test_catalog_identity_requires_explicit_confirmation_after_review(
     try:
         page = browser.get("catalog")
         assert "This add-on says its catalog is examplemusic.us." in page.text
-        # Changing the add-on first presents its claim, without writing the old identity.
-        first = browser.submit("catalog", {"addon": "Second"})
-        assert first.status_code == 200
+        # Choosing another add-on is one save. Its claim is confirmed apart, afterwards: a
+        # checkbox sent with the choice, made for the add-on shown before, confirms nothing.
+        chosen = browser.submit(
+            "catalog", {"kind": "addon:Second", "confirm-identity": "othermusic.gb"}
+        )
+        assert chosen.status_code == 303
+        first = browser.get("catalog")
         assert "This add-on says its catalog is othermusic.gb." in first.text
+        # (Owner, 2026-11-26: switching to an add-on that declares another identity clears
+        # the confirmation, so the new add-on starts unconfirmed instead of failing.)
         data = forms(first.text)[f"{PATH}/catalog"]
-        assert data["identity-addon"] == "Second" and data["identity"] == "examplemusic.us"
-        # An unrelated save preserves the saved identity, even when the claim differs.
-        data["timeout_seconds"] = "17"
-        assert "confirm-identity" not in data
-        assert browser.post("catalog", data).status_code == 303
-        assert browser.form("catalog")["identity"] == "examplemusic.us"
+        assert data["identity-addon"] == "Second" and data["identity"] == ""
         for checked in (True, False):
             data = browser.form("catalog")
             data["timeout_seconds"] = "invalid"
@@ -132,17 +133,23 @@ def test_catalog_identity_requires_explicit_confirmation_after_review(
             assert refused.status_code == 400
             rendered = forms(refused.text)[f"{PATH}/catalog"]
             assert (rendered.get("confirm-identity") == "othermusic.gb") is checked
-            assert rendered["identity"] == "examplemusic.us"
+            assert rendered["identity"] == ""
         assert browser.submit("catalog", {"confirm-identity": "othermusic.gb"}).status_code == 303
+        # An unrelated save preserves the confirmed identity.
+        data = browser.form("catalog")
+        data["timeout_seconds"] = "17"
+        assert "confirm-identity" not in data
+        assert browser.post("catalog", data).status_code == 303
+        assert browser.form("catalog")["identity"] == "othermusic.gb"
         again = browser.get("catalog").text
-        assert '<option value="Second" selected>' in again
+        assert '<option value="addon:Second" selected>' in again
         assert forms(again)[f"{PATH}/catalog"]["identity"] == "othermusic.gb"
     finally:
         # Put the saved settings back; the running catalog is still the original one.
         browser.submit(
             "catalog",
             {
-                "addon": "Full",
+                "kind": "addon:Full",
                 "confirm-identity": "examplemusic.us",
                 "identity-addon": "Full",
             },

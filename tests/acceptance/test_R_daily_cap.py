@@ -78,7 +78,7 @@ def world(
         assert browser.sign_in(*LENA).status_code == 303
         connected = browser.submit(
             "playlists",
-            {"password": LENA[1], "history_user": ""},
+            {"history_user": ""},
             "playlists/connection",
         )
         assert connected.status_code == 303, [
@@ -505,8 +505,12 @@ def test_the_collection_page_says_where_the_account_stands_only_under_a_cap(
     w.server.call(lambda: add(1))
     assert "data-daily-limit" not in browser.get("collection").text  # no cap: nothing said
     cap.limit = 3
+    # With room left, nothing is said; near the cap, where the account stands.
+    assert "data-daily-limit" not in browser.get("collection").text
+    w.server.call(lambda: w.services.store.execute("DELETE FROM release_additions"))
+    w.server.call(lambda: add(2))
     page = browser.get("collection").text
-    assert "You have added 1 of the 3 catalog releases an account may add within 24 hours." in page
+    assert "You have added 2 of the 3 catalog releases an account may add within 24 hours." in page
     assert "You can add more from" not in page
     w.server.call(lambda: w.services.store.execute("DELETE FROM release_additions"))
     w.server.call(lambda: add(3))

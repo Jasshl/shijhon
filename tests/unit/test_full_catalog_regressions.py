@@ -20,6 +20,7 @@ from shijhon.catalog.base import (
 )
 from shijhon.catalog.cache import CachedCatalog
 from shijhon.catalog.model import CatalogArtist, CatalogRef
+from shijhon.dashboard.addon_pages import _identity_kept
 from shijhon.dashboard.app import Dashboard
 from shijhon.delivery.addon import AddonError
 from shijhon.views.additions import CatalogAdditions
@@ -41,6 +42,23 @@ async def test_unsubmitted_identity_field_keeps_saved_value() -> None:
     assert form is None
     assert info["identity_confirm"] == "examplemusic.us"
     assert "save to use its catalog IDs" in info["identity_notice"]
+
+
+def test_switching_add_ons_keeps_a_confirmed_identity_only_for_the_same_catalog() -> None:
+    """Owner, 2026-11-26: switching to another add-on clears the confirmation, unless the
+    new add-on declares the very identity confirmed (a move between add-ons of one
+    catalog); the same add-on keeps it whatever it declares now."""
+    confirmed = SimpleNamespace(kind="addon", addon="Full", identity="examplemusic.us")
+    assert _identity_kept(confirmed, "Full", "anothercatalog") == "examplemusic.us"
+    assert _identity_kept(confirmed, "Other", "anothercatalog") == ""
+    assert _identity_kept(confirmed, "Other", None) == ""
+    assert _identity_kept(confirmed, "Other", "examplemusic.us") == "examplemusic.us"
+    # From no catalog or an adapter: a confirmation left from before is kept only for an
+    # add-on that declares it.
+    left = SimpleNamespace(kind="none", identity="examplemusic.us")
+    assert _identity_kept(left, "Full", "examplemusic.us") == "examplemusic.us"
+    assert _identity_kept(left, "Full", None) == ""
+    assert _identity_kept(SimpleNamespace(kind="none", identity=""), "Full", "x.us") == ""
 
 
 async def test_stale_identity_is_refreshed_once_before_cached_requests(full: FullWorld) -> None:
@@ -192,14 +210,14 @@ async def test_release_deadline_returns_partial_and_resumes(full: FullWorld, cap
     assert partial.retry_after == 60
     assert "incomplete" in caplog.text
     held.set()
-    # The retry awaits the actual page, whether the abandoned fetch was cancelled
+    # The retry awaits the actual page, whether the abandoned fetch was canceled
     # or completed. It has a fresh budget, not the first request's tiny deadline.
     full.catalog.timeout = 5.0
     assert len(await full.catalog.artist_releases("ar1")) == 4
     assert calls.count("second") == 1
 
 
-async def test_cancelled_release_page_observes_its_late_catalog_error(full: FullWorld) -> None:
+async def test_canceled_release_page_observes_its_late_catalog_error(full: FullWorld) -> None:
     """A page timeout racing its last reader's cancellation must not escape the cache.
 
     Real deadline races can turn cancellation into the page's expected CatalogError.

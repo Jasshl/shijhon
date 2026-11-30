@@ -30,7 +30,7 @@ import httpx
 import pytest
 
 from shijhon.delivery.download_first import track_of
-from shijhon.delivery.playback import NoSource
+from shijhon.delivery.signals import NoSource
 from tests.conftest import NavidromeFactory
 from tests.harness.delivery import DeliveryWorld, delivery_world
 from tests.harness.engine import catalog_release
@@ -113,15 +113,16 @@ def missing_at_primary(
     world: DeliveryWorld, key: str, sources: dict[str, FakeAddon], count: int = 1
 ) -> tuple[list[str], dict[str, list[FakeTrack]], list[bytes]]:
     """A release of ``count`` songs the primary does not have; every source gets them.
-    Returns (song IDs, each source's fake tracks, each song's audio)."""
+    Returns (song IDs, each source's fake tracks, each song's audio as a client is sent
+    it: the song's final form)."""
     release = catalog_release(key, f"Title {key}", f"Artist {key}", count)
     result = world.materialize(release)
     songs = [result.created[t.ref] for t in release.tracks]
     fakes: dict[str, list[FakeTrack]] = {name: [] for name in sources}
     audio: list[bytes] = []
-    for track in release.tracks:
+    for track, song in zip(release.tracks, songs, strict=True):
         path = world.audio(f"{key}-{track.number}")
-        audio.append(path.read_bytes())
+        audio.append(world.final_form(song, path))
         assert track.isrc is not None
         for name, addon in sources.items():
             fake = addon.add(FakeTrack(isrc=track.isrc, audio=path))

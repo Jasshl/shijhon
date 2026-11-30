@@ -660,7 +660,7 @@ async def test_the_plan_is_stored_as_steps_with_their_times(tmp_path: Path) -> N
         assert await _steps(sources) == [("Three", 1, 4.0), ("One", 1, 4.0), ("Two", 2, 7.5)]
         # The plan sets the steps' times; an add-on's time for a download stays its own.
         assert [s.budget for s in await sources.enabled()] == [None, 60, None]
-        # An add-on turned off leaves the steps apart: they are numbers, not neighbours.
+        # An add-on turned off leaves the steps apart: they are numbers, not neighbors.
         await sources.arrange([([one], 4.0), ([three], 4.0), ([two], 4.0)])
         await sources.set_enabled(three, False)
         assert await _steps(sources) == [("One", 1, 4.0), ("Two", 3, 4.0)]
@@ -695,7 +695,7 @@ async def test_add_ons_left_out_of_the_plan_keep_their_places(tmp_path: Path) ->
 @pytest.mark.anyio
 async def test_a_new_order_takes_the_steps_along(tmp_path: Path) -> None:
     """Plays ask by step (``streaming``): a new order of the list numbers the steps in it,
-    neighbours that shared a step still sharing one; add-ons left out follow. Plays and the
+    neighbors that shared a step still sharing one; add-ons left out follow. Plays and the
     list then agree on the order."""
     store = await Store.open(tmp_path / "state.sqlite3")
     sources = SourceRegistry(store)

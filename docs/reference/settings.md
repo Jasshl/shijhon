@@ -13,7 +13,7 @@ nothing.
   - `[delivery] delivered_days`, `delivered_gb`, `user_routings`, `user_downloads`, `dash`
     and `dash_cache_mb`;
   - `[fill] enabled`, `complete_lists`, `pass_start_seconds` and
-    `pass_requests_per_second`, and switching `library_pass` to or from `off`;
+    `pass_requests_per_second`;
   - every `[audiomuse]` setting;
   - `[agents] public_url` and `private_http`.
 - Of `[playlists]`, only `allow_private_api` can be saved on the dashboard. It applies at
@@ -66,7 +66,7 @@ Defaults in brackets. 0 switches a limit off where the table says so.
 
 | Setting | What it sets |
 |---|---|
-| `state_dir` (`var`) | Shijhon's database, the snapshots taken before upgrades (`snapshots`), backups made with `shijhon backup` (`backups`), downloads under way and the cover cache |
+| `state_dir` (`var`) | Shijhon's database, the snapshots taken before upgrades (`snapshots`), the backup job's channel (`backup.sock`) and its last result, downloads under way and the cover cache | Automatic sets kept, the newest; an older one is removed once a new one is whole. Sets made by hand are never removed by Shijhon |
 | `upgrade_snapshots` (on) | Before a start migrates the database to a newer schema, a checked copy of it goes into `snapshots` in `state_dir` ([upgrades](../deployment.md#upgrades), [in detail](advanced-deployment.md#snapshots-before-an-upgrade)). Off: the database is migrated without a copy, and nothing is shown or reported. In the file or the environment only (`SHIJHON_UPGRADE_SNAPSHOTS`) |
 | `log_level` (`INFO`), `log_debug` (`[]`) | The log level (`CRITICAL`, `FATAL`, `ERROR`, `WARNING`, `WARN`, `INFO`, `DEBUG` or `NOTSET`; case and surrounding spaces ignored); loggers logged at debug level whatever it says, e.g. `["shijhon.covers"]`: one line per catalog cover request |
 | `[server] host` (`127.0.0.1`), `port` (8765) | Where Shijhon listens; port 1–65535 |
@@ -97,7 +97,8 @@ ownership or existing collection choices.
 ### `[delivery]`
 
 The main download controls are on **Playback → Downloads and playlist preparation**;
-per-user and preparation controls are under **Advanced settings**. Values from the file,
+the per-user limits are under **Advanced settings**, and the preparation limit per add-on
+is with the other limits per add-on under **Advanced settings → Rarely changed**. Values from the file,
 saved dashboard settings and the environment keep the normal precedence.
 
 Add-on transfer overrides are `[[addons]] downloads` and `preparations`; omitted means
@@ -128,12 +129,13 @@ account quotas; configure the limits to suit the account.
 | `addon_preparations` (1) | New audio preparations at once per add-on or shared group, including sources whose cache readiness is unknown. 0: unlimited |
 | `user_routings` (4), `user_downloads` (4), `user_downloads_per_hour` (0), `user_download_burst` (4) | Limits per user ([the add-on protocol](add-on-protocol.md#limits)). 0: no cap or quota off; a burst of 0: the whole hour's downloads in a row. The burst only applies when the hourly quota is enabled |
 | `addon_requests_per_second` (5), `addon_request_burst` (10), `addon_audio_openings` (4) | The limits per add-on: its address and the `id` in its manifest, so add-ons served at one address count separately ([the add-on protocol](add-on-protocol.md#limits)). 0 requests a second, or 0 openings: no limit. The burst is 1 or more |
-| `dash` (on) | Play add-ons' DASH links ([add-ons.md](../add-ons.md#dash-links)). Needs ffmpeg on the `PATH`. Off: the next add-on is asked |
-| `dash_start` (`"at_once"`) | `"at_once"`: a DASH song plays from its first segments, served as one MP4 file of them. `"complete"`: it plays once all its segments are joined into a FLAC, M4A or MP3 file. Songs saved to the library are joined files either way |
-| `dash_segments_at_once` (4) | A DASH song's segments fetched at the same time |
-| `dash_joins_at_once` (3) | DASH songs fetched or joined at the same time, for all listeners together. The songs being played never wait; more of the others wait their turn |
-| `dash_cache_mb` (1024) | DASH songs kept for seeks and later plays; past this size the least recently used go first. The newest is always kept |
-| `dash_quality_from` (`"any"`), `dash_quality_to` (`"lossless"`) | Of the qualities a DASH manifest offers, the highest in this range: `"128"`, `"192"`, `"256"`, `"320"` (kbit/s) or `"lossless"`; the lower end may also be `"any"`, and may not be above the upper. On the Playback page |
+| `dash` (on) | Play add-ons' DASH links ([add-ons.md](../add-ons.md#dash-and-hls-links)). Needs ffmpeg on the `PATH`. Off: the next add-on is asked. HLS links play either way, with ffmpeg and its ffprobe |
+| `dash_start` (`"at_once"`) | `"at_once"`: a DASH song plays from its first segments, served as its library file, a FLAC, MP3 or M4A file assembled while the segments arrive (one MP4 file of the segments where that cannot be: segments of several movie fragments, or byte ranges on a server that answers no request for several ranges). `"complete"`: it plays once that file is complete. An HLS song is always joined first |
+| `dash_segments_at_once` (4) | A DASH or HLS song's segments fetched at the same time |
+| `dash_joins_at_once` (3) | DASH and HLS songs fetched or joined at the same time, for all listeners together. The songs being played never wait; more of the others wait their turn |
+| `dash_cache_mb` (1024) | DASH and HLS songs kept for seeks and later plays; past this size the least recently used go first. The newest is always kept |
+| `dash_quality_from` (`"any"`), `dash_quality_to` (`"lossless"`) | Of the qualities a DASH manifest or an HLS master playlist offers, the highest in this range: `"128"`, `"192"`, `"256"`, `"320"` (kbit/s) or `"lossless"`; the lower end may also be `"any"`, and may not be above the upper. An HLS media playlist offers one quality and plays whatever its rate. On the Playback page |
+| `stream_conversions` (4) | Set as [configuration.md](../configuration.md#delivery) says. A converted stream is answered as Navidrome answers a fresh conversion: no length (Navidrome's estimate with `estimateContentLength`), no ranges, and a `Range` gets the whole stream from the start. It counts as a play: it takes nothing from the hour's downloads, and a song whose format is known already waits for no turn among the user's downloads. The first request of a song whose format is not known yet, when it is not the song being played, still waits for that turn before its first bytes are read, as every stream that names a format does. The decision is Navidrome's own, made from the song's first bytes as Navidrome will read its library file; one those bytes cannot make (it needs the bitrate of a lossy Ogg or fragmented MP4 file, which only the whole file tells; no estimate of it decides) is left to Navidrome, which gets the whole file first. Navidrome's transcoding table and players are read through its API and remembered for a minute |
 | `keep_streamed_audio` (false) | Set as [configuration.md](../configuration.md#delivery) says. Off, a song's audio that Shijhon received in full while an app streamed it is only held for the play's seeks |
 
 ### Audio quality in detail
@@ -193,11 +195,11 @@ set in the file or the environment.
 | `cover_sizes` | Covers are fetched at the next of these sizes up from the one asked for. Empty: the exact size |
 | `prefetch_covers` (50), `prefetch_parallel` (4), `prefetch_burst_pages` (4), `prefetch_burst_seconds` (10) | The covers of the first catalog items of an artist page or search result are fetched ahead, this many at a time. An app shown that many pages within that time gets none meanwhile. 0 covers: off |
 | `new_releases_most_played` (25), `new_releases_artists_per_day` (150) | For people who turned [new releases](../how-it-works.md#new-releases) on: how many of their most played artists are followed besides the artists of their favorites (0: their favorites alone), and how many artists one person's daily check asks the catalog about. Both apply at once |
-| `artist_lists_catalogs` (none) | More catalogs asked for the lists of `artist_lists`, after the catalog in use: installed catalog adapters by name, such as `["musicbrainz"]`. Each is built with its adapter's default settings, used for these lists only and asked at the library pass's pace; one that is not installed or cannot be built is logged at startup and passed over ([how it works](../how-it-works.md#each-artist-of-a-joined-credit)). Applies after a restart. Under Advanced settings |
+| `artist_lists_catalogs` (none) | More catalogs asked for the lists of `artist_lists`, after the catalog in use: installed catalog adapters by name, such as `["musicbrainz"]`. Each is built with its adapter's default settings, used for these lists only and asked at the background check's pace; one that is not installed or cannot be built is logged at startup and passed over ([how it works](../how-it-works.md#each-artist-of-a-joined-credit)). Applies after a restart. Under Advanced settings |
 | `[search] min_query_length` (3) | Shorter searches get only Navidrome's answer |
 | `[search] artist_pages` (on) | Catalog releases on your library's artist pages |
-| `[search] discography_max_age_days` (7) | Saved artist discographies, top songs and the lists of radios from catalog items are refreshed in the background after this |
-| `[search] artist_sync_pages` (10), `artist_sync_seconds` (10) | An app that opens this many artist pages without a saved discography within this time is syncing: those pages get only the library's answer. The same numbers hold, counted apart, for top songs and for radios from catalog items without a saved list |
+| `[search] discography_max_age_days` (7) | Saved artist discographies and top songs are refreshed in the background after this |
+| `[search] artist_sync_pages` (10), `artist_sync_seconds` (10) | An app that opens this many artist pages without a saved discography within this time is syncing: those pages get only the library's answer. The same numbers hold, counted apart, for top songs, and for radios and artists' similar artists, in your library or only in the catalog, without a saved list |
 | `[search] guard_searches` (60), `guard_window_seconds` (20), `guard_pause_seconds` (60) | An app that sends this many different searches within the window gets only the library's answers for the pause |
 | `[search] song_only_additions` (on), `song_settle_seconds` (0.15) | Catalog results for searches that ask for songs only, and how long such a search waits before the catalog is asked |
 | `[search] song_burst_searches` (4), `song_burst_seconds` (0.5), `song_burst_pause_seconds` (2) | This many different song-only searches within this time are a burst, answered from the library until the app has been quiet for the pause |
@@ -211,13 +213,19 @@ run.
 
 ### `[fill]`
 
+`enabled` and `refresh_track_lists` are in
+[configuration.md](../configuration.md#fill-and-cleanup). On the Library page,
+`complete_lists` is under **Advanced settings**, and the others under its **Rarely
+changed**. The section refuses a key it does not have: Shijhon does not start, and its
+error names the key.
+
 | Setting | What it sets |
 |---|---|
-| `complete_lists` (on) | A partly owned album carries its complete song count and length in album lists and search results too, before and after its fill (in your library's lists, while all its original songs are selected). Off: lists keep the counts of Navidrome or of your library selection |
+| `complete_lists` (on) | A completed album carries its complete song count and length in album lists and search results too, before and after its missing songs are added (in your library's lists, while all its original songs are selected). Off: lists keep the counts of Navidrome or of your library selection |
 | `open_budget_seconds` (3) | How long the first view of an album waits for its match; after it the view has only your songs, and the match continues in the background |
 | `sync_albums` (10), `sync_seconds` (10) | An app that views this many never-matched albums within this time is syncing: those are matched in the background |
-| `retry_hours` (1), `background_pause_seconds` (5) | After a failed match (then doubling); between background matches, and after each fill and each release whose track list the library pass changes |
-| `pass_start_seconds` (60), `pass_interval_hours` (6), `pass_requests_per_second` (1) | The library pass starts this long after startup, looks for new albums this often, and sends the catalog this many requests a second |
+| `retry_hours` (1), `background_pause_seconds` (5) | After a failed match (then doubling, up to 30 days); between background matches, and after each release whose track list the background check changes |
+| `pass_start_seconds` (60), `pass_interval_hours` (6), `pass_requests_per_second` (1) | The background check starts this long after startup, looks for new albums this often, and sends the catalog this many requests a second |
 
 ### `[notifications]`
 
@@ -235,9 +243,9 @@ What lasts is kept in Shijhon's database, so a restart sends nothing again. Noth
 sent when a state ends. A state that began while no address was set is not sent later.
 Imports and playlist refreshes are looked at once a minute, and several that begin
 together arrive as one notification; at most 256 wait to be sent at once. An upgrade
-without its snapshot is looked at when Shijhon starts, so one that
-`shijhon fills-undo --apply` made is sent at the next start. Its notification names the
-schemas and why, such as how much space the snapshot needed, and no path.
+without its snapshot is looked at when Shijhon starts, so one that a command made is sent
+at the next start. Its notification names the schemas and why, such as how much space the
+snapshot needed, and no path.
 
 ### `[listenbrainz]`
 
@@ -302,11 +310,27 @@ four are under way together.
 ## The dashboard and the command line in detail
 
 - On the Library page, ticking several albums, or all a list holds under the search,
-  fills them from their most likely release, keeps them or matches them again in one go:
-  the albums are done one after another in the background, the page shows how far it is,
-  and stopping leaves the others as they are. Such an action takes the albums as the page
-  showed them: one whose match has changed since is left alone and counted, and a page
-  loaded more than half an hour ago is loaded anew first.
+  checks them again (**Check again**, **Complete again**) or leaves them with their own
+  songs (**Don't complete**) in one go: the albums are done one after another in the
+  background, the page shows how far it is, and stopping leaves the others as they are.
+  An album the action is not for (one chosen not to be completed, for Check again) is
+  counted and left as it is. Such an action takes the albums as the page showed them: one
+  whose match has changed since is left alone and counted, and a page loaded more than
+  half an hour ago is loaded anew first. A single album's action is checked against the
+  match the page showed too.
+- **Check again** and **Complete again** match the album at once, at the background
+  check's pace, and add no files: an album a release completes is shown complete, and its
+  songs are added when one is used. They are not carried out while the catalog rests after
+  errors. For a completed album that needs a look because its own files changed, Check
+  again looks at its files again and lists it as completed once they fit the added songs.
+  **Don't complete** of an album nothing was added to is done at once; one with added
+  songs, and **Change edition**, run in the background, one library write at a time.
+  Change edition adds none of the chosen edition's songs: they are added when one is next
+  used.
+- The Library page reads its lists from Shijhon's database alone, a page of 25 albums at a
+  time for each list. It names the edition an album is completed from by the release's
+  saved data and asks the catalog only to describe the other editions a row offers, waiting
+  a few seconds at most.
 - `shijhon matches` reads only Shijhon's database, so it also lists albums of other
   catalogs and regions, and ones no longer in the library.
 - `shijhon navidrome-accounts` tries again for `--wait` seconds what goes wrong for a

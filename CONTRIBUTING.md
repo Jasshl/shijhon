@@ -26,7 +26,7 @@ cheap and fast. Changes keep it that way:
   for per-device state. A heuristic found with one app is a general rule, with settings,
   that falls back to plain Navidrome behavior. An app that does not get on with Shijhon
   is fixed through the OpenSubsonic specification and Navidrome parity, never by handling
-  that app specially.
+  that app specially, and no document recommends one app over others.
 
 **2. Navidrome stays the authority, unmodified.** Users, the library, IDs, playlists,
 favorites, scrobbling and the metadata of owned music are Navidrome's. Shijhon does not
@@ -38,11 +38,15 @@ under its own ID, when they have it and it is not known to be below that minimum
 entry, favorites and plays stay Navidrome's. Credentials
 are checked with Navidrome before Shijhon does any work for a request.
 
-**3. Providers stay outside.** Code for a specific catalog or add-on provider does not
-go into this repository: no code, comment, test or fixture, and no token or token service.
-What is specific to one catalog belongs in a catalog adapter, a separate package
-([docs/development.md](docs/development.md#writing-a-catalog-adapter)); what is specific
-to one audio source belongs in an add-on.
+**3. Free and open music services only; other providers stay outside.** The core may
+name and support free and openly licensed music services, such as Creative Commons
+libraries and open music databases like MusicBrainz and ListenBrainz. It names no other
+music service and has no code, comment, test or fixture for one, and it holds no default
+credentials, tokens or token services. Support for any other catalog belongs in a catalog
+adapter, a separate package
+([docs/development.md](docs/development.md#writing-a-catalog-adapter)), and support for
+any other audio source belongs in an add-on. General tools and services, such as VPNs, AI
+services and operating-system tools, may be named wherever they help.
 
 **4. Nothing private in the repository.** Fixtures use invented artists, titles, IDs and
 ISRCs. No real catalog answers, raw or sanitized; no personal music, accounts or

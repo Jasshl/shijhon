@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
 from shijhon.cli import main
@@ -30,6 +31,7 @@ from shijhon.navidrome.usage import (
     Mark,
     NotAsked,
     NotFresh,
+    Requests,
     UsageSource,
     WrongSource,
     configured,
@@ -192,7 +194,7 @@ def test_the_export_names_the_database_it_read_and_requests_are_numbered_in_orde
     source, out = navidrome(tmp_path), tmp_path / "usage.sqlite3"
     first = export(source, out)
     names = iter(["1:1", "1:2"])  # (another file at that path by the time it is read)
-    monkeypatch.setattr(export_module, "_identity", lambda path: next(names))
+    monkeypatch.setattr(export_module, "identity", lambda path: next(names))
     with pytest.raises(ExportError, match="was replaced while it was read"):
         export(source, out)
     monkeypatch.undo()
@@ -205,7 +207,7 @@ def test_the_export_names_the_database_it_read_and_requests_are_numbered_in_orde
     for asker in askers:
         asker.join()
     assert sorted(mark.number for mark in marks) == list(range(1, 25))
-    assert request_path(out).read_text().strip() == f"{usage._asker}:24"
+    assert request_path(out).read_text().strip() == f"{usage.requests.asker}:24"
     assert [m.number for m in sorted(marks, key=lambda m: m.at)] == list(range(1, 25))
 
 
@@ -247,17 +249,17 @@ def test_an_idle_navidromes_database_is_read_through_a_read_only_folder(
         # Changed while it was read: not one state of it - the export before stays.
         os.utime(source, (old, old))
         before = out.read_bytes()
-        opened = export_module._open
+        opened = export_module.open_pinned
 
         def open_then_change(path: Path) -> Any:
             conn, _ = opened(path)
             return conn, lambda: False
 
-        monkeypatch.setattr(export_module, "_open", open_then_change)
+        monkeypatch.setattr(export_module, "open_pinned", open_then_change)
         with pytest.raises(ExportError, match="changed while it was read"):
             export(source, out)
         assert out.read_bytes() == before
-        monkeypatch.setattr(export_module, "_open", opened)
+        monkeypatch.setattr(export_module, "open_pinned", opened)
         # In use by a program whose files cannot be read, or left with a journal: not
         # read as it is.
         folder.chmod(0o755)
@@ -348,10 +350,10 @@ async def test_an_export_covers_a_moment_only_when_it_answers_the_request_made_t
     with pytest.raises(NotFresh, match=r"no usage export made after .* is the exporter running"):
         await usage.asked(wait=0.6)
     request = request_path(out).read_text().strip()
-    assert request == f"{usage._asker}:1"  # asked for
+    assert request == f"{usage.requests.asker}:1"  # asked for
     answered = export(source, out)  # (as the exporter does when asked)
     assert answered.answers == request
-    first = Mark(time.time(), usage._asker, 1)
+    first = Mark(time.time(), usage.requests.asker, 1)
     await usage.covered(first, wait=0)
     second = usage._ask()
     assert second.number == 2 and not usage.covers(answered, second)
@@ -363,20 +365,20 @@ async def test_an_export_covers_a_moment_only_when_it_answers_the_request_made_t
     # not cover it, and one stamped long ago that answers the request does.
     assert not usage.covers(Snapshot(time.time() + 3600, "another:9", later.source), second)
     assert not usage.covers(Snapshot(time.time() + 3600, "", later.source), second)
-    assert usage.covers(Snapshot(0.0, f"{usage._asker}:7", later.source), second)
+    assert usage.covers(Snapshot(0.0, f"{usage.requests.asker}:7", later.source), second)
     # Another process (a restart, the fills-undo command) asks under its own name.
-    other = UsageSource(out, export=True)
+    other = UsageSource(out, export=True, requests=Requests())
     theirs = other._ask()
-    assert theirs.asker != usage._asker and not other.covers(later, theirs)
+    assert theirs.asker != usage.requests.asker and not other.covers(later, theirs)
     assert other.covers(export(source, out), theirs)
     # Where Shijhon cannot write the request, nothing covers the moment:
     # an export is never taken by its time - the exporter's clock may be
     # ahead, a clock may step back - and the check ends there.
-    asked = usage._asked
+    asked = usage.requests.number
     with pytest.raises(NotAsked, match=r"could not be written .*must be writable by Shijhon"):
         unwritable(usage, tmp_path)
-    assert usage._asked == asked
-    assert request_path(out).read_text().strip() == f"{other._asker}:1"  # (as it was)
+    assert usage.requests.number == asked
+    assert request_path(out).read_text().strip() == f"{other.requests.asker}:1"  # (as it was)
     real_ask = usage._ask
     usage._ask = lambda: unwritable(usage, tmp_path, real_ask)  # type: ignore[method-assign]
     with pytest.raises(NotFresh, match="could not be written"):
@@ -395,6 +397,69 @@ async def test_an_export_covers_a_moment_only_when_it_answers_the_request_made_t
         UsageSource(out, export=True).open()
     with pytest.raises(WrongSource, match="another version"):  # (not "none yet")
         await UsageSource(out, export=True).asked(wait=0)
+
+
+@pytest.mark.anyio
+async def test_overlapping_requests_of_two_checks_are_both_answered(tmp_path: Path) -> None:
+    """Two checks of this process ask at one export path at the same time (the cleanup's
+    edition change, the removal of imports): they write their requests under one name, so
+    the export that answers the later answers the earlier too and neither is left waiting
+    for an answer that went to the other. An export answers only the requests written
+    before it began: one asked after it still waits for the next."""
+    source, out = navidrome(tmp_path), tmp_path / "usage.sqlite3"
+    export(source, out)  # (as the exporter's first, before anything was asked)
+    cleanup = configured(out, None)
+    removals = UsageSource(out, export=True)
+    assert cleanup is not None and cleanup is not removals
+    assert cleanup.requests is removals.requests
+    first, second = cleanup._ask(), removals._ask()
+    assert first.asker == second.asker and second.number == first.number + 1
+    answered = export(source, out)  # (the exporter's next look: the later request)
+    assert cleanup.covers(answered, first) and removals.covers(answered, second)
+    await cleanup.covered(first, wait=0)
+    await removals.covered(second, wait=0)
+
+    # Both waiting at once: one export answers both.
+    marks: dict[str, Mark] = {}
+    before = cleanup.requests.number
+    written: list[Mark] = []
+    both = anyio.Event()
+
+    def noted(mark: Mark) -> None:
+        written.append(mark)
+        if len(written) == 2:
+            both.set()
+
+    for usage in (cleanup, removals):
+
+        def counted(real: Any = usage._ask) -> Mark:  # (in a worker thread)
+            mark = real()
+            anyio.from_thread.run_sync(noted, mark)
+            return mark
+
+        usage._ask = counted  # type: ignore[method-assign]
+
+    async def ask(name: str, usage: UsageSource) -> None:
+        marks[name] = await usage.asked(wait=10)
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as group:
+            group.start_soon(ask, "cleanup", cleanup)
+            group.start_soon(ask, "removals", removals)
+            await both.wait()  # (both requests written: the exporter's next look)
+            await anyio.to_thread.run_sync(export, source, out)
+    del cleanup._ask, removals._ask  # type: ignore[method-assign]
+    assert sorted(m.number for m in marks.values()) == [before + 1, before + 2]
+
+    # An export begun between the two requests answers the earlier only.
+    third = cleanup._ask()
+    racing = export(source, out)
+    fourth = removals._ask()
+    assert cleanup.covers(racing, third) and not removals.covers(racing, fourth)
+    with pytest.raises(NotFresh):
+        await removals.covered(fourth, wait=0)
+    later = export(source, out)
+    assert removals.covers(later, fourth) and cleanup.covers(later, third)
 
 
 def test_the_export_is_read_when_both_sources_are_configured(tmp_path: Path) -> None:

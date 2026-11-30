@@ -31,6 +31,11 @@ SUBSONIC = "http://subsonic.org/restapi"
 # Navidrome writes them.
 MANY = "unbounded"
 ADDITIONS: dict[str, tuple[list[tuple[str, str]], list[tuple[str, str, str]]]] = {
+    # (An extension of Child: its own attributes go in its extension.)
+    "NowPlayingEntry": (
+        [("state", "xs:string"), ("positionMs", "xs:long"), ("playbackRate", "xs:double")],
+        [],
+    ),
     "Response": (
         [("type", "xs:string"), ("serverVersion", "xs:string"), ("openSubsonic", "xs:boolean")],
         [],
@@ -219,8 +224,10 @@ def schema() -> xmlschema.XMLSchema:
                     )
                 )
             complex_type.insert(0, sequence)
+        extension = complex_type.find(f"{_q('complexContent')}/{_q('extension')}")
+        owner = extension if extension is not None else complex_type
         for attribute, kind in attributes:
-            complex_type.append(
+            owner.append(
                 ET.Element(_q("attribute"), {"name": attribute, "type": kind, "use": "optional"})
             )
     for new in ET.fromstring(NEW_TYPES):  # noqa: S314 - written here

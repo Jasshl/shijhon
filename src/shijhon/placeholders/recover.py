@@ -78,7 +78,7 @@ async def recover(engine: PlaceholderEngine) -> RecoverReport:
                 }
                 await conn.execute(
                     "INSERT INTO releases (ref, folder, album_id, owned_album_id, title, artist,"
-                    " album_tags, data, created_at) VALUES (?, ?, ?, NULL, ?, ?, ?, '{}', ?)",
+                    " album_tags, data, created_at) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)",
                     [
                         marker.release,
                         layout.relative(path.parent),
@@ -86,6 +86,9 @@ async def recover(engine: PlaceholderEngine) -> RecoverReport:
                         (raw.get("album") or [""])[0],
                         (raw.get("albumartist") or raw.get("artist") or [""])[0],
                         json.dumps(album_tags),
+                        # (A licensed release's license and source, from its files: its
+                        # credit is listed again. The rest of the record is the catalog's.)
+                        json.dumps(tagging.credit_of(raw)),
                         now,
                     ],
                 )

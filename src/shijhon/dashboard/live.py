@@ -54,26 +54,6 @@ class Target:
     interim: Callable[[Any, Any], Any] | None = None
 
 
-def _pass_mode(current: Any, wanted: Any) -> bool:
-    """The library pass reads its mode when a run starts: between dry run and on it changes
-    from the next run. "Off" stops it only at startup (set live, the next run would fill)
-    and a pass that started off is not running: both need a restart."""
-    return bool(current != "off" and wanted != "off")
-
-
-def _pass_interim(current: Any, wanted: Any) -> Any:
-    """ "off" chosen while the pass runs "on" makes it fill nothing from
-    its next run - dry runs until the restart turns it off. (A run under way keeps the mode
-    it started with: LibraryPass.run_once reads it once.)"""
-    return "dry_run" if current == "on" and wanted == "off" else None
-
-
-def _policy(section: Any) -> Any:
-    from shijhon.fill.fills import FillPolicy
-
-    return FillPolicy(section.auto_min_songs, section.auto_min_share)
-
-
 def _same(key: str) -> Callable[[Any], Any]:
     return lambda section: getattr(section, key)
 
@@ -134,6 +114,17 @@ LIVE: dict[tuple[str, str], tuple[Target, ...]] = {
     ("search", "budget_seconds"): (
         Target("additions.budget", _same("budget_seconds"), optional=True),
     ),
+    # Read at every saved list's read, and at every radio answered from a whole list.
+    ("search", "radio_max_age_days"): (
+        Target(
+            "additions.discographies.radio_max_age",
+            lambda section: section.radio_max_age_days * 86400,
+            optional=True,
+        ),
+    ),
+    ("search", "radio_varied_picks"): (
+        Target("radio.varied", _same("radio_varied_picks"), optional=True),
+    ),
     ("delivery", "user_download_burst"): (
         Target("download_first.limits.burst", _same("user_download_burst"), optional=True),
     ),
@@ -166,6 +157,10 @@ LIVE: dict[tuple[str, str], tuple[Target, ...]] = {
     # Read for every answer opened, and as each one goes to an app.
     ("delivery", "keep_streamed_audio"): (
         Target("deliverer.retention.enabled", _same("keep_streamed_audio"), optional=True),
+    ),
+    # Read as each conversion is decided.
+    ("delivery", "stream_conversions"): (
+        Target("interceptor.conversions.limit", _same("stream_conversions"), optional=True),
     ),
     ("delivery", "download_timeout_seconds"): (
         Target("download_first.timeout", _same("download_timeout_seconds")),
@@ -212,20 +207,8 @@ LIVE: dict[tuple[str, str], tuple[Target, ...]] = {
             "new_releases.artists_per_day", _same("new_releases_artists_per_day"), optional=True
         ),
     ),
-    # [fill]: the fills and the library pass read these on every use (None without a
-    # catalog or with filling off).
-    ("fill", "auto_min_songs"): (Target("fills.policy", _policy, optional=True),),
-    ("fill", "auto_min_share"): (Target("fills.policy", _policy, optional=True),),
-    ("fill", "auto_pick"): (Target("fills.auto_pick", _same("auto_pick"), optional=True),),
-    ("fill", "library_pass"): (
-        Target(
-            "library_pass.mode",
-            _same("library_pass"),
-            optional=True,
-            live_if=_pass_mode,
-            interim=_pass_interim,
-        ),
-    ),
+    # [fill]: the fills and the background check read these on every use (None without a
+    # catalog or with completing albums off).
     ("fill", "open_budget_seconds"): (
         Target("fills.budget", _same("open_budget_seconds"), optional=True),
     ),
@@ -238,7 +221,7 @@ LIVE: dict[tuple[str, str], tuple[Target, ...]] = {
         Target("fills.pause", _same("background_pause_seconds"), optional=True),
         Target("library_pass.pause", _same("background_pause_seconds"), optional=True),
     ),
-    # Read before every release the pass reads again.
+    # Read before every release the background check reads again.
     ("fill", "refresh_track_lists"): (
         Target("library_pass.track_lists.enabled", _same("refresh_track_lists"), optional=True),
     ),
@@ -247,7 +230,7 @@ LIVE: dict[tuple[str, str], tuple[Target, ...]] = {
         ("cleanup", key): (Target(f"cleanup.{key}", _same(key), optional=True),)
         for key in ("mode", "unused_days", "catalog_albums", "fills")
     },
-    # From the pass's next wait (the one running keeps its length).
+    # From the background check's next wait (the one running keeps its length).
     ("fill", "pass_interval_hours"): (
         Target(
             "library_pass.interval_seconds", lambda s: s.pass_interval_hours * 3600, optional=True

@@ -136,7 +136,7 @@ async def settle(w: World, name: str, job_id: str, state: str) -> dict[str, Any]
         status = await w.imports.status(owner, job_id, limit=500)
         if status["state"] == state:
             return status
-        assert status["state"] not in ("paused", "cancelled"), status
+        assert status["state"] not in ("paused", "canceled"), status
         assert await w.imports.tick(), status
     pytest.fail(f"The import did not reach {state}")
 
