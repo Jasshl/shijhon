@@ -27,6 +27,7 @@ def world(
     nd = navidrome_factory()
     write_album(nd.music, simple_album("Folder Band", "Folder Record", 1))
     nd.scan(full=True)
+    nd.wait_artwork()  # (cover IDs settle: answers are compared with Navidrome's)
     with delivery_world(nd, tmp_path_factory.mktemp("folders")) as w:
         w.add_source(w.addon("Folder source"))
         yield w

@@ -1036,7 +1036,9 @@ async def test_more_samples_than_a_native_file_takes_stop_its_scans_early(
 ) -> None:
     """Segments each acceptable, more samples in all than the limit: the join copies the
     audio out by ffmpeg, and at once today's MP4 is served."""
-    monkeypatch.setattr(dash_module.native, "MAX_SAMPLES", 100)
+    # (Fewer than the 6 s of FLAC hold whatever ffmpeg made them: 58 frames by 6.1, 259 by
+    # 9.0.)
+    monkeypatch.setattr(dash_module.native, "MAX_SAMPLES", 20)
     found = await joined(Dash(tmp_path / "joined", FFMPEG), link(Server(dash_audio("unit-cap", 6))))
     assert found.content_type == "audio/flac"
     async with anyio.create_task_group() as group:

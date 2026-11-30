@@ -343,6 +343,7 @@ def world(
     for album in OWNED:
         write_album(nd.music, album)
     nd.scan(full=True)
+    nd.wait_artwork()  # (cover IDs settle: answers are compared with Navidrome's)
     with delivery_world(nd, tmp_path_factory.mktemp("contract"), catalog=replay.catalog()) as w:
         prepare_collection(nd, w.server)
         yield w

@@ -108,12 +108,14 @@ def ffmpeg_copy(fx: Fixture, folder: Path) -> Path:
     return out
 
 
-def decoded(path: Path) -> tuple[str, int, str]:
+def decoded(path: Path, edits: bool = True) -> tuple[str, int, str]:
     """ffmpeg's whole decode: a digest of the PCM, how many samples, and its messages (with
-    those of a seek near the end)."""
+    those of a seek near the end). ``edits`` False: an M4A's every sample, its edit list
+    left aside."""
+    raw = [] if edits or path.suffix != ".m4a" else ["-ignore_editlist", "1"]
     run = subprocess.run(
-        ["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0", "-ac", "2",
-         "-f", "s16le", "-"],
+        ["ffmpeg", "-v", "error", "-nostdin", *raw, "-i", str(path), "-map", "0:a:0",
+         "-ac", "2", "-f", "s16le", "-"],
         capture_output=True, check=True,
     )  # fmt: skip
     seek = subprocess.run(
@@ -133,23 +135,29 @@ def test_the_native_file_is_the_audio_ffmpeg_s_copy_has(kind: str, tmp_path: Pat
     path = tmp_path / f"native{made.suffix}"
     path.write_bytes(data)
     today = ffmpeg_copy(fx, tmp_path)
-    md5, samples, said = decoded(path)
-    assert said == ""  # (decoded whole and sought without a message)
-    assert (md5, samples) == decoded(today)[:2]  # the same audio, sample for sample
+    assert decoded(path)[2] == ""  # (decoded whole and sought without a message)
+    # The same audio, sample for sample. (An M4A's edit list aside: ffmpeg before 7 writes
+    # its copy's otherwise - 5.1 keeps the AAC priming in it - and reads only its start;
+    # test_an_edit_that_ends_early_is_copied_with_its_length checks the edit.)
+    assert decoded(path, edits=False)[:2] == decoded(today, edits=False)[:2]
     mine, theirs = mutagen.File(path), mutagen.File(today)
     assert mine is not None and theirs is not None
-    assert abs(mine.info.length - theirs.info.length) < 0.03
+    # (An M4A tells its length exactly: ffmpeg 6.1's ALAC copy says 19.97 s.)
+    length = SECONDS if made.suffix == ".m4a" else theirs.info.length
+    assert abs(mine.info.length - length) < 0.03
     assert abs(made.seconds - SECONDS) < 0.1
     assert tagging.raw_tags(path).get(tagging.MARKER_TRACK) == TAGS[tagging.MARKER_TRACK]
     assert made.form == finalform.Prepared(made.suffix[1:], RECIPE.tags, made.tag_space)
     if kind == "flac":
         # The very frames ffmpeg's copy holds, after the head.
         assert today.read_bytes().endswith(data[len(made.head) :])
-        assert subprocess.run(["flac", "-t", "-s", str(path)]).returncode == 0
         assert isinstance(mine, FLAC) and mine.seektable is not None
         points = mine.seektable.seekpoints
         assert len(points) == len(fx.segments)  # a point where each segment's audio is
         assert [p.byte_offset for p in points] == [sum(made.sizes[:n]) for n in range(len(points))]
+        if (reference := shutil.which("flac")) is None:
+            pytest.skip("the reference decoder's check needs the flac tool")
+        assert subprocess.run([reference, "-t", "-s", str(path)]).returncode == 0
     if kind in ("aac", "alac"):
         assert data.find(b"moov") < data.find(b"mdat") and b"moof" not in data  # fast start
     if kind == "mp3":

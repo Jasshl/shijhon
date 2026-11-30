@@ -83,10 +83,12 @@ def served(tmp_path: Path, pause: Pause) -> Iterator[Path]:
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    for _ in range(500):
-        if (state / control.SOCKET).exists():
+    for _ in range(500):  # (until it listens: its path is there a moment before)
+        try:
+            control.connect(state).close()
             break
-        anyio.run(anyio.sleep, 0.01)
+        except control.Unreachable:
+            anyio.run(anyio.sleep, 0.01)
     try:
         yield state
     finally:

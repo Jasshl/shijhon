@@ -41,6 +41,7 @@ KEY = bytes(range(16))  # the made-up key of ``encrypted``
 IV = bytes(range(16, 32))  # its stated IV (``iv="stated"``)
 _FMP4 = ["-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4"]
 _AAC = ["-c:a", "aac", "-b:a", "128k"]
+_FLAC = ["-c:a", "flac", "-strict", "experimental"]  # (FLAC in MP4: experimental before 6.0)
 LAYOUTS = {
     "fmp4": [*_AAC, *_FMP4, "-hls_segment_filename", "seg_%d.m4s"],
     "ts": [*_AAC, "-hls_segment_filename", "seg_%d.ts"],
@@ -50,7 +51,7 @@ LAYOUTS = {
         "-hls_segment_filename", "all.mp4",
     ],
     "mp3": ["-c:a", "libmp3lame", "-b:a", "192k", "-hls_segment_filename", "seg_%d.ts"],
-    "flac": ["-c:a", "flac", *_FMP4, "-hls_segment_filename", "seg_%d.m4s"],
+    "flac": [*_FLAC, *_FMP4, "-hls_segment_filename", "seg_%d.m4s"],
     "opus": ["-c:a", "libopus", "-b:a", "128k", *_FMP4, "-hls_segment_filename", "seg_%d.m4s"],
     "ac3": ["-c:a", "ac3", "-b:a", "384k", "-hls_segment_filename", "seg_%d.ts"],
     "eac3": ["-c:a", "eac3", "-b:a", "384k", "-hls_segment_filename", "seg_%d.ts"],
@@ -65,13 +66,15 @@ _MASTER = [
     "-map", "0:a", "-map", "0:a", "-map", "0:a",
     "-c:a:0", "aac", "-b:a:0", "96k", "-ar:a:0", "22050",
     "-c:a:1", "aac", "-b:a:1", "256k",
-    "-c:a:2", "flac",
+    "-c:a:2", "flac", "-strict", "experimental",
     "-hls_segment_type", "fmp4", "-var_stream_map", "a:0 a:1 a:2",
     "-master_pl_name", "out.m3u8", "-hls_fmp4_init_filename", "init_%v.mp4",
     "-hls_segment_filename", "s_%v_%d.m4s",
 ]  # fmt: skip
 # The media playlists of ``master``'s variants: AAC 96k, AAC 256k, FLAC.
 AAC_96, AAC_256, FLAC = "v_0.m3u8", "v_1.m3u8", "v_2.m3u8"
+# Their codecs, as packagers name them (ffmpeg 6.1 names none for FLAC).
+_CODECS = {AAC_96: "mp4a.40.2", AAC_256: "mp4a.40.2", FLAC: "fLaC"}
 _URI = re.compile(r'URI="([^"]*)"')
 
 
@@ -101,10 +104,21 @@ def hls_audio(seed: str, seconds: float = 6, layout: str = "fmp4") -> Path:
                 ],
                 check=True, cwd=partial,
             )  # fmt: skip
+            if layout == "master":
+                _name_codecs(partial / "out.m3u8")
         if folder.exists():
             shutil.rmtree(folder)
         partial.rename(folder)
     return folder
+
+
+def _name_codecs(master: Path) -> None:
+    """Each variant of ``master`` with its codec named (``CODECS``), as ``_CODECS`` has it."""
+    lines = master.read_text().splitlines()
+    for at, line in enumerate(lines[:-1]):
+        if line.startswith("#EXT-X-STREAM-INF:") and "CODECS=" not in line:
+            lines[at] = f'{line},CODECS="{_CODECS[lines[at + 1].strip()]}"'
+    master.write_text("\n".join([*lines, ""]))
 
 
 def _parts(source: Path, folder: Path, first: str, second: str) -> None:

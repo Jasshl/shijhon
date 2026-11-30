@@ -285,7 +285,9 @@ ADDING: list[tuple[str, str, Any]] = [
     ("a share of an album", "createShare", {"id": A}),
     ("a download", "download", {"id": S}),
     ("a stream in another format", "stream", {"id": S, "format": "mp3"}),
-    ("a stream at a lower bitrate", "stream", {"id": S, "maxBitRate": "128"}),
+    # (Below the made-up FLAC's rate, whichever ffmpeg made it: ffmpeg 6.1's is about 128
+    # kbit/s, which Navidrome would serve as it is - no use.)
+    ("a stream at a lower bitrate", "stream", {"id": S, "maxBitRate": "64"}),
     ("a transcoded stream", "getTranscodeStream",
      {"mediaId": S, "mediaType": "song", "transcodeParams": "x"}),
 ]  # fmt: skip

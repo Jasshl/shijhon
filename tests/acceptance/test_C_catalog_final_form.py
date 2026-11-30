@@ -188,7 +188,8 @@ def test_a_catalog_song_played_before_its_commit_is_its_library_file(
     for asked in (song, ident):
         after = stream(client, asked, f"bytes={middle + 1000}-{middle + 1999}")
         assert after.status_code == 206 and after.content == expected[middle + 1000 : middle + 2000]
-        assert after.headers["etag"] == tag
+        # (Without one: Navidrome's own answer from the library file, once it is kept.)
+        assert after.headers.get("etag") in (tag, None)
     path = kept(world, ident)
     assert path.read_bytes() == expected
     assert tagging.raw_tags(path)  # (a library file with its tags)

@@ -136,6 +136,7 @@ def world_with(
     for album in albums:
         write_album(nd.music, album)
     nd.scan(full=True)
+    nd.wait_artwork()  # (cover IDs settle: answers are compared with Navidrome's)
     fill = {
         "enabled": True,
         "open_budget_seconds": 15,

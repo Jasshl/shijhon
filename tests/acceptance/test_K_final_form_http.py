@@ -469,7 +469,8 @@ def test_a_first_request_mid_file_asks_the_add_on_twice_at_once(
     song, fakes, source = song_of(world, [a], key, form, seconds=30)
     expected = world.final_form(song, source)
     total, middle = len(expected), len(expected) // 2
-    fakes[a].first_byte_delay = 0.3
+    # (Long enough that a slow machine's own time stays well below a second wait.)
+    delay = fakes[a].first_byte_delay = 1.0
     began = time.monotonic()
     answer = stream(world, song, {"range": f"bytes={middle}-"})
     took = time.monotonic() - began
@@ -477,8 +478,8 @@ def test_a_first_request_mid_file_asks_the_add_on_twice_at_once(
     assert answer.headers["content-range"] == f"bytes {middle}-{total - 1}/{total}"
     asked = a.requests("audio")
     assert len(asked) == 2 and {r["range"] for r in asked} >= {"bytes=0-131071"}
-    assert abs(asked[0]["at"] - asked[1]["at"]) < 0.15  # (together, not in turn)
-    assert took < 0.3 * 2  # (one answer's wait, not two)
+    assert abs(asked[0]["at"] - asked[1]["at"]) < delay / 2  # (together, not in turn)
+    assert took < delay * 2  # (one answer's wait, not two)
     fakes[a].first_byte_delay = 0.0
 
 

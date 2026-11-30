@@ -483,7 +483,9 @@ def test_byte_ranges_of_more_samples_than_a_native_file_takes_keep_today_s_mp4(
     """(The samples are counted as each segment's first bytes are read: past the limit no
     more are taken, and the song is served as before.)"""
     a, _ = a_and_b
-    monkeypatch.setattr("shijhon.delivery.native.MAX_SAMPLES", 100)
+    # (Fewer than the 6 s of FLAC hold whatever ffmpeg made them: 58 frames by 6.1, 259 by
+    # 9.0.)
+    monkeypatch.setattr("shijhon.delivery.native.MAX_SAMPLES", 20)
     song, _, _ = dash_song(world, "s-ranges-cap", a, layout="ranges")
     whole = stream(world, song)
     assert whole.status_code == 200 and whole.headers["content-type"] == "audio/mp4"

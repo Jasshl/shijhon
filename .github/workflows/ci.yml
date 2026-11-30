@@ -25,13 +25,15 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: ${{ matrix.python }}
+      # flac: the reference decoder's check of a native FLAC (skipped without it).
       - name: System tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg flac
+      # The generated audio is made by tests/harness: a change there makes it anew.
       - name: Cache Navidrome binary and generated audio
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/shijhon
-          key: shijhon-test-cache-${{ runner.os }}-navidrome-0.64.2
+          key: shijhon-test-cache-${{ runner.os }}-navidrome-0.64.2-${{ hashFiles('tests/harness/**') }}
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
@@ -74,7 +76,7 @@ jobs:
       - name: Invented music and an account's password
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-          music=$RUNNER_TEMP/music/Smoke Test Artist/Smoke Test Album
+          music="$RUNNER_TEMP/music/Smoke Test Artist/Smoke Test Album"
           mkdir -p "$music"
           ffmpeg -loglevel error -f lavfi -i sine=frequency=440:duration=8 \
             -metadata title="Invented Smoke Song" -metadata artist="Smoke Test Artist" \
@@ -94,4 +96,9 @@ jobs:
       - name: Logs
         if: failure()
         working-directory: packaging
-        run: docker compose logs --no-color
+        run: |
+          if [ -f .env ]; then
+            docker compose logs --no-color
+          else
+            echo "No packaging/.env: setup.sh did not reach Docker Compose."
+          fi
