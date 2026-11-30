@@ -72,6 +72,7 @@ TIME = re.compile(r'<time datetime="\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ" data-time="
 TIME_SCRIPT = f'<script src="{PATH}/static/times.js" defer></script>'
 FIND_SCRIPT = f'<script src="{PATH}/static/settings_find.js" defer></script>'
 DIAGNOSTICS_SCRIPT = f'<script src="{PATH}/static/diagnostics.js" defer></script>'
+COPY_SCRIPT = f'<script src="{PATH}/static/copy.js" defer></script>'
 
 
 def shown(page: str) -> str:
@@ -380,9 +381,12 @@ def test_every_page_renders(admin: Browser) -> None:
         # without it.)
         assert f'action="{PATH}/settings/find"' in html
         assert (FIND_SCRIPT in html) == (page in SERVER_PAGES), page
-        # (Diagnostics has its Copy report button's.)
-        scripts = (TIME_SCRIPT, FIND_SCRIPT) + (
-            (DIAGNOSTICS_SCRIPT,) if page == "diagnostics" else ()
+        # (Diagnostics has its Copy report button's, and the Add-ons page's first steps the
+        # Copy button's beside the demo add-on's address.)
+        scripts = (
+            (TIME_SCRIPT, FIND_SCRIPT)
+            + ((DIAGNOSTICS_SCRIPT,) if page == "diagnostics" else ())
+            + ((COPY_SCRIPT,) if page == "addons" else ())
         )
         assert "<script" not in functools.reduce(lambda text, s: text.replace(s, ""), scripts, html)
         assert "built-in method" not in html and "bound method" not in html  # no Python objects

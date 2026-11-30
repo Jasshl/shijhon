@@ -12,7 +12,9 @@ docker buildx build --platform linux/amd64 --load -t shijhon:amd64 .   # for ano
 ```
 
 The image runs as a non-root user, needs no capabilities and works with a read-only root
-filesystem and a temporary `/tmp`. The Compose file pulls the published image of its
+filesystem and a temporary `/tmp`. It lists the packages it holds in
+`/usr/share/doc/shijhon/`, and the release on GitHub has the same lists
+([NOTICE](../../NOTICE) says why). The Compose file pulls the published image of its
 release. With `compose.build.yaml` ([building the image](../deployment.md#shijhons-image))
 it builds one with the Compose project's name instead, as `shijhon:local` by default, or
 `<name>:local` with another `COMPOSE_PROJECT_NAME`, so that each installation on a machine
@@ -88,6 +90,28 @@ Trusting Shijhon makes Navidrome accept a user header from it (`Remote-User`, it
 - When Navidrome cannot say whether credentials are good, requests are answered with HTTP
   502 and the log says why.
 
+## Under a path in detail
+
+With `[server] path_prefix` ([under a path of your address](../deployment.md#under-a-path-of-your-address)),
+Shijhon answers "not found" to any other path and never sends one on to Navidrome. It reads
+the prefix from its configuration only, never from a header such as `X-Forwarded-Prefix`.
+The dashboard's cookies are limited to its path, and Navidrome's player cookie to the music
+path, so the other applications on the host do not receive them. Diagnostics shows the
+address for apps with the path, and for agent access Shijhon adds the prefix itself.
+`./setup.sh` reads both settings when it runs again: it reaches Compose's Navidrome under
+its path, checks Shijhon under the prefix and prints the addresses with it. An address of
+your own Navidrome given to it may carry that Navidrome's `BaseURL` as its path.
+
+### Navidrome under another path
+
+Navidrome may also stay at the root, or under another path: `[navidrome] url` always
+carries Navidrome's own `BaseURL`, and Shijhon maps the one path to the other. Two things
+then differ, and Shijhon says so in its log at startup. Navidrome's web interface does not
+work through Shijhon, because Navidrome tells the browser its own path. The image addresses
+and share links Navidrome writes into its answers carry its own path too, unless you set
+Navidrome's `ShareURL` to Shijhon's public address with the prefix, such as
+`https://example.com/music`.
+
 ## The usage export in detail
 
 The `usage-export` service runs Shijhon's image with no network access, with Navidrome's
@@ -149,6 +173,16 @@ saves it in `packaging/.env` when no `COMPOSE_FILE` is specified. An explicit
 `COMPOSE_FILE` in the shell or `.env` takes precedence; keep the intended set in `.env` for
 future commands. The overlay refuses a missing host directory, exposes published originals
 read-only to Navidrome and enables imports in Shijhon.
+
+## Health checks in detail
+
+Apps can use the library ([health and readiness](../deployment.md#health-and-readiness))
+once Shijhon's service account signs in to Navidrome, the configured library is there and
+Shijhon has read it once. `shijhon check --url` gives Shijhon's address when it isn't the
+configuration's. The body of `/health` holds the states `navidrome`, `library`, `writes`,
+`catalog` and `audio`, and Shijhon looks at Navidrome for it at most every ten seconds,
+however often it is asked. The Compose file's health check asks it at the configuration's
+address with `python -m shijhon.health --config /config/shijhon.toml`.
 
 ## Restarting and stopping
 
@@ -301,7 +335,10 @@ Upgrading from 0.1.0b1: apps show each account's **All**
 
 ## Backups in detail
 
-The overview is in [the deployment guide](../deployment.md#backups).
+The overview is in [the deployment guide](../deployment.md#backups). Besides the two
+databases, the placeholder files and the configuration file, a set holds a `README.txt` and
+a `manifest.json` with the versions, counts and every file's size and checksum. The job
+prints where the set went, what it holds and how large it is.
 
 **Who does what.** The backup job (`shijhon backup`) is a process of its own: the `backup`
 container in Compose, the `shijhon-backup` unit on NixOS. It reads Shijhon's state,
@@ -336,7 +373,9 @@ Anything else, an observer that cannot read included, makes the attempt not coun
 three attempts the backup fails and says why. Then the job
 tells Shijhon to go on, and counts the set only when the same pause answers: one that ran
 out (after 30 s), a dropped connection, or a Shijhon or listener that started again
-meanwhile all make the attempt not count. Both databases are copied afterwards with
+meanwhile all make the attempt not count. The pause lasted about 30 ms in a measurement with 300
+placeholders; a much larger placeholder folder pauses longer, since the job looks at every
+file during it. Both databases are copied afterwards with
 SQLite's online backup from their read transactions, so each is as it was at the set's
 moment, and checked with SQLite's integrity check. With Shijhon stopped, the job holds
 Shijhon's writer lock for the moment instead. A state folder without the lock file (one
@@ -378,7 +417,8 @@ databases and the placeholder files not shared with the newest set - and does no
 when the backups folder has less free space, plus 256 MB to spare; before each further copy
 it asks again, so a link that cannot be made never eats into that margin. The backups folder
 must be outside Shijhon's state, Navidrome's data and the music folder: the job refuses one
-that overlaps them.
+it can see overlapping them, but inside a container it cannot see every path of the host,
+so check it yourself.
 
 **A stop.** A backup that fails or is stopped leaves no folder under a set's name, and
 nothing of the installation is changed: it only reads. What it leaves under a temporary

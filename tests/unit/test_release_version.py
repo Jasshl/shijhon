@@ -74,28 +74,21 @@ def test_the_demo_compose_file_runs_this_release_with_the_demo_add_on(
         "demo-owner",
         "demo-navidrome",
         "demo-shijhon",
-        "demo-addon",
     ]
-    # The demo add-on is built from its own checkout (nothing is pulled for it).
-    assert "context: ${DEMO_ADDON_CONTEXT:-../../shijhon-addon-demo}" in compose
+    assert "build:" not in compose  # (nothing is built: the demo add-on is in Shijhon)
     main = (REPO / "packaging" / "compose.yaml").read_text().split("\nservices:\n")[1]
     main = main.split("\nnetworks:\n")[0]
     assert not set(services) & set(re.findall(r"^  ([a-z][a-z-]*):$", main, flags=re.M)) - {
         "default"
     }
-    start = "docker compose -p shijhon-demo -f packaging/compose.demo.yaml up -d --build"
+    start = "docker compose -p shijhon-demo -f packaging/compose.demo.yaml up -d"
     stop = "docker compose -p shijhon-demo down --volumes"
     guide = (REPO / "docs" / "quick-start.md").read_text()
     for text in (compose, guide):
         assert start in text and stop in text
         assert "docker compose -f packaging/compose.demo.yaml" not in text
-    # Its configuration loads, lists the demo add-on's service and chooses its catalog.
+    # Its configuration loads with no add-on and no catalog: the first steps add the demo.
     monkeypatch.setenv("SHIJHON_NAVIDROME__PASSWORD", "chosen-by-whoever-starts-it")
     settings = load_settings(REPO / "packaging" / "demo" / "shijhon.toml")
-    assert settings.addons is not None
-    name = "Demo: free music (Internet Archive)"
-    assert [(a.name, a.base_url.get_secret_value(), str(a.reach)) for a in settings.addons] == [
-        (name, "http://demo-addon:8080", "private")
-    ]
-    assert (settings.catalog.kind, getattr(settings.catalog, "addon", "")) == ("addon", name)
+    assert settings.addons is None and settings.catalog.kind == "none"
     assert settings.navidrome.user == "admin"

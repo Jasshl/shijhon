@@ -18,18 +18,14 @@ These are the limits you are likely to run into. Narrower cases are in the
   artist and album or by folders. Navidrome's own API (its web interface, and apps set up
   as a Navidrome server rather than a Subsonic one) shows your library without catalog
   results.
-- **Apps that sync the library and search on the device** show no catalog results. Their
-  listeners add catalog albums with **Search catalog** on the dashboard's Collection page
-  ([collection](collection.md#search-the-catalog)), and the app shows them after its next
-  sync.
-- **Shijhon adds music to one library.** It writes into the library its configuration
-  names (`[navidrome] library_id`, the first one by default). An account keeps access to
-  the other Navidrome libraries it may read, and apps show their music as before
-  ([library visibility](reference/library-visibility.md#complete-query-generations)).
+- **Apps that sync the library and search on the device** show no catalog results. Add
+  catalog albums on the dashboard's Collection page instead
+  ([collection](collection.md#search-the-catalog)); the app shows them after its next sync.
+- **Shijhon adds music to one library**, the first one unless `[navidrome] library_id`
+  names another. Apps show the other libraries' music as before.
 - **Shijhon supports Navidrome 0.64.2**, the only version it is tested with.
-- **Under a path of your address, Navidrome's web interface needs the same path.** When
-  Navidrome's `BaseURL` is not Shijhon's path prefix, apps and the dashboard work, but
-  Navidrome's web interface does not open through Shijhon
+- **Under a path of your address, Navidrome's web interface needs the same path** as its
+  `BaseURL` to open through Shijhon
   ([details](deployment.md#under-a-path-of-your-address)).
 - **It needs a Linux host.** Docker Desktop on macOS and Windows is for a first look only.
   Keep the databases in Docker volumes, the default. In a folder on the Mac or Windows
@@ -40,17 +36,13 @@ These are the limits you are likely to run into. Narrower cases are in the
 
 ## Playback and downloads
 
-- **HLS playlists in several parts do not play.** A playlist whose parts do not follow
-  each other (an `#EXT-X-DISCONTINUITY`, or another `#EXT-X-MAP`, after its first segment),
-  such as one with an inserted clip, is not joined, and the next add-on is asked: joining
-  such parts without converting them does not keep their timing exactly. Other HLS links
-  play ([details](reference/add-on-protocol.md#hls-links)).
+- **HLS playlists in several parts do not play**, such as one with an inserted clip. The
+  next add-on is asked instead. Other HLS links play
+  ([details](reference/add-on-protocol.md#hls-links)).
 - **Navidrome's transcoding settings and bitrate limits don't apply to songs streamed from
   add-ons.** Those songs play the add-on's audio as it is, unless the app itself asks for
-  another format or bitrate. When it does, and you changed Navidrome's transcoding command
-  for that format or set a transcoding or bitrate limit for the app's player, the song is
-  downloaded first so that Navidrome applies them. Once a song's audio is saved in the
-  library, Navidrome's settings apply again.
+  another format or bitrate. Once a song's audio is saved in the library, Navidrome's
+  settings apply again.
 - **A song below your minimum audio quality can still play from its own file**, for
   example when the app asks for a conversion or sets a bitrate limit. When it plays from
   the add-ons instead, it takes as long to start as a catalog song
@@ -59,21 +51,14 @@ These are the limits you are likely to run into. Narrower cases are in the
   conversion, a download, a share link or someone else's play
   ([details](reference/known-gaps.md#music-imports)).
 - **Some conversions still start late.** Shijhon converts a stream into MP3, Opus or AAC
-  as the add-on's audio arrives, but a conversion to FLAC, a stream that starts at a
-  `timeOffset`, an M4A file whose index comes after its audio, an Ogg Opus or Vorbis file
-  and a fragmented MP4 with lossy audio (only the whole file tells Navidrome their
-  bitrate), and a conversion past
-  [`stream_conversions`](configuration.md#delivery) are fetched whole first. If that fetch
-  fails, the song plays in the add-on's own format. A converted stream has no length and
-  can't be seeked by range, as with Navidrome's own conversions; apps that seek in it ask
-  again from an offset, which is fetched whole first too.
+  as the add-on's audio arrives, but a conversion to FLAC, one that starts at an offset,
+  one of some file types ([which](reference/settings.md#delivery)) and one past
+  [`stream_conversions`](configuration.md#delivery) fetch the whole file first. If that
+  fetch fails, the song plays in the add-on's own format.
 - **Apps are told a streamed song is FLAC.** Until its audio is saved in the library,
-  Navidrome only knows the song's silent placeholder, which is a FLAC file, and song lists
-  describe it so. The audio an app actually gets is in whatever format the add-on sends,
-  with its real type. While the song plays from an add-on, its "now playing" entry
-  (`getNowPlaying`) for that account and player carries the real format and bitrate, so an
-  app that shows what is playing from there shows them; an app that shows the song's
-  listing shows FLAC.
+  Navidrome only knows the song's silent placeholder, which is a FLAC file. The audio an
+  app actually gets is in whatever format the add-on sends, and an app that shows what is
+  playing from the server's "now playing" list shows its real format.
 - **Archive downloads** (a whole album, artist or playlist) that would contain silent
   placeholders are refused. A share link prepares its missing audio in batches, so
   opening it again prepares more
@@ -105,10 +90,10 @@ These are the limits you are likely to run into. Narrower cases are in the
   or playing one of them answers "not found", and adds nothing, until the app has loaded
   the album again and uses one of the chosen edition's songs
   ([details](reference/known-gaps.md#library-writes-and-the-cleanup)).
-- **An album that is not completed has your songs only, and there is no edition to choose for it.** To complete one yourself, add its missing songs to your library.
-  For an album without a match, the catalog's versions of it are separate albums in
-  searches and on artist pages. An album an administrator chose not to complete hides
-  every catalog album of its name and artist instead.
+- **An album that is not completed has your songs only.** To complete one yourself, add
+  its missing songs to your library. The catalog's versions of an album without a match are
+  separate albums in searches and on artist pages; an album an administrator chose not to
+  complete hides them instead.
 - **Apps that read Navidrome directly see a completed album's added songs only once
   someone has used one of them.** Until then the songs exist only in Shijhon's answers, so
   such an app shows your own songs alone.
@@ -128,7 +113,7 @@ These are the limits you are likely to run into. Narrower cases are in the
   once a week while a release is new, the background check adds tracks the catalog added
   and corrects the length of songs that have no audio yet. Other catalog changes are not
   followed, no song is removed, and an album whose own files changed after songs were
-  added to it is left as it is and listed under Needs a look
+  added to it is left as it is
   ([how it works](how-it-works.md#track-lists-read-again)).
 - **New releases show in the newest albums of apps that ask the server for them.** An app
   that builds its own list of recent albums from a synced copy of the library shows them

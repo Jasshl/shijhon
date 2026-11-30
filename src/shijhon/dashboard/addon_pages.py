@@ -20,6 +20,7 @@ from markupsafe import Markup
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
+from shijhon import demo
 from shijhon.catalog import plugin
 from shijhon.catalog.addon import AddonCatalog
 from shijhon.config import Settings
@@ -63,10 +64,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-
-# A separate add-on for a first look, with real Creative Commons music (its own
-# repository): the first steps point a new installation's administrator to it.
-DEMO_ADDON_URL = "https://github.com/Jasshl/shijhon-addon-demo"
 
 FAILING_IN_A_ROW = 3  # failures without a success before an add-on shows "Error"
 
@@ -875,7 +872,7 @@ class AddonPages(DashboardCore):
             plan=self._plan(addons, session),
             choosing=choosing,
             steps=await self._first_steps(addons, catalog.kind != plugin.NONE, bool(in_use)),
-            demo_addon_url=DEMO_ADDON_URL,
+            demo_address=demo.MANIFEST,
             test=self._test_shown(session),
             # A test needs a catalog to search and an add-on that is on to ask.
             test_ready=bool(self.services and self.services.catalog)
@@ -891,9 +888,13 @@ class AddonPages(DashboardCore):
         """What a new installation's administrator has done of the three steps to music
         from outside the library - an add-on added, a catalog chosen (``chosen``; in use:
         ``running``), a test song played - or None once all three are done. An installation
-        whose add-ons have delivered audio has played its song, test or not."""
+        whose add-ons have delivered audio has played its song, test or not. Hidden for
+        good once an administrator chose Don't show again."""
         assert self.saved is not None and self.services is not None
-        played = "test_song" in await self.saved.section(FIRST_STEPS)
+        done = await self.saved.section(FIRST_STEPS)
+        if "hidden" in done:  # Don't show again
+            return None
+        played = "test_song" in done
         if not played:
             for addon in addons:
                 stats = self.services.sources.stats(addon.id)
@@ -915,6 +916,13 @@ class AddonPages(DashboardCore):
                 del self._tests[key]
         found: test_song.Result | None = self._tests.get(session.token_hash)
         return found
+
+    async def addons_first_steps(self, request: Request, session: Session) -> Response:
+        """Don't show again: the first steps are hidden for good, for every administrator."""
+        assert self.saved is not None
+        await self.saved.put(FIRST_STEPS, {"hidden": True}, session.username)
+        log.info("dashboard: %s hid the first steps", printable(session.username))
+        return self._see("/addons")
 
     async def addons_test_song(self, request: Request, session: Session) -> Response:
         """ "Play a test song": the catalog's first song for what was typed (or the result

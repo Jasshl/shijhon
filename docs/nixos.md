@@ -89,11 +89,11 @@ Neither of these has been tried yet.
    systemctl status navidrome shijhon-prepare shijhon-accounts shijhon shijhon-usage-export
    ```
 
-   Shijhon is active once it answers, also while Navidrome doesn't yet. Whether apps can use your library yet, and what to do
-   when they can't, `shijhon check --url http://127.0.0.1:4533` says (with
-   `config.services.shijhon.package` in `environment.systemPackages`; the
-   [health check](deployment.md#health-and-readiness) has the details). The first start
-   creates your account as an admin, and an account for Shijhon itself, `shijhon`. One "Unsuccessful login" warning in Navidrome's log
+   `shijhon check --url http://127.0.0.1:4533` says whether apps can use your library yet,
+   and what to do when they can't (with `config.services.shijhon.package` in
+   `environment.systemPackages`; see the [health check](deployment.md#health-and-readiness)).
+   The first start creates your account as an admin, and an account for Shijhon itself,
+   `shijhon`. One "Unsuccessful login" warning in Navidrome's log
    (`journalctl -u navidrome`) is expected: it comes from the first try to sign in as
    `shijhon` before that account exists. If something needs fixing first, such as a wrong
    password, `journalctl -u shijhon-accounts` says what, and Shijhon doesn't start. After
@@ -200,7 +200,7 @@ A music folder that Navidrome's own NixOS module created can only be read by Nav
 The module takes over the `services.navidrome` you have and sets it up for Shijhon.
 Navidrome keeps its accounts, passwords, playlists, favorites and play counts, and your
 songs keep their IDs. If you added more than one library in Navidrome, Shijhon adds music
-to the first one, and each account keeps access to the other libraries it may read.
+to the first one.
 
 If your Navidrome settings have no `MusicFolder`, your music is in
 `/var/lib/navidrome/music`, where Shijhon can't read it. Move it out first, with Navidrome
@@ -291,8 +291,8 @@ it can see them at a different path. If its library isn't the first one, set
 `settings.navidrome.library_id`. For the usage export
 ([what it is](deployment.md#the-usage-export)), also set `usageExport.enable = true`,
 `usageExport.navidromeDataDirectory` and `usageExport.user`. Without it, the cleanup
-doesn't run, and the edition of an album whose songs were added cannot be changed, nor can
-such an album be left with only its own songs.
+doesn't run, and an album completed with added songs can't change its edition or drop them
+again.
 
 Steps 4 and 5 then differ a little. There is no `navidrome` unit of Shijhon's, and
 `shijhon-usage-export` only with the usage export, so check with:
@@ -348,13 +348,10 @@ the version, so only the log warns.
 ## Backups
 
 The backup job makes backup sets: Shijhon's database, Navidrome's database and the
-placeholder folder as they were at one moment, checked, with a manifest
+placeholder folder as they were at one moment, checked
 ([what a set is](deployment.md#backups)). It is a unit of its own, `shijhon-backup`, run as
-its own account: it may read Shijhon's state, Navidrome's data and the placeholder folder,
-write only to its backup directory, and open Shijhon's backup channel, through which
-Shijhon pauses its library writes for the set's moment; it has no network. Shijhon never
-reads the sets or Navidrome's database. It is off until you turn it on; this makes a set
-every day and keeps the newest seven:
+its own account with no network, and it is off until you turn it on. This makes a set every
+day and keeps the newest seven:
 
 ```nix
 services.shijhon.backup = {
@@ -365,15 +362,12 @@ services.shijhon.backup = {
 ```
 
 Sets go into `/var/backup/shijhon` (`backup.directory`), readable by the backup account
-alone: they hold the settings saved on the dashboard and Navidrome's secrets.
-`sudo systemctl start shijhon-backup` makes a set now, one that stays until you remove it;
-the timer starts `shijhon-backup-scheduled`, whose sets are the automatic ones, the newest
-`keep` of them kept. `journalctl -u shijhon-backup -u shijhon-backup-scheduled` says how
-they went, and the Diagnostics page shows the last result. The module refuses a backup
-directory inside the state folder, the library or Navidrome's data. Unchanged placeholder files are shared between sets as hard links, after both
-copies were read and found equal; shared files share damage too, so copy sets to another
-device. Your music, the service account's password file, and with music imports the
-imports folder, are not in a set.
+alone, since they hold the settings saved on the dashboard and Navidrome's secrets.
+`sudo systemctl start shijhon-backup` makes a set now, which stays until you remove it.
+`journalctl -u shijhon-backup -u shijhon-backup-scheduled` says how they went. Unchanged
+placeholder files are shared between sets as hard links, and so is any damage to them, so
+copy sets to another device. Your music, the service account's password file, and with
+music imports the imports folder, are not in a set.
 
 To practice a restore with a set, without touching the installation
 ([what it does](deployment.md#practicing-a-restore)), with your Nixpkgs' Navidrome:
@@ -385,7 +379,7 @@ sudo -u shijhon-backup shijhon practice-restore \
 ```
 
 Add `config.services.shijhon.package` and `pkgs.navidrome` to `environment.systemPackages`
-to have both commands. It uses a scratch folder in `--work` and removes it at the end.
+to have both commands.
 
 To restore a set, follow these steps in order, going on only when the one before ended as
 it says. Use your own paths (`stateDirectory`, Navidrome's data folder, the library with
@@ -406,9 +400,7 @@ its placeholder folder, `placeholderPath` when it is elsewhere) and users.
      && echo kept
    ```
 
-3. Put the set's three parts in place (each database beside its place first, then its
-   `-wal` and `-shm` removed and the copy renamed; the files keep their owners and times),
-   and compare them with the set:
+3. Put the set's three parts in place and compare them with the set:
 
    ```sh
    SET=/var/backup/shijhon/shijhon-backup-20261127T030000Z

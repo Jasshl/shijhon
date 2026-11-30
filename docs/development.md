@@ -43,7 +43,8 @@ slow without KVM). [NixOS](nixos.md) covers the service, and
   agent access and personal access have modules named for them.
 - `tests/harness/`: what the suites share: a Navidrome per test module, synthetic albums,
   a test client for every login style, a scriptable add-on, a fake AudioMuse-AI with the
-  answers of its source, and the made-up catalog's records with injected failures.
+  answers of its source, the made-up catalog's records with injected failures, and a
+  stand-in Internet Archive with invented releases for the demo catalog.
 - `tests/demo-catalog`: the made-up catalog the tests use (`kind = "demo"`), a
   development-only package that the wheel and the image do not contain.
 
@@ -100,6 +101,8 @@ for an installation.
   configured add-on alone (cold start, seek, replay, `HEAD`), and with
   `SHIJHON_LIVE_SEARCH=<term>` the configured catalog. Timings and status codes, never
   URLs or settings, are written next to the configuration.
+- `uv run pytest -m live -s tests/live/test_live_demo_catalog.py` asks the real Internet
+  Archive a handful of requests through the demo catalog and prints counts and timings.
 - `tests/client/` runs `tools/avcheck.swift`, a headless AVFoundation player, against
   Shijhon with the fake add-on: play, seek and download. It runs with the default suite on
   macOS with the Swift toolchain, and is skipped elsewhere.
@@ -161,7 +164,8 @@ Under `src/shijhon/`:
 | `views/` | Catalog items as apps see them: IDs, entries shaped like Navidrome's, additions to searches and artist pages, albums shown complete, radio (similar songs and artists), actions that add a release |
 | `placeholders/` | Writing releases into the library and recovering interrupted writes; the silent files and their tags |
 | `matching/`, `fill/` | Matching an owned album with a catalog release; completing it when it is used, an administrator's edition changes, the background check, and the track lists of added releases read again |
-| `delivery/` | Add-ons: the protocol client, routing and streaming, DASH, download-first, limits, warm-ahead, the network policy |
+| `delivery/` | Add-ons: the protocol client, routing and streaming, DASH, download-first, limits, warm-ahead, the network policy, add-ons served inside Shijhon (`inprocess.py`) |
+| `demo/` | The demo catalog: netlabel releases at the Internet Archive, an add-on served inside Shijhon at its own address, which a new installation's Add-ons page shows |
 | `playlists/` | Discovery mixes, described playlists and playlist imports: frozen previews, listening-history and AI connections, Last.fm's similar songs and artists and ListenBrainz's listened together (`listenbrainz.py`), verified publication to Navidrome |
 | `agents/` | OAuth sign-in and the MCP tools for remote agents ([agent access](agent-access.md)): playlists, song facts, catalog releases added to an account's library (`library.py`), and an administrator's album completion and server status (`admin.py`) |
 | `music_imports/` | Private reviewed imports of retained original music files: staging, header checks, publication, removal and restore ([music imports](music-imports.md)) |

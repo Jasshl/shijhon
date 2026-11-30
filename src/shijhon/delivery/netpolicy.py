@@ -28,6 +28,7 @@ import httpcore
 import httpx
 
 from shijhon import __version__
+from shijhon.delivery import inprocess
 
 Resolver = Callable[[str, int], Awaitable[list[str]]]
 
@@ -214,9 +215,13 @@ def policy_client(
     """An httpx client for one add-on (or a catalog): policy-checked, redirects followed
     (each hop checked), no environment proxies, identity encoding for audio - and Shijhon's
     ``User-Agent`` on every request (an audio request alone may carry another: the headers
-    its add-on handed over with the link)."""
+    its add-on handed over with the link). With a resolver that serves add-ons itself
+    (``inprocess.Served``: a Shijhon's own), requests to them are answered there."""
+    transport: httpx.AsyncBaseTransport = PolicyTransport(reach, resolver=resolver)
+    if isinstance(resolver, inprocess.Served):
+        transport = inprocess.Routed(transport, resolver)
     return httpx.AsyncClient(
-        transport=PolicyTransport(reach, resolver=resolver),
+        transport=transport,
         timeout=timeout,
         follow_redirects=True,
         max_redirects=5,

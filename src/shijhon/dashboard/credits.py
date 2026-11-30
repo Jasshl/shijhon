@@ -1,7 +1,7 @@
 """Licenses and credits: the library's releases with a declared open license, for every
 account.
 
-A release whose catalog names a license (``CatalogRelease.license``: the demo add-on's
+A release whose catalog names a license (``CatalogRelease.license``: the demo catalog's
 music, or any add-on's that says so with the full-catalog extension) is credited here: its
 title and artist, every track whose artist is another than the album's (a compilation
 names its creators per track), the license as it was declared, and the release's own page

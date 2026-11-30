@@ -488,6 +488,12 @@ class SourceRegistry:
             self.notices.addon_answered(source_id)
         await self.invalidate()
 
+    async def lists(self, address: str) -> bool:
+        """Whether an add-on in the list, on or off, is at ``address``'s origin."""
+        wanted = origin(address)
+        rows = await self.store.fetchall("SELECT base_url FROM sources")
+        return wanted is not None and any(origin(row["base_url"]) == wanted for row in rows)
+
     async def sync(
         self,
         addons: Sequence[AddonSettings],

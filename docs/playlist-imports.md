@@ -114,8 +114,8 @@ and `import_max_bytes`.
 
 **Match entries for review** creates a private review, even when every entry matches. It
 adds nothing to the library and creates no playlist yet. Matching a long list takes a
-while: the import's page updates by itself and shows how many entries were checked, and
-later how many were prepared, written and verified. If matching was interrupted, **Retry entries not found**
+while, and the import's page shows how many entries were checked, and later how many were
+prepared, written and verified. If matching was interrupted, **Retry entries not found**
 continues it.
 
 The review shows each entry as pending, matched, unresolved or ambiguous, with the exact

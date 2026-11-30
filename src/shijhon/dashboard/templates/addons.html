@@ -20,7 +20,7 @@
 {% macro step_mark(done) %}<span class="first-step-mark{% if done %} is-done{% endif %}" aria-hidden="true">{% if done %}✓{% endif %}</span><span class="visually-hidden">{{ "Done: " if done else "To do: " }}</span>{% endmacro %}
 <section class="first-steps" aria-labelledby="first-steps-title">
   <h2 id="first-steps-title">Three steps to music from outside your library</h2>
-  <p class="first-steps-about">Add-ons are small web services that supply a catalog and audio. Other people publish them, or you run your own, and you add one by its address. For a first look, the <a href="{{ demo_addon_url }}" rel="noreferrer noopener">demo add-on</a> runs beside Shijhon with real Creative Commons music; its page says how to start it.</p>
+  <p class="first-steps-about">Add-ons are small web services that supply a catalog and audio. Other people publish them, or you run your own, and you add one by its address.</p>
   <ol class="first-steps-list">
     <li{% if steps.addon %} class="is-done"{% endif %}>
       {{ step_mark(steps.addon) }}<strong>Add an add-on.</strong>
@@ -29,7 +29,8 @@
 {% elif env_list %}
       <span>The environment sets the list: name one there.</span>
 {% else %}
-      <span>Paste its manifest URL under <a href="#add-title">Add add-on</a>, or start the <a href="{{ demo_addon_url }}" rel="noreferrer noopener">demo add-on</a> and add it by its address.</span>
+      <span>Paste its manifest URL under <a href="#add-title">Add add-on</a>. This demo add-on has Creative Commons music from the Internet Archive, and Shijhon runs it itself:</span>
+      <span class="first-step-address"><code id="demo-address">{{ demo_address }}</code><button type="button" class="btn-small" data-copy="demo-address" hidden>Copy</button><span class="copy-said" role="status" data-copy-said></span></span>
 {% endif %}
     </li>
     <li{% if steps.catalog %} class="is-done"{% endif %}>
@@ -55,6 +56,10 @@
 {% endif %}
     </li>
   </ol>
+  <form method="post" action="{{ prefix }}/addons/first-steps" class="first-steps-hide">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="btn-small">Don't show again</button>
+  </form>
 </section>
 {% endif %}
 {% if stale %}
@@ -451,5 +456,8 @@
 {% endif %}
 {% if plan %}
 <script src="{{ prefix }}/static/addon_plan.js" defer></script>
+{% endif %}
+{% if steps and not steps.addon %}
+<script src="{{ prefix }}/static/copy.js" defer></script>
 {% endif %}
 {% endblock %}

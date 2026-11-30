@@ -11,13 +11,11 @@ a separate package built into Shijhon's image, is the legacy way, and remains su
 
 ## The catalog of an add-on
 
-While no catalog is chosen, the dashboard's **Add-ons** page has a **Use its catalog**
-button on each add-on that supplies a catalog. One press saves that choice and restarts
-Shijhon, and apps then show the add-on's catalog. Where nothing starts Shijhon again on its
-own, restart it where it runs. The add-on is then marked **Catalog in use**. On the
-**Catalog** page, the **Catalog** list offers the same choice, each add-on that supplies a
-catalog by its name: choose one, save, and press **Restart Shijhon**. No image rebuild is
-needed. Or in the configuration file:
+While no catalog is chosen, each add-on that supplies one has a **Use its catalog** button
+on the dashboard's **Add-ons** page. Pressing it saves the choice and restarts Shijhon, and
+apps then show that add-on's catalog. If nothing restarts Shijhon by itself where it runs,
+restart it there. The **Catalog** page offers the same choice: choose the add-on, save and
+press **Restart Shijhon**. No image rebuild is needed. Or in the configuration file:
 
 ```toml
 [catalog]
@@ -37,9 +35,9 @@ supplies one. It is not affiliated with Mornye. To write an add-on with a catalo
 - Renaming the add-on on the Add-ons page keeps its catalog, and changes `addon` too.
 - Choosing another add-on starts the matches and saved catalog lists over, unless both
   share a [confirmed identity](#a-confirmed-catalog-identity). What is in your library
-  stays and plays, and albums whose missing songs are not added yet are matched again. If you change an add-on's
-  setup so that it serves a different catalog, remove it and add it again under another
-  name.
+  stays and plays, and albums whose missing songs are not added yet are matched again. If
+  you change an add-on's setup so that it serves a different catalog, remove it and add it
+  again under another name.
 - Apps get the add-on's image addresses directly only if the add-on opts in, and only for
   public HTTPS hosts. Other artwork reaches apps through Shijhon.
 
@@ -65,9 +63,8 @@ Shijhon learned from it is kept under the catalog rather than under the add-on. 
 confirmed identity, what Shijhon learned stays tied to the add-on it came from.
 
 The Catalog page reads the chosen add-on's manifest and shows "This add-on says its
-catalog is …". Choosing an add-on doesn't confirm its claim, and the claim is shown once
-the choice is saved. Choosing another add-on keeps a confirmed identity only when the new
-add-on declares the same one; otherwise the new add-on starts unconfirmed. Confirm an
+catalog is …" once the choice is saved. Choosing an add-on doesn't confirm its claim, and
+another add-on keeps a confirmed identity only when it declares the same one. Confirm an
 identity only when the add-on uses that catalog's own item IDs with the same meaning. To
 confirm it, select **Confirm this identity**, save, and restart Shijhon.
 In a configuration file, confirm it yourself:
@@ -118,12 +115,11 @@ identity](#a-confirmed-catalog-identity).
 ### Installing an adapter
 
 With the Compose file, set `SHIJHON_ADAPTERS` in `packaging/.env` to the address of the
-adapter's source archive or wheel. The adapter is installed into an image built from the
-checkout, so the installation [builds its image](deployment.md#shijhons-image) from then
-on: add `compose.build.yaml` to `COMPOSE_FILE` in `packaging/.env` (or run
-`./setup.sh --build`, which adds it), then build the image from `packaging/` with
-`docker compose up -d --build`. At the first setup, `./setup.sh --adapters` does all of it.
-Afterwards,
+adapter's source archive or wheel. An adapter needs an image built from the checkout, so
+the installation [builds its image](deployment.md#shijhons-image) from then on. Add
+`compose.build.yaml` to `COMPOSE_FILE` in `packaging/.env` (`./setup.sh --build` adds
+it), then build the image from `packaging/` with `docker compose up -d --build`. At the
+first setup, `./setup.sh --adapters` does all of it. Afterwards,
 `docker compose exec shijhon shijhon catalogs` lists the adapter. An adapter that is not
 published is installed from its wheel ([deployment](deployment.md#catalog-adapters)). On
 NixOS, see [its reference](reference/nixos.md#catalog-adapters). To write one, see
@@ -131,9 +127,9 @@ NixOS, see [its reference](reference/nixos.md#catalog-adapters). To write one, s
 
 ### Choosing an adapter
 
-On the dashboard's Catalog page, choose an installed adapter, marked "(legacy)" in the
-**Catalog** list, and save. If it needs settings of its own, such as a token, the page
-then shows them: enter them and save again. Then press **Restart Shijhon**. Or in the
+On the dashboard's Catalog page, choose an installed adapter and save. If it needs
+settings of its own, such as a token, the page then shows them, so enter them and save
+again. Then press **Restart Shijhon**. Or in the
 configuration file:
 
 ```toml

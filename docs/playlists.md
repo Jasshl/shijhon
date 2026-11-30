@@ -11,10 +11,9 @@ The main way to make playlists is your own AI agent, connected over MCP
 "make a calm evening playlist from my library", publishes them to Navidrome, and can
 refresh or change the playlist later. It needs no AI connection on the server.
 
-**Your playlists** on the **Playlists** page lists every Shijhon playlist of your account,
-newest first, however it was made. A short tag says how: made by your agent (with the
-name it signed in with), described, imported or a discovery mix. While one is still
-being made, the list updates by itself.
+**Your playlists** on the **Playlists** page lists all of your account's Shijhon
+playlists, each tagged with how it was made: by an agent (named), described, imported or
+as a discovery mix.
 
 The rest of this page covers the dashboard's own tools: discovery mixes from your
 listening history, described playlists made by [server AI](#server-ai), which is
@@ -24,9 +23,7 @@ cover how these choose, publish and retry.
 ## Describe a playlist
 
 Open **Playlists → Describe a playlist** in the dashboard. It needs
-[server AI](#server-ai); Last.fm is optional. Without a usable server AI the page shows a
-short note instead of the form: administrators get a link to set it up, and other
-accounts are pointed to their own agent when agent access is on. Enter the instructions, the number of
+[server AI](#server-ai); Last.fm is optional. Enter the instructions, the number of
 tracks (1–100) and the most tracks per artist (1–10), then choose **Create playlist**.
 The playlist is published to Navidrome right away. To look at it first, check **Review a
 preview before publication** under **Advanced**, and nothing is published until you choose
@@ -130,32 +127,21 @@ change, and edits made since its last refresh are learned again at the next one.
 A discovery mix is a playlist of songs similar to what you listen to, from your Last.fm
 history. Open **Playlists** in the dashboard and, under **Connection and AI settings**,
 enter your Last.fm username. By default, Shijhon uses the Last.fm API key configured in
-Navidrome, which it reads when you save. If that key is unavailable, set **Last.fm API key
-source** to **An API key** and enter your own. While Navidrome can't give its key, a new
-username or a switch to Navidrome's key is not saved, and saving other settings keeps the
-key you have. A switch to your own API key keeps only the key you enter with it. Leaving
-the username blank turns listening history off and keeps the key, which apps go on using
-for radio and similar artists.
+Navidrome. If that key is unavailable, set **Last.fm API key source** to **An API key**
+and enter your own. A blank username turns listening history off and keeps the key.
 
-Signing in to the dashboard connects your Navidrome account: **Playlists** and
-**Downloads** use that sign-in and don't ask for your password. [Music
-imports](music-imports.md) and connecting an agent still ask you to sign in
-([details](privacy-and-security.md#the-dashboard)). After you change the password in
-Navidrome, the pages ask you to sign in again. They say to try again in a minute or to
-sign in again, because Navidrome gives the same answer while its limit on failed logins
-holds. Your first sign-in with the new password, on the dashboard or while connecting an
-agent, signs out your other dashboard sessions, such as a browser you no longer trust.
+Signing in to the dashboard connects your Navidrome account, so **Playlists** and
+**Downloads** don't ask for your password. After you change the password in Navidrome,
+sign in again ([details](privacy-and-security.md#the-dashboard)).
 
 In apps, the same key adds Last.fm's lists to
-[radio and similar artists](how-it-works.md#radio-and-similar-artists), for music in your
-library and for music that is only in the catalog. ListenBrainz's lists need no key, and are used unless an administrator
-turned ListenBrainz off.
+[radio and similar artists](how-it-works.md#radio-and-similar-artists). ListenBrainz's
+lists need no key, and are used unless an administrator turned ListenBrainz off.
 
-Choose **New discovery mix** under **Make a playlist** to open its form, fill it in and
-choose **Create and publish**, then listen to the playlist in your music app. Publishing can add whole releases as
+Fill in **New discovery mix** under **Make a playlist** and choose **Create and publish**,
+then listen to the playlist in your music app. Publishing can add whole releases as
 [placeholders](how-it-works.md#placeholders), or missing tracks to a matched album, but it
-does not download audio. **Track and release details**
-on the mix's page lists them.
+does not download audio. **Track and release details** on the mix's page lists them.
 
 The defaults are 30 tracks, at least 70% unfamiliar music and two tracks per artist.
 Music you listened to in the last 14 days is left out, and so are this mix's tracks from
@@ -190,21 +176,14 @@ publish the same selection, and enable refreshes again if needed.
 After publication, open **Downloads** to prepare the audio of a native playlist in the
 server library, so its songs are ready before anyone plays them. This works for any native
 playlist your account owns. The page works with your dashboard sign-in and asks for no
-password. Downloads keep their own copy of that sign-in, saved when you first prepare a
-playlist or choose **Connect downloads**; opening the page saves nothing. After a password
-change, sign in again, and your next **Prepare audio** or **Resume** saves the new sign-in.
-**Disconnect downloads** deletes the copy, also one Navidrome no longer accepts, and also
-while Navidrome is not answering, when the page offers nothing else. It is shown while
-Downloads hold a copy, and refused while songs are being prepared. Downloads then stay
-disconnected, also after later sign-ins, until you choose **Connect downloads**. Preparing
-audio does not edit the playlist, add releases or choose new recordings. Songs you own or
+password. Downloads keep their own copy of that sign-in, which **Disconnect downloads**
+deletes until you choose **Connect downloads** again. Preparing audio does not edit the playlist, add releases or choose new recordings. Songs you own or
 that are already downloaded need nothing fetched. A playlist can have as many entries as
 a playlist import (50,000 by default).
 
 The page shows each song's progress and failures, with the first 50 songs listed. Songs
-wait for their turn at the add-ons, also while an add-on is rate limited. The progress
-updates by itself while songs are prepared. **Cancel** stops queued and waiting songs and lets
-transfers under way finish. Completed files remain. After a restart, unfinished
+wait for their turn at the add-ons, also while an add-on is rate limited. **Cancel** stops
+queued and waiting songs and lets transfers under way finish. Completed files remain. After a restart, unfinished
 preparation is paused: review it and choose **Resume**.
 
 This prepares files on the server and does not put copies on your devices: use your
@@ -246,13 +225,10 @@ in the configuration file ([limits](reference/playlists.md#limits)).
 
 Playlist connections, imported history, requests and their results belong to your
 Navidrome account and are not shared with other accounts. Shijhon keeps the reusable
-authorization Navidrome gives at your latest sign-in to the dashboard or of a connected
-agent, never your password, and Downloads keep a copy of it. Secret fields are never shown
-again once saved. **Forget my playlist settings and history** forgets that account's
-connections and history, and the settings and runs of its Shijhon playlists. Its Navidrome
-playlists and library files remain. It also deletes the saved authorization and the
-Downloads copy and disconnects Downloads, also if you never used them, which pauses
-unfinished preparation until you sign in again, choose **Connect downloads** on
-**Downloads** and then **Resume**. **Disconnect downloads** deletes only the Downloads
-copy. Signing out ends that browser's session and deletes neither. The [detailed
-rules](reference/playlists.md#privacy-and-storage) say how this is stored.
+authorization Navidrome gives at your latest sign-in, never your password, and Downloads
+keep a copy of it. Secret fields are never shown again once saved. **Forget my playlist
+settings and history** forgets that account's connections and history, and the settings
+and runs of its Shijhon playlists. Its Navidrome playlists and library files remain. It
+also deletes both authorizations and disconnects Downloads, which pauses unfinished
+preparation until you sign in again and choose **Connect downloads** and then **Resume**.
+The [detailed rules](reference/playlists.md#privacy-and-storage) say how this is stored.

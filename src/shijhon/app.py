@@ -64,6 +64,7 @@ from shijhon.dashboard.saved import (
     withheld,
 )
 from shijhon.dashboard.sections import NAMING, fields_of, rename_writes
+from shijhon.delivery import inprocess
 from shijhon.delivery.ahead import AheadGate
 from shijhon.delivery.bulk import BulkAcquisition
 from shijhon.delivery.converting import Conversions
@@ -81,6 +82,8 @@ from shijhon.delivery.quality_gate import Minimums, QualityGate
 from shijhon.delivery.retain import Retention
 from shijhon.delivery.sources import SourceRegistry
 from shijhon.delivery.warm import WarmAhead
+from shijhon.demo import ADDRESS as DEMO_ADDRESS
+from shijhon.demo.addon import DemoAddon
 from shijhon.downloads import Preparation
 from shijhon.fill.fills import Fills
 from shijhon.fill.library_pass import LibraryPass
@@ -213,7 +216,8 @@ class ShijhonApp:
         # The dashboard's settings the environment sets: they win over saved values.
         self.locked: Locked = locked_keys(settings)
         self.settings = settings  # at startup: with the values saved in the dashboard
-        self.resolver = resolver
+        # Names resolved as ``resolver`` does, and the add-ons this Shijhon serves itself.
+        self.resolver = inprocess.Served(resolver)
         self._catalog = catalog  # given by tests; otherwise built from the settings
         self.upstream = Upstream(
             settings.navidrome.url,
@@ -253,7 +257,10 @@ class ShijhonApp:
         # Whether apps can use the library (``/health``, Diagnostics); set by startup.
         self.readiness: Readiness | None = None
         self.agents: Agents | None = None
-        self.dashboard: Dashboard = Dashboard(self, resolver=resolver)
+        self.dashboard: Dashboard = Dashboard(self, resolver=self.resolver)
+        # The demo catalog: an add-on served inside this process at its own address, which
+        # a new installation's Add-ons page shows as the first add-on to add.
+        self.demo = DemoAddon(resolver=resolver)
         if settings.server.dashboard:
             self.proxy.mounts[DASHBOARD_PATH] = self.dashboard
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -405,6 +412,20 @@ class ShijhonApp:
             cooldown_seconds=delivery.cooldown_seconds,
         )
         self._opened.append(sources.aclose)
+        # The demo catalog, answered while an add-on in the list is at its address; its
+        # manifest also before, for the Add-ons page's Add add-on.
+        unserve = self.resolver.serve(
+            DEMO_ADDRESS,
+            self.demo.app,
+            listed=partial(sources.lists, DEMO_ADDRESS),
+            open=frozenset({"/manifest.json"}),
+        )
+
+        async def close_demo() -> None:
+            unserve()
+            await self.demo.aclose()
+
+        self._opened.append(close_demo)
         sources.notices = notices
         if settings.addons is not None:
             # The environment's list always applies; the file's until the dashboard

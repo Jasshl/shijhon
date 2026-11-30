@@ -11,20 +11,20 @@
   The image lists the Python and Debian packages it holds in `/usr/share/doc/shijhon/`, and
   each release on GitHub has the same lists. The install guides check out the latest
   release's tag, and the README says that Shijhon needs a Linux host.
-- A separate [demo add-on](https://github.com/Jasshl/shijhon-addon-demo) gives a first
-  look before you have add-ons of your own: a catalog and audio of netlabel releases at
-  the Internet Archive whose uploaders declared a Creative Commons license, NonCommercial
-  ones included. It runs as its own service and is added like any add-on
+- A demo add-on built into Shijhon gives a first look before you have add-ons of your
+  own: a catalog and audio of netlabel releases at the Internet Archive whose uploaders
+  declared a Creative Commons license, NonCommercial ones included. It is added by its
+  address and used like any add-on
   ([the demo add-on](docs/add-ons.md#the-demo-add-on)). Albums an add-on added stay
   when it is removed; the cleanup takes out those nobody used
   ([after removing an add-on](docs/add-ons.md#after-removing-an-add-on)).
 - `packaging/compose.demo.yaml` is a throwaway first look: a new Navidrome with an empty
-  library, Shijhon and the demo add-on built from its checkout, on this machine only,
-  removed with one command ([quick start](docs/quick-start.md#a-first-look-without-your-music)).
+  library and Shijhon, whose Add-ons page walks you through the demo add-on, on this
+  machine only, removed with one command ([quick start](docs/quick-start.md#a-first-look-without-your-music)).
 - On a new installation the Add-ons page opens with the three steps to music from outside
   the library: add an add-on, choose its catalog, play a test song. It says where add-ons
-  come from, points to the demo add-on, ticks each step when it is done and goes away once
-  all three are.
+  come from, shows the demo add-on's address to start with, ticks each step when it is
+  done and goes away once all three are.
 - **Play a test song** on the Add-ons page checks the add-ons without an app. It searches
   the catalog for what you type, asks the add-ons for the first song as a play does, and
   shows which add-on sent audio, how fast and in which format, with the song's first

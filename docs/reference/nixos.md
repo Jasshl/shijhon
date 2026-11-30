@@ -78,6 +78,15 @@ database. A value in `settings` applies until the same setting is saved on the d
 - **`shijhon-usage-export`** runs without network access, as Navidrome's user and
   Shijhon's group. It reads Navidrome's database read-only and writes the export that
   Shijhon reads, so Shijhon never opens Navidrome's database itself.
+- **`shijhon-backup`** and **`shijhon-backup-scheduled`**, with `backup.enable`, run the
+  backup job as an account of its own, without network access. It may read Shijhon's
+  state, Navidrome's data and the placeholder folder, write only to `backup.directory`, and
+  open Shijhon's backup channel, through which Shijhon pauses its library writes for the
+  set's moment. Shijhon never reads the sets or Navidrome's database. The timer starts
+  `shijhon-backup-scheduled`, whose sets are the automatic ones, the newest `keep` of them
+  kept; a set made with `shijhon-backup` stays until you remove it. The module refuses a
+  backup directory inside the state folder, the library or Navidrome's data. A practice
+  restore uses a scratch folder in its `--work` folder and removes it at the end.
 - The `shijhon` user and group, and the firewall port with `openFirewall`.
 
 ## The sandbox

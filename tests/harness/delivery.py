@@ -19,6 +19,7 @@ from shijhon.collection.origins import Origins
 from shijhon.config import load_settings
 from shijhon.delivery import finalform, mpd, native
 from shijhon.delivery.netpolicy import Reach
+from shijhon.demo.archive import Service
 from shijhon.placeholders.engine import MaterializeResult
 from shijhon.store import Store
 from shijhon.views.ids import CatalogId
@@ -317,6 +318,7 @@ def delivery_world(
     music_imports: dict[str, Any] | None = None,
     server: dict[str, Any] | None = None,
     public_url: str = "",
+    demo_archive: str | None = None,
     **delivery: Any,
 ) -> Iterator[DeliveryWorld]:
     """``fill``: match and fill partially owned albums (off by default: its background
@@ -332,7 +334,9 @@ def delivery_world(
     ``[music_imports]`` settings; enabled, the library's personal import policy is set up
     first, as a new installation's is. ``server``: the
     ``[server]`` settings (a path prefix); ``public_url``: with ``agents``, the agent
-    address (a reverse proxy's in front of this Shijhon) instead of Shijhon's own."""
+    address (a reverse proxy's in front of this Shijhon) instead of Shijhon's own.
+    ``demo_archive``: the address of a stand-in Internet Archive on this machine
+    (``tests.harness.fake_archive``) for the demo catalog."""
     dns = {"private.fake.test": "10.20.30.40", "metadata.fake.test": "169.254.169.254"}
     settings = load_settings(
         None,
@@ -369,6 +373,9 @@ def delivery_world(
         anyio.run(personal)
     resolver = {} if real_dns else {"resolver": fake_resolver(dns)}
     app = ShijhonApp(settings, catalog=catalog, **resolver)
+    if demo_archive is not None:
+        app.demo.service = Service(api=demo_archive)
+        app.demo.reach = Reach.LOOPBACK
     running = RunningServer(app)
     if agents:
         settings.agents.public_url = public_url or running.base_url

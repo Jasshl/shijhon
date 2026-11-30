@@ -120,7 +120,18 @@ jobs:
           set -eu
           mkdir dist
           for arch in amd64 arm64; do
-            id=$(docker create --platform "linux/$arch" "$IMAGE:$VERSION@$DIGEST")
+            # Each platform's own manifest: Docker's classic image store keeps one platform
+            # of a multi-platform digest, so creating the second from it fails.
+            manifest=$(docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" | jq -r \
+              --arg arch "$arch" \
+              '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest')
+            case "$manifest" in
+              sha256:*) ;;
+              *) echo "::error::no single linux/$arch manifest in $IMAGE@$DIGEST"; exit 1 ;;
+            esac
+            [ "$(printf '%s\n' "$manifest" | wc -l)" -eq 1 ] || {
+              echo "::error::several linux/$arch manifests in $IMAGE@$DIGEST"; exit 1; }
+            id=$(docker create --platform "linux/$arch" "$IMAGE@$manifest")
             docker cp "$id:/usr/share/doc/shijhon/debian-packages.txt" "dist/debian-packages-$arch.txt"
             docker cp "$id:/usr/share/doc/shijhon/python-packages.txt" "dist/python-packages-$arch.txt"
             docker rm "$id" >/dev/null

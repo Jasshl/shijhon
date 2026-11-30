@@ -62,6 +62,7 @@ class Dashboard(LibraryPages, DiagnosticsPages, CleanupPages, PersonalPages, Sig
             Route("/addons/configuration", page(self.addons_hand_back), methods=["POST"]),
             Route("/addons/plan", page(self.addons_plan), methods=["POST"]),
             Route("/addons/enabled", page(self.addons_enabled), methods=["POST"]),
+            Route("/addons/first-steps", page(self.addons_first_steps), methods=["POST"]),
             Route("/addons/test-song", page(self.addons_test_song), methods=["POST"]),
             Route(
                 "/addons/test-song/audio/{result}", page(self.addons_test_audio), methods=["GET"]

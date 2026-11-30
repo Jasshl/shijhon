@@ -1,13 +1,9 @@
-# A throwaway first look at Shijhon: a new Navidrome with an empty library, Shijhon in front
-# of it, and the separate demo add-on (https://github.com/Jasshl/shijhon-addon-demo) with its
-# catalog chosen, so that searching and playing work at once with real, Creative Commons
-# music (docs/quick-start.md, "A first look without your music"). Nothing of it touches a
-# music folder or an installation you have.
+# A throwaway first look at Shijhon: a new Navidrome with an empty library and Shijhon in
+# front of it, whose Add-ons page walks you through the built-in demo add-on with Creative
+# Commons music from the Internet Archive (docs/quick-start.md, "A first look without your
+# music"). Nothing of it touches a music folder or an installation you have.
 #
-# The demo add-on is built from its own checkout, beside this one: clone it next to the
-# shijhon folder (../shijhon-addon-demo), or name its folder in DEMO_ADDON_CONTEXT. Then:
-#
-#   DEMO_PASSWORD=<a password you choose> docker compose -p shijhon-demo -f packaging/compose.demo.yaml up -d --build
+#   DEMO_PASSWORD=<a password you choose> docker compose -p shijhon-demo -f packaging/compose.demo.yaml up -d
 #
 # Sign in as "admin" with that password: the dashboard is at
 # http://127.0.0.1:4534/shijhon/, and apps connect to http://127.0.0.1:4534 as a Subsonic
@@ -82,7 +78,6 @@ services:
     depends_on:
       demo-owner: {condition: service_completed_successfully}
       demo-navidrome: {condition: service_started}
-      demo-addon: {condition: service_started}
     stop_grace_period: 30s
     ports:
       # On this machine only: a first look needs no other device.
@@ -91,16 +86,6 @@ services:
       - ./demo:/config:ro
       - demo-shijhon-data:/data
       - demo-music:/music
-
-  # The demo add-on: its own service, built from its checkout (nothing is pulled). It asks
-  # the Internet Archive for what is searched and played.
-  demo-addon:
-    <<: *hardening
-    build:
-      context: ${DEMO_ADDON_CONTEXT:-../../shijhon-addon-demo}
-    image: shijhon-demo-addon:local
-    read_only: true
-    tmpfs: [/tmp]
 
 volumes:
   demo-navidrome-data:

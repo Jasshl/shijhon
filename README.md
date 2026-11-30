@@ -24,15 +24,13 @@
 Shijhon lets Subsonic apps find and play music from outside the library. Searches and
 artist pages show a catalog's releases beside the library's own albums, albums owned only
 in part appear complete, and pressing play on any of those songs streams it on demand. A
-song brings its album into a listener's library when their app reports it as playing, or
-when they favorite it, rate it or add it to a playlist. Streaming alone adds nothing, so
-in an app that reports no plays, a favorite is the reliable way to keep an album.
+song brings its album into a listener's library when their app reports it playing, or
+when they favorite, rate or add it to a playlist.
 
 Shijhon runs in front of an unmodified [Navidrome](https://www.navidrome.org/) server, and
 apps connect to it as they would to any Subsonic server. The catalog and the audio come
 from add-ons. Shijhon ships with no music, so what appears and plays depends on the add-ons
-you use. For a first look, a separate demo add-on serves openly licensed music
-([the demo add-on](docs/add-ons.md#the-demo-add-on)).
+you use.
 
 ```text
 Subsonic apps ──► Shijhon ──► Navidrome ──► music library
@@ -57,9 +55,9 @@ and the first audio to arrive plays ([the plan](docs/add-ons.md#the-plan)).
 ## Install
 
 With Docker, you need Docker with Compose, and a music folder in which Shijhon may create
-a folder of its own, `_shijhon`. Shijhon needs a Linux host; Docker Desktop on macOS and
-Windows is for a first look only ([known issues](docs/known-issues.md#before-you-install)).
-Then, in a checkout of the latest release:
+a folder of its own, `_shijhon`. Shijhon needs a Linux host, and Docker Desktop on macOS or
+Windows suits only a first look ([known issues](docs/known-issues.md#before-you-install)).
+Then:
 
 ```sh
 git clone --branch v0.11.0 https://github.com/Jasshl/shijhon && cd shijhon
@@ -67,13 +65,12 @@ git clone --branch v0.11.0 https://github.com/Jasshl/shijhon && cd shijhon
 ```
 
 The script asks where your music is and for a username and a password for your own
-account, pulls Shijhon's published image, starts Navidrome and Shijhon, and prints the
-address apps connect to. On Windows, run it inside WSL (untested). Then add add-ons on the
-dashboard and choose one of them as the catalog
-([quick start](docs/quick-start.md#what-to-add-next)). Until an add-on is set up, apps
-show the library as Navidrome would. To look first without your music, a
+account, starts Navidrome and Shijhon, and prints the address apps connect to. On
+Windows, run it inside WSL (untested). Then add add-ons on the dashboard and choose one of
+them as the catalog ([quick start](docs/quick-start.md#what-to-add-next)). Until an add-on
+is set up, apps show the library as Navidrome would. To try Shijhon without your music, a
 [throwaway setup](docs/quick-start.md#a-first-look-without-your-music) starts with an
-empty library and the demo add-on beside it.
+empty library and the built-in demo add-on.
 
 Already running Navidrome? The script can put Shijhon in front of it instead, and your
 Navidrome keeps its accounts, playlists and favorites

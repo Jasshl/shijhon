@@ -567,3 +567,70 @@ their latest readings added, corrected and left as it is. These are not totals o
 a release's next reading replaces its numbers.
 [`[fill] refresh_track_lists`](../configuration.md#fill-and-cleanup) turns this off.
 Releases added from another catalog than the one in use are not read again.
+
+## Saved sign-ins and password changes
+
+The overview is in [privacy and security](../privacy-and-security.md#the-dashboard).
+
+Playlists and Downloads act as you with Navidrome's own salted token and salt from your
+latest sign-in to the dashboard or of a connected agent. Shijhon saves them in its private
+database with that sign-in's token epoch, and Navidrome checks them each time they are
+used. On the dashboard only a form saves the Downloads copy: **Prepare audio** at the first
+use, **Connect downloads**, or **Prepare audio**, **Resume** or **Retry** after Navidrome
+refused the copy or your password changed. While songs are being prepared, such a form
+keeps a copy Navidrome still accepts. Opening a page saves nothing. A connected agent with
+the Downloads permission saves the copy when it prepares, resumes or retries audio
+preparation, and then takes up the latest saved sign-in whenever it is another token than
+the copy, which pauses unfinished preparation until **Resume**.
+
+Navidrome gives the same refusal for an old token while its limit on failed logins holds,
+so the pages say to try again in a minute, or to sign in again if you changed your
+password. That limit counts the failed logins of your username from Shijhon's address (5
+within 20 seconds by default), so checks of an old token can make Navidrome refuse your new
+one for a short while. It does not stop a sign-in to the dashboard or while connecting an
+agent, which goes to Navidrome's own sign-in. To spend as few failed logins as possible,
+Shijhon sends the checks of one token to Navidrome one at a time, so that after a password
+change the first refusal stops the others, and it does not offer a refused token again for
+a minute. It keeps two tokens of an account, the saved sign-in and the Downloads copy, and
+work under way may still use the token it began with. It takes up a sign-in known to be
+from after a password change without offering the older copy first, also for a song whose
+preparation has already begun. When Navidrome doesn't answer a check, the checks waiting
+with the same token get that answer for a few seconds instead of each asking, and no check
+waits more than half a minute for its turn or a minute for Navidrome's answer. These pauses
+are kept in memory only, so a restart forgets them.
+
+Navidrome raises a number for each account, its token epoch, whenever the account's
+password is set, also when an administrator enters the same password again, and includes
+it in its answer to a sign-in. When a sign-in here, on the dashboard or while connecting an
+agent, shows a higher epoch than the account's previous one, Shijhon ends all the account's
+other dashboard sessions in the same step that saves the new sign-in. A request an old
+session sent just before that step takes up nothing of the new sign-in, and a sign-in made
+with the old password just before the change makes no session and saves nothing. Until
+that next sign-in, older sessions stay signed in, although Navidrome refuses their saved
+sign-in. The comparison needs an earlier sign-in's epoch, so an account's first sign-in
+after Shijhon began recording them ends no sessions. With a Navidrome version that reports
+no epoch, a password change ends no sessions. `shijhon saved` neither shows nor clears the
+recorded epochs.
+
+A sign-in whose epoch is lower than the account's previous one is from before a password
+change that a later sign-in already showed, or Navidrome was restored from a backup.
+Shijhon asks Navidrome whether it still accepts that sign-in's session token, which
+Navidrome does only while the token's epoch is the account's current one. If it does,
+Navidrome was restored: the lower epoch is kept for the next comparison, and no session
+ends. If it doesn't, the sign-in makes no session and saves nothing, and the page asks you
+to sign in again with your current password. A restore can also bring Navidrome back to the
+epoch Shijhon recorded last, undoing a password change that no sign-in here had shown yet;
+the next sign-in then looks like one with the same password and ends no sessions.
+
+**Forget my playlist settings and history** deletes the saved sign-in and the Downloads
+copy and disconnects Downloads, also if they were never used. **Disconnect downloads** is
+offered while Downloads hold a copy, also one Navidrome refuses, and only
+**Connect downloads** connects them again. While songs are being prepared it is refused,
+and the page says to cancel preparation and wait for the current songs first. It never
+waits for Navidrome: while Navidrome can't confirm your account, the Downloads page offers
+only the disconnect, which works with your signed-in session alone.
+
+While Navidrome can't give its Last.fm key, a new Last.fm username or a switch to
+Navidrome's key is not saved, and other saves keep the key saved from Navidrome. A key
+never moves from one source to the other: a switch to your own API key keeps only a key
+you enter with it.

@@ -1,7 +1,6 @@
-"""What the core keeps from the demo add-on's round, for every add-on: a release with a
-declared license carries its credit into the files Shijhon writes and onto the Licenses
-and credits page; and a new installation's Add-ons page leads through its first steps,
-pointing to the separate demo add-on."""
+"""For every add-on: a release with a declared license carries its credit into the files
+Shijhon writes and onto the Licenses and credits page; and a new installation's Add-ons
+page leads through its first steps, starting with the demo add-on's address."""
 
 from __future__ import annotations
 
@@ -11,6 +10,8 @@ from collections.abc import Iterator
 import pytest
 from mutagen.flac import FLAC
 
+from shijhon import demo
+from shijhon.dashboard import saved as dashboard_saved
 from tests.conftest import NavidromeFactory
 from tests.harness.collection import prepare_collection
 from tests.harness.dashboard import PATH, Browser
@@ -79,15 +80,15 @@ def test_a_licensed_release_s_credit_is_in_its_files_and_on_the_credits_page(
     )
 
 
-def test_a_new_installation_s_first_steps_point_to_the_demo_add_on(
+def test_a_new_installation_s_first_steps_start_with_the_demo_add_on_s_address(
     world: DeliveryWorld, admin: Browser
 ) -> None:
     world.clear_sources()
     page = admin.get("addons").text
     strip = page.split('class="first-steps"')[1].split("</section>")[0]
-    assert strip.count('href="https://github.com/Jasshl/shijhon-addon-demo"') == 2
+    assert f'<code id="demo-address">{demo.MANIFEST}</code>' in strip
     assert strip.count('class="is-done"') == 0
-    assert f'action="{PATH}/addons/demo"' not in page  # (nothing of it inside Shijhon)
+    assert f'action="{PATH}/addons/demo"' not in page  # (added like any add-on)
     addon = world.addon("First")
     source = world.add_source(addon)
     try:
@@ -106,3 +107,25 @@ def test_a_new_installation_s_first_steps_point_to_the_demo_add_on(
 async def _delivered(world: DeliveryWorld, source_id: int) -> None:
     (source,) = [s for s in await world.services.sources.enabled() if s.id == source_id]
     world.services.sources.succeeded(source, 0.4)
+
+
+def test_don_t_show_again_hides_the_first_steps_for_good(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    world.clear_sources()
+    page = admin.get("addons").text
+    assert 'class="first-steps"' in page
+    assert f'action="{PATH}/addons/first-steps"' in page
+    try:
+        answer = admin.post("addons/first-steps", {"csrf": admin.csrf()})
+        assert answer.status_code == 303
+        page = admin.get("addons").text
+        assert 'class="first-steps"' not in page  # nothing done, and still hidden
+        assert "Add add-on" in page  # the rest of the page as before
+    finally:
+        world.server.call(
+            lambda: world.app.dashboard.saved.put(
+                "first-steps", {"hidden": dashboard_saved.REMOVE}, "test"
+            )
+        )
+    assert 'class="first-steps"' in admin.get("addons").text
