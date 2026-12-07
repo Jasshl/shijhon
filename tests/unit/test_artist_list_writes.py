@@ -16,7 +16,7 @@ from mutagen.flac import FLAC
 
 from shijhon.artist_lists.files import LibraryFiles
 from shijhon.artist_lists.repair import ArtistLists, Candidate, Summary
-from shijhon.artist_lists.sources import Resolution, Subject
+from shijhon.artist_lists.sources import Resolution, Skips, Subject
 from shijhon.placeholders.silence import silent_flac
 from shijhon.store import Store
 
@@ -24,6 +24,22 @@ pytestmark = pytest.mark.anyio
 
 JOINED = "Ash Vane, Bell Orrin"
 NAMES = ["Ash Vane", "Bell Orrin"]
+
+
+class NoReleases:
+    """(The album's own releases: none here. Defined here, not imported: this file also
+    runs as a script.)"""
+
+    async def album_refs(self) -> dict[str, list[str]]:
+        return {}
+
+    async def album_releases(self, album_id: str, skips: Any = None) -> Any:
+        from shijhon.artist_lists.sources import AlbumEvidence
+
+        return AlbumEvidence()
+
+    async def album(self, *args: Any, **kwargs: Any) -> Resolution:
+        return Resolution("unresolved")
 
 
 def audio(path: Path, title: str, number: int) -> None:
@@ -99,7 +115,7 @@ async def world(
     worker = ArtistLists(
         nd,  # type: ignore[arg-type]
         store,
-        None,  # type: ignore[arg-type]
+        NoReleases(),  # type: ignore[arg-type]
         files,
         placeholder_folder="_shijhon",
         library=True,
@@ -265,7 +281,7 @@ async def test_an_album_a_hard_stop_left_part_listed_is_finished_by_the_next_pas
         # The next pass: only the second is still credited to the joined artist.
         nd.refresh()
         rest = [candidate(nd, "s1")]
-        album = await worker._album_list("a1", rest, rest)
+        album = await worker._album_list("a1", rest, rest, Skips())
         assert album == NAMES
         await worker._write_album(rest, album, Summary())
     finally:
@@ -279,7 +295,7 @@ async def test_an_album_list_is_not_given_when_a_listed_song_lacks_it(tmp_path: 
         await worker._write_album([candidate(nd, "s0")], None, Summary())  # (no album list)
         nd.refresh()
         rest = [candidate(nd, "s1")]
-        assert await worker._album_list("a1", rest, rest) is None
+        assert await worker._album_list("a1", rest, rest, Skips()) is None
     finally:
         await store.close()
 

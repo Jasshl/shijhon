@@ -1,5 +1,5 @@
 """The Subsonic XML schema (``subsonic-rest-api.xsd``, API 1.16.1) with the OpenSubsonic
-additions Navidrome 0.64.2 emits, for validating XML answers (xmlschema).
+additions Navidrome 0.65.0 emits, for validating XML answers (xmlschema).
 
 The schema is downloaded once from subsonic.org, checked against its SHA-256 and cached
 (like the Navidrome binary); it is not part of this repository. The additions are written

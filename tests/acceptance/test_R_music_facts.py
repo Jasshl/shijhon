@@ -151,7 +151,7 @@ def music(
         assert (
             browser.submit(
                 "playlists",
-                {"history_user": "", "backend": "none"},
+                {"history_user": "", "backend": "none", "tags_source": "none"},
                 "playlists/connection",
             ).status_code
             == 303

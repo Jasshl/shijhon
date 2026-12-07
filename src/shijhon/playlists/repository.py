@@ -134,37 +134,14 @@ class Repository:
                 update={"backend": "none", "endpoint": "", "model": "", "api_key": SecretStr("")}
             )
         async with self.store.transaction() as db:
-            if old and old.history_user != connection.history_user:
-                cursor = await db.execute(
-                    "SELECT id FROM playlist_runs WHERE mix IN"
-                    " (SELECT id FROM playlist_mixes WHERE owner=?)"
-                    " AND state IN ('publishing','uncertain')",
-                    [old.user_id],
-                )
-                if await cursor.fetchone():
-                    raise PlaylistError(
-                        "Recheck the current publication before changing history profiles."
-                    )
+            if old and old.listens_identity() != connection.listens_identity():
+                # Another source of listening history (or another user of it): what was
+                # imported goes. Schedules, waiting runs and previews stay: none of them
+                # reads the history when it publishes, and the next run reads the new one
+                # (an import under way stops on its own: ``History.sync``).
                 await db.execute("DELETE FROM playlist_listens WHERE owner=?", [old.user_id])
                 await db.execute(
                     "UPDATE playlist_owners SET history_until=0, history_from=0 WHERE id=?",
-                    [old.user_id],
-                )
-                await db.execute("UPDATE playlist_mixes SET enabled=0 WHERE owner=?", [old.user_id])
-                # A waiting addition is discarded too: its playlist gets back its tracks
-                # (as ``update`` gives them back), so the next addition does not bring them.
-                cursor = await db.execute(
-                    "SELECT id,data FROM playlist_runs WHERE mix IN"
-                    " (SELECT id FROM playlist_mixes WHERE owner=?)"
-                    " AND state IN ('queued','generating','preview')",
-                    [old.user_id],
-                )
-                for row in await cursor.fetchall():
-                    if before := json.loads(row["data"]).get("addition", {}).get("before"):
-                        await _give_back(db, row["id"], before)
-                await db.execute(
-                    "UPDATE playlist_runs SET state='discarded' WHERE mix IN"
-                    " (SELECT id FROM playlist_mixes WHERE owner=?) AND state!='published'",
                     [old.user_id],
                 )
             cursor = await db.execute(

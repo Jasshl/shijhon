@@ -107,8 +107,8 @@ released only after the files are gone.
 ## Format checks
 
 The [format matrix](../music-imports.md#formats-and-verification) is tested with
-unmodified Navidrome **0.64.2**, its default TagLib scanner and Mutagen **1.48.1** on
-**Darwin ARM64** with FFmpeg/ffprobe **9.0.2**, and **Linux ARM64** with Debian
+unmodified Navidrome **0.65.0**, its default TagLib scanner and Mutagen **1.48.1** on
+**Darwin ARM64** with FFmpeg/ffprobe **9.0.2**, and on **Linux ARM64** with Debian
 FFmpeg/ffprobe **5.1.9**. Results agree on both tested builds except for TrueAudio. These
 are concrete codec/container checks, rather than a claim about every codec that fits a
 suffix. The acceptance test generates invented tones, imports tagged and untagged copies,
@@ -151,9 +151,9 @@ These are metadata/header checks, not a full production decode or a guarantee th
 every frame plays. The acceptance matrix separately performs complete decode checks.
 
 Native coverage comes from the pinned release's
-[audio MIME definitions](https://github.com/navidrome/navidrome/blob/v0.64.2/resources/mime_types.yaml),
-[audio eligibility](https://github.com/navidrome/navidrome/blob/v0.64.2/model/file_types.go)
-and [scanner adapter](https://github.com/navidrome/navidrome/blob/v0.64.2/adapters/gotaglib/gotaglib.go).
+[audio MIME definitions](https://github.com/navidrome/navidrome/blob/v0.65.0/resources/mime_types.yaml),
+[audio eligibility](https://github.com/navidrome/navidrome/blob/v0.65.0/model/file_types.go)
+and [scanner adapter](https://github.com/navidrome/navidrome/blob/v0.65.0/adapters/gotaglib/gotaglib.go).
 Parser behavior is documented by [Mutagen](https://mutagen.readthedocs.io/en/latest/api/index.html)
 and [ffprobe](https://ffmpeg.org/ffprobe.html). The executable evidence is
 [test_music_import_formats.py](../../tests/acceptance/test_music_import_formats.py);

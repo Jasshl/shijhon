@@ -88,11 +88,10 @@ With the right ones, an agent can:
   history chose them.
 - create and manage [discovery mixes](playlists.md#discovery-playlists), and
   [import playlists](playlist-imports.md) and complete their missing songs later.
-- read facts about songs as hints: year, genres, Last.fm tags and, with
+- read facts about songs as hints: year, genres, community tags and, with
   [sound analysis](sound-analysis.md), tempo, key and energy. It can also ask which songs
-  people listen to together with up to five songs. ListenBrainz answers that (unless an
-  administrator turned it off), and so does Last.fm when the account has a Last.fm key.
-  Song and artist names are sent to them, and what else each service receives is listed
+  people listen to together with up to five songs, from the source of similar songs the
+  account chose on **Playlists**. Song and artist names are sent to outside sources, and what else each service receives is listed
   under [privacy and security](privacy-and-security.md#network).
 - read the [new releases](how-it-works.md#new-releases) of the artists the account
   follows, once the account turned that on.
@@ -114,7 +113,7 @@ Permissions are chosen at sign-in and can be changed by connecting again.
 | Make and change playlists (`create`) | Create playlists and change the account's Shijhon playlists |
 | Check playlists (`status`) | List the account's Shijhon playlists and check their progress |
 | Library (`library`) | Read the library and playlists, including the songs of Shijhon playlists the agent didn't make, song facts, and the songs listened together with songs |
-| Listening history (`history`) | Read Last.fm listening counts, which discovery mixes also need. With the library permission, read the new releases of the artists the account follows, which come from its favorites and plays |
+| Listening history (`history`) | Read listening counts from the account's chosen source, which discovery mixes also need. With the library permission, read the new releases of the artists the account follows, which come from its favorites and plays |
 | Downloads (`downloads`) | Prepare playlist audio on the server |
 | AI model (`settings`) | Choose the account's model for [server AI](playlists.md#server-ai) |
 | Add to the library (`add`) | Search the catalog and add albums and artists' releases to the account's library |

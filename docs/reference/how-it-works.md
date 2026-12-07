@@ -78,14 +78,15 @@ the other songs of that song's artist you have, shuffled (with its own Last.fm c
 songs of similar artists you have too), and it knows nothing of a song, an album or an
 artist that is only in the catalog, so its answer for those is empty.
 
-Shijhon answers these requests with what two sources list as similar, by one rule for
-every song, album and artist, whether it is in your library or only in the catalog
+Shijhon answers these requests with what the person's chosen source of similar songs
+lists as similar, by one rule for every song, album and artist, whether it is in your library or only in the catalog
 (requested by its own ID, or by the catalog's ID of an item in your library). ListenBrainz, on
 by default for everyone ([`[listenbrainz]`](../configuration.md#listenbrainz)), lists the
-songs and artists its listeners play together. Last.fm lists its similar songs and
-artists for a person who has set up Last.fm on the Playlists page
-([playlists.md](../playlists.md#discovery-playlists)), asked with that person's key. Their
-lists are taken in turn: Last.fm's first song, then ListenBrainz's first, then each one's
+songs and artists its listeners play together, and is the default choice. Last.fm lists
+its similar songs and artists for a person who chose it on the Playlists page
+([playlists.md](../playlists.md#discovery-playlists)), asked with that person's key, and
+ListenBrainz's lists join it. A person who chose Navidrome's own gets Navidrome's answer.
+Last.fm's and ListenBrainz's lists are taken in turn: Last.fm's first song, then ListenBrainz's first, then each one's
 second, and so on, each song once. A song's radio is the
 songs listed as similar to it, each looked up in your library first, then in the catalog
 by its artist and title. For an artist with an album of their own in your library, a
@@ -121,8 +122,8 @@ ListenBrainz was added, or while it was off or not answering, gets ListenBrainz'
 same way the next time it is asked for. This background work asks the catalog after the
 listeners' requests, and waits, like the rest of the radio, while an app syncs or the
 catalog rests after a failure. A radio made with ListenBrainz is made again when the
-ListenBrainz token changes. A person without Last.fm waits for ListenBrainz,
-their only source, no longer than for the catalog.
+ListenBrainz token changes. A person with ListenBrainz alone waits for it no longer than
+for the catalog.
 
 ListenBrainz has similar songs only for a song's canonical MusicBrainz recording. Shijhon
 looks for it in up to three steps, each one request, and stops at the first recording that
@@ -185,7 +186,7 @@ longer than a search does (`[search] budget_seconds`), and then answers with the
 of the list found by then: a song still being looked up keeps its place, and the songs
 after it wait for the next request. A song the sources know little of is filled up with
 its artist's radio, and making that the first time can take longer than the wait:
-ListenBrainz, the only source for someone without Last.fm, is asked at most once a second,
+ListenBrainz, the only source for someone who chose it, is asked at most once a second,
 and each similar artist is looked up in the catalog. So a song's artist's own top songs
 are asked for as soon as its radio is started. Once the sources' few similar songs are
 known (or that they know none), the first request does not wait for the artist's radio: it
@@ -205,12 +206,13 @@ it is made of when those are past their age, and keeps the old ones when that fa
 shows none of them (for an artist in your library, Navidrome's information unchanged), they
 are looked up in the background, and the page has them from the next view on.
 
-A person who has not set up Last.fm gets ListenBrainz's songs alone. Their lists are saved
-apart from those made with Last.fm, so nobody without a key is shown Last.fm's songs, and a
-list made without them never stands in for one made with them. With ListenBrainz off, a
-person without Last.fm gets Navidrome's own answer, as before (empty for music that is only
-in the catalog), and so does everyone while `[search] radio` is off. The same holds
-whenever the person's first source (Last.fm with a key, ListenBrainz without one) does not
+A person who chose ListenBrainz, or whose Last.fm key Last.fm refuses (it answers only
+keys whose account has Last.fm Pro), gets ListenBrainz's songs alone. Their lists are saved
+apart from those made with Last.fm, so nobody without a working key is shown Last.fm's
+songs, and a list made without them never stands in for one made with them. With
+ListenBrainz off, those people get Navidrome's own answer (empty for music that is only in
+the catalog), and so does everyone while `[search] radio` is off. The same holds whenever
+the person's first source (Last.fm with a working key, ListenBrainz otherwise) does not
 answer, or the catalog does not answer; nothing is asked again for a minute after that.
 While an app walks through artist pages or sends a burst of searches, a radio or a list of
 similar artists that is not saved yet is not asked for either.
@@ -256,15 +258,21 @@ file's text with nothing but separators between them (commas, "&", "and", "x", "
 is two artists only when a catalog names "Tyler Quill, The Maker" and "Kali Fen". A
 featured artist missing from the text, a name in another script, "Various Artists", two
 catalogs that give different lists, or a catalog that names one artist with the whole text
-(a band such as "Salt, Ash & Ember") mean that nothing is written. Only an add-on's own
+(a band such as "Salt, Ash & Ember") mean that nothing is written, unless only the
+catalog in use named one artist and MusicBrainz, as one of the other catalogs, names
+exactly those separate artists for the same song or for the same album with its songs in
+the same order. Only an add-on's own
 list of a song's artists counts, never a credit split on "feat.". When a catalog cannot be
 asked, the song waits for the next day, also when another catalog gave a list.
 
 A file without an album artist also gets the album artist Navidrome showed for it (its
-artist text), so that the album keeps its ID; a compilation keeps "Various Artists". When
-every song of an album gets the same list and the album's artist text is those names,
-each file of the album also gets the list of album artists (`ALBUMARTISTS`), and the album
-is listed under each person: all of the album's files or none.
+artist text), so that the album keeps its ID; a compilation keeps "Various Artists". An
+album whose artist text is joined gets the list of album artists (`ALBUMARTISTS`) on every
+song, so that it is listed under each person, also when a song has a guest or was given its
+own list earlier. That list comes from the album's release in the catalog, else from its
+songs when they all have the same list. A release that names the album's artists otherwise
+than its songs do leaves the album as it is. Each song gets the list on its own: one that
+cannot take it yet is tried again at a later pass, and the others keep theirs meanwhile.
 
 Your imports and Shijhon's own songs get their lists with the setting alone. The files in
 your music folder only with **Also fix files in your music folder** on too (the Catalog
@@ -273,7 +281,9 @@ off by default): the folder is read-only for Shijhon in the standard setup, so y
 make it writable ([deployment](../deployment.md#what-shijhon-needs-from-navidrome),
 [NixOS](../nixos.md#your-music-folder)); until it is, those files are counted as read-only
 and Diagnostics says so. Turning it off gives back the files Shijhon changed there, those
-still as it left them, as turning the first setting off does.
+still as it left them, as turning the first setting off does. An album with songs both
+there and among your imports or Shijhon's own songs then keeps its list of album artists
+on those other songs only, so it is partly listed.
 
 Shijhon writes only the lists and that album artist; every other tag stays as it was. The
 new file is a copy made beside the original under a hidden name, with the original's
@@ -302,7 +312,8 @@ To see what it would do before it writes anything, start Shijhon with
 `SHIJHON_ARTIST_LISTS_REPORT=1` in its environment: a few minutes after it starts it then
 logs once how many songs would at most get a list, by source, and why others would not,
 and writes nothing (a file can still turn out not to take its list when it is written).
-The credit repair then asks the add-on catalogs nothing either. What an earlier stop left
+The credit repair then asks the add-on catalogs nothing and retags no downloaded audio
+either. What an earlier stop left
 half done is still put right.
 
 ### Placeholders of joined credits
@@ -310,8 +321,9 @@ half done is still put right.
 A song or album credited to several artists ("A & B") names each of them in its
 placeholders' tags when the catalog lists them. When the catalog's answer does not list
 them, Shijhon asks for them in the background after a start and every few hours, and
-rewrites those placeholders in place (their IDs stay); downloaded audio keeps its tags
-until it is a placeholder again. When the catalog cannot say, and **Each artist of a
+rewrites those placeholders in place (their IDs stay); while **Each artist of a joined
+credit** is on, downloaded audio is tagged anew the same way, unless it was played within
+the last hour. When the catalog cannot say, and **Each artist of a
 joined credit** is on, the other catalogs named for artist lists and the add-ons that are
 a catalog only are asked as for your own files ([above](#each-artist-of-a-joined-credit)).
 

@@ -2,15 +2,20 @@
 an image fetch, a file write, a scan or an add-on request — Navidrome must accept the
 request's credentials. Requests Shijhon merely forwards are authenticated by Navidrome.
 
-The check is a ``getUser`` for the caller itself, which Navidrome answers as it would
-answer the request itself up to the method: with the caller's own credentials, the
-request's own ``v``, ``c``, ``f`` and ``callback``, and its client headers (the client's
-address as the proxy names it; ``Origin``; the content coding of its
-``Accept-Encoding``). Its answer names the user Navidrome authenticated - whichever ``u``
-it read, in whatever letter case it was sent, or the reverse-proxy header's user - and
-that is the caller's name: per-user limits and state count the same user Navidrome does. A
-positive result may be reused briefly, keyed by a hash of the credentials and that
-address. Music work requiring current library authority asks for a fresh proof instead.
+The check is Navidrome's ``tokenInfo`` (OpenSubsonic, Navidrome 0.65), which Navidrome
+answers as it would answer the request itself up to the method: with the caller's own
+credentials - a password, a token and salt, a JWT, an API key (``apiKey``, or a key given
+as the password), or the reverse-proxy header's user -, the request's own ``v``, ``c``,
+``f`` and ``callback``, and its client headers (the client's address as the proxy names
+it; ``Origin`` and ``Sec-Fetch-Site``, which decide whether Navidrome takes the
+reverse-proxy header's user; the content coding of its ``Accept-Encoding``). Its answer
+names the user Navidrome authenticated - whichever ``u`` it read, in whatever letter case
+it was sent, the API key's owner or the reverse-proxy header's user - and that is the
+caller's name: per-user limits and state count the same user Navidrome does. A positive
+result may be reused briefly, keyed by a hash of the credentials, that address and - with
+a reverse-proxy header's user - the headers that say whether the request comes from
+another site. Music work requiring current library authority asks for a fresh proof
+instead.
 
 A refusal - wrong credentials (also while Navidrome's login limit holds), or a request
 without ``u``, ``v`` or ``c`` - is Navidrome's own answer, given before it looks at the
@@ -55,14 +60,19 @@ _SHAPE_PARAMS = ("v", "c", "f", "callback")
 # these on every request), the reverse-proxy user header below - and what Navidrome's
 # outer middlewares answer to: ``Origin`` (CORS headers), its web client's ID (a cookie).
 # ``Accept-Encoding`` goes as the one coding Navidrome would choose for it (``_coding``).
+# Navidrome ignores the reverse-proxy header's user on a request another site started
+# (``Sec-Fetch-Site``, else ``Origin`` against ``Host``: Go's CrossOriginProtection).
 _PASS_HEADERS = {
     b"host",
     b"user-agent",
     b"x-forwarded-for",
     b"x-real-ip",
     b"origin",
+    b"sec-fetch-site",
     b"x-nd-client-unique-id",
 }
+# ... of which those that decide whether a reverse-proxy header's user counts.
+_SITE_HEADERS = (b"host", b"origin", b"sec-fetch-site")
 _SERVER_FIELDS = ("version", "type", "serverVersion", "openSubsonic")
 
 
@@ -100,11 +110,11 @@ class _Shared:
 
 
 # Request headers Navidrome's answer depends on besides the coding (the share of a refusal).
-_ANSWER_HEADERS = (b"origin", b"x-nd-client-unique-id")
+_ANSWER_HEADERS = (b"origin", b"sec-fetch-site", b"x-nd-client-unique-id")
 
 
 def _coding(call: RestCall) -> str:
-    """The content coding Navidrome 0.64.2 chooses for the request's ``Accept-Encoding``
+    """The content coding Navidrome chooses for the request's ``Accept-Encoding``
     (chi's rule: the first of gzip and deflate that any entry names, whatever its weight),
     "" for none: the check asks for exactly that one, so that its answer is the one the
     client would get, and one Shijhon can read."""
@@ -172,7 +182,13 @@ class CredentialChecker:
         # per address) while it accepts another's with the same credentials. And per
         # presence of ``v`` and ``c``: without them Navidrome refuses whatever the password.
         who = [material, header(call.headers, b"x-forwarded-for")]
-        return who, _digest([who, bool(call.get("v")), bool(call.get("c"))])
+        site: list[Any] = []
+        if any(kind == "header" for kind, _ in material):
+            # A reverse-proxy header's user counts only for a request no other site started,
+            # and never for JSONP (any site can read it).
+            site = [header(call.headers, name) for name in _SITE_HEADERS]
+            site.append(call.get("f") == "jsonp")
+        return who, _digest([who, bool(call.get("v")), bool(call.get("c")), *site])
 
     def known(self, call: RestCall) -> Caller | None:
         """The caller of a request whose credentials Navidrome accepted moments ago (the
@@ -191,12 +207,13 @@ class CredentialChecker:
             return None
         who, key = found
         material: list[tuple[str, str]] = who[0]
-        # One request for those asking the same at once: a refusal answers only requests
-        # it fits byte for byte (its format, compression, CORS headers and cookie).
+        # One request for those asking the same at once: the same caller as the cache's key
+        # tells it (with a header user, the same site too), and a refusal answers only
+        # requests it fits byte for byte (its format, compression, CORS headers and cookie).
         shape = [call.get(k) for k in _SHAPE_PARAMS]
         sent = {k.lower(): v.decode("latin-1") for k, v in reversed(call.headers)}
         shape += [_coding(call), *(sent.get(k) for k in _ANSWER_HEADERS)]  # None: not sent
-        ask = _digest([who, shape])
+        ask = _digest([key, shape])
         while True:
             hit = self._cache.get(key)
             if not fresh and hit and hit[0] > self.clock():
@@ -240,31 +257,17 @@ class CredentialChecker:
         if coding := _coding(call):
             headers.append((b"accept-encoding", coding.encode()))
         user = [(k, v) for k, v in call.headers if k.lower() == self.proxy_user_header]
-        # Navidrome reads the reverse-proxy header's user first, when it takes it from
-        # Shijhon; else the first ``u``. ``getUser`` answers only for the user it
-        # authenticated (error 50 for another name): asked for each in turn.
-        names = _names(material)
-        for position, name in enumerate(names or [b""]):
-            asked: list[tuple[str, str | bytes]] = [*params]
-            if name:
-                asked.append(("username", name))
-            self.pings += 1
-            answer, refusal = await self._ask(b"/rest/getUser", asked, headers + user)
-            if answer["status"] == "ok":
-                self.server = {k: answer[k] for k in _SERVER_FIELDS if k in answer}
-                told = answer.get("user")
-                username = told.get("username") if isinstance(told, dict) else None
-                if not isinstance(username, str) or not username:
-                    # No verdict: the caller is never the client's own word.
-                    raise CheckFailed("Navidrome named no user")
-                return Caller(username)
-            error = answer["error"]
-            if error.get("code") != 50:
-                break
-            if position + 1 == len(names):  # accepted, as someone else than it was asked for
+        # ``tokenInfo`` names the user Navidrome authenticated, however it did.
+        self.pings += 1
+        answer, refusal = await self._ask(b"/rest/tokenInfo", params, headers + user)
+        if answer["status"] == "ok":
+            self.server = {k: answer[k] for k in _SERVER_FIELDS if k in answer}
+            told = answer.get("tokenInfo")
+            username = told.get("username") if isinstance(told, dict) else None
+            if not isinstance(username, str) or not username:
+                # No verdict: the caller is never the client's own word.
                 raise CheckFailed("Navidrome named no user")
-        if "'username'" in str(error.get("message")):  # getUser's own complaint: no refusal
-            raise CheckFailed("Navidrome named no user")
+            return Caller(username)
         if plain:
             # ... and answered as Navidrome answers that request: its "invalid callback"
             # answer, which it gives to any method - asked of one that needs no login.
@@ -332,9 +335,10 @@ def subsonic_answer(response: httpx.Response, body: bytes) -> dict[str, Any] | N
             found = dict(root.attrib)
             if "openSubsonic" in found:
                 found["openSubsonic"] = found["openSubsonic"] == "true"
-            user = next((e for e in root if e.tag.rpartition("}")[2] == "user"), None)
-            if user is not None:
-                found["user"] = dict(user.attrib)
+            for name in ("user", "tokenInfo"):
+                element = next((e for e in root if e.tag.rpartition("}")[2] == name), None)
+                if element is not None:
+                    found[name] = dict(element.attrib)
             error = next((e for e in root if e.tag.rpartition("}")[2] == "error"), None)
             if error is not None:
                 code, message = int(error.get("code", "0")), error.get("message", "")

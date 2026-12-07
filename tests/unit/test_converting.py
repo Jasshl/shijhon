@@ -1,9 +1,10 @@
 """Streamed conversions (``delivery/converting.py``): the source read from its first bytes,
-Navidrome 0.64.2's decision and command, its answer's headers, the limit and the settings
-that keep a request download-first."""
+Navidrome 0.65.0's decision and command, its answer's headers, the MP3 Info frame and the
+estimated length, the limit and the settings that keep a request download-first."""
 
 from __future__ import annotations
 
+import struct
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from shijhon.delivery.converting import (
     go_float32,
     has_audio,
     headers,
+    piped_head,
     plan,
 )
 from shijhon.delivery.length import PEEK_BYTES
@@ -175,6 +177,13 @@ def test_navidrome_s_arguments() -> None:
     assert aac is not None and aac.arguments[-9:] == [
         "-ar", "96000", "-ac", "6", "-v", "0", "-f", "adts", "-",
     ]  # fmt: skip
+    # A rate the encoder does not take: the next one it takes (Navidrome 0.65).
+    odd = Source("flac", True, 900, 32728, 2)
+    for fmt, rate in (("mp3", "44100"), ("aac", "44100"), ("opus", "48000")):
+        found = plan(Wanted(fmt, 0, 192, False), odd)
+        assert found is not None and found.arguments[found.arguments.index("-ar") + 1] == rate
+    high = plan(Wanted("aac", 0, 256, False), Source("flac", True, 900, 50000, 2))
+    assert high is not None and "64000" in high.arguments
 
 
 def test_a_fresh_conversion_s_headers() -> None:
@@ -182,7 +191,8 @@ def test_a_fresh_conversion_s_headers() -> None:
     assert go_float32(240.04) == "240.04"
     assert go_float32(0.5) == "0.5"
     assert go_float32(duration_of(30000)) == "30"
-    assert content_length(240.0, 192) == 5_898_240  # Navidrome's estimate (the study)
+    assert content_length(240.0, 192) == 5_760_000  # Navidrome's estimate
+    assert content_length(0.0, 192) is None and content_length(240.0, 0) is None
     out = dict(headers("opus", 30.0, None))
     assert out == {
         b"x-content-type-options": b"nosniff",
@@ -191,6 +201,68 @@ def test_a_fresh_conversion_s_headers() -> None:
         b"content-type": b"audio/ogg",
     }
     assert dict(headers("mp3", 30.0, 123))[b"content-length"] == b"123"
+
+
+# Navidrome's own cases (``core/ffmpeg/mp3_xing_test.go``), on frames made here.
+STEREO = bytes([0xFF, 0xFB, 0x90, 0x00])  # MPEG 1, 128 kbit/s, 44100 Hz, stereo: 417 bytes
+MONO = bytes([0xFF, 0xFB, 0x90, 0xC0])
+
+
+def _frames(header: bytes, count: int = 3, size: int = 417) -> bytes:
+    return (header + bytes(size - 4)) * count
+
+
+def _id3(size: int) -> bytes:
+    syncsafe = bytes((size >> shift) & 0x7F for shift in (21, 14, 7, 0))
+    return b"ID3\x04\x00\x00" + syncsafe + bytes(size)
+
+
+def _info(data: bytes | int, at: int, tag_at: int) -> tuple[bytes, int, int]:
+    assert isinstance(data, bytes)
+    tag = data[at + tag_at : at + tag_at + 4]
+    flags, frames = struct.unpack(">II", data[at + tag_at + 4 : at + tag_at + 12])
+    return tag, flags, frames
+
+
+def test_an_mp3_conversion_gets_an_info_frame_stating_its_length() -> None:
+    tag = _id3(500)
+    audio = _frames(STEREO)
+    out = piped_head(tag + audio, 1.0)
+    assert isinstance(out, bytes)
+    assert _info(out, len(tag), 36) == (b"Info", 1, 38)  # 1 s at 44100 Hz: 38 frames
+    assert out[: len(tag)] == tag and out[len(tag) + 417 :] == audio
+    assert out[len(tag) : len(tag) + 4] == bytes([0xFF, 0xFB, 0x90, 0x00])
+    assert _info(piped_head(audio, 0.99), 0, 36)[2] == 38  # (rounded)
+    rate_48k = bytes([0xFF, 0xFB, 0x94, 0x00])
+    assert _info(piped_head(_frames(rate_48k, size=384), 1.0), 0, 36)[2] == 42
+    assert _info(piped_head(_frames(MONO), 1.0), 0, 21) == (b"Info", 1, 38)
+    # A first frame too small for the tag (MPEG 2, 8 kbit/s): the Info frame's bitrate is
+    # raised to the first that fits it (16 kbit/s, 52 bytes).
+    small = bytes([0xFF, 0xF3, 0x10, 0x00]) + bytes(22)
+    raised = piped_head(small, 1.0)
+    assert isinstance(raised, bytes) and raised[2] >> 4 == 2 and raised[52:] == small
+    assert _info(raised, 0, 21) == (b"Info", 1, 38)
+    # A CRC after the header: the Info frame has none.
+    crc = piped_head(_frames(bytes([0xFF, 0xFA, 0x90, 0x00])), 1.0)
+    assert isinstance(crc, bytes) and crc[1] == 0xFB and crc[36:40] == b"Info"
+
+
+def test_what_the_info_frame_leaves_as_it_is() -> None:
+    once = piped_head(_frames(STEREO), 1.0)
+    assert isinstance(once, bytes) and piped_head(once, 99.0) == once  # (stated already)
+    assert piped_head(_frames(STEREO), 0.0) == _frames(STEREO)  # (no length known)
+    for header in (bytes([0xFF, 0xFB, 0xF0, 0x00]), bytes([0xFF, 0xFB, 0x9C, 0x00])):
+        assert piped_head(_frames(header), 1.0) == _frames(header)  # (reserved values)
+    opus = b"OggS" + bytes(500)
+    assert piped_head(opus, 1.0) == opus
+    adts = bytes([0xFF, 0xF1, 0x50, 0x80]) + bytes(500)
+    assert piped_head(adts, 1.0) == adts
+    huge = _id3(70_000) + _frames(STEREO)
+    assert piped_head(huge, 1.0) == huge
+    # More bytes asked for until they tell: the tag's header, the frame's, the frame.
+    assert piped_head(b"ID3", 1.0) == 10
+    assert piped_head(_id3(500)[:10], 1.0) == 514
+    assert piped_head(_id3(500) + STEREO, 1.0) == 510 + 417
 
 
 class _Navidrome:
@@ -219,7 +291,7 @@ def test_what_a_request_asks_and_what_keeps_it_download_first() -> None:
         [{"targetFormat": "mp3", "command": DEFAULT_COMMANDS["mp3"], "defaultBitRate": 160}],
         [{"userName": "ann", "client": "other", "maxBitRate": 96}],
     )
-    conversions = Conversions(navidrome, limit=2, ffmpeg="ffmpeg")  # type: ignore[arg-type]
+    conversions = Conversions(navidrome, limit=2, ffmpeg="ffmpeg")
     assert _wanted(conversions, _call(format="mp3"), ("mp3", 0)) == Wanted("mp3", 0, 160, False)
     assert _wanted(conversions, _call(maxBitRate="96"), ("", 96)) == Wanted("opus", 96, 128, False)
     estimate = _call(format="aac", estimateContentLength="true")
@@ -266,7 +338,7 @@ def test_the_settings_wait_includes_the_wait_for_a_refresh() -> None:
     saved = module.SETTINGS_WAIT
     module.SETTINGS_WAIT = 0.05
     try:
-        conversions = Conversions(Slow(), limit=2, ffmpeg="ffmpeg")  # type: ignore[arg-type]
+        conversions = Conversions(Slow(), limit=2, ffmpeg="ffmpeg")
         waits: list[float] = []
 
         async def one() -> None:
@@ -314,6 +386,8 @@ def _run(
     *,
     fails: Exception | None = None,
     size: int | None = None,
+    duration: float = 0.0,
+    length: int | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """A Run over ``chunks`` (then ``fails``), with what it did recorded."""
     from shijhon.delivery.converting import Plan as RunPlan
@@ -339,7 +413,7 @@ def _run(
     run = conversions.run(
         RunPlan(args, "mp3", 128, source), [(b"content-type", b"audio/mpeg")],
         lambda: (body(), close), close, size, release, fallback=fallback,
-        background=lambda work: None,
+        background=lambda work: None, duration=duration, length=length,
     )  # fmt: skip
     return run, seen
 
@@ -436,3 +510,33 @@ def test_a_whole_source_ends_cleanly(tmp_path: Path) -> None:
     anyio.run(_answer, run, seen)
     ends = [m for m in seen["sent"] if m["type"] == "http.response.body" and not m["more_body"]]
     assert len(ends) == 1 and not conversions.processes
+
+
+def _body(seen: dict[str, Any]) -> bytes:
+    return b"".join(m["body"] for m in seen["sent"] if m["type"] == "http.response.body")
+
+
+def test_the_output_has_navidromes_info_frame(tmp_path: Path) -> None:
+    data = _mp3(tmp_path)
+    conversions = Conversions(None, limit=1, ffmpeg="ffmpeg")
+    run, seen = _run(conversions, ARGS, [data], size=len(data), duration=4.0)
+    anyio.run(_answer, run, seen)
+    body = _body(seen)
+    found = piped_head(body, 4.0)
+    assert body.find(b"Info") > 0 and found == body  # (once, and stated already)
+
+
+@pytest.mark.parametrize("length", [5000, 200_000])
+def test_an_estimated_length_is_the_body_s_length(tmp_path: Path, length: int) -> None:
+    """Cut at the estimate when the conversion goes past it, padded with zeros when it
+    ends short of it, as Navidrome sends it (``DevMatchEstimatedContentLength``)."""
+    data = _mp3(tmp_path)
+    conversions = Conversions(None, limit=1, ffmpeg="ffmpeg")
+    run, seen = _run(conversions, ARGS, [data], size=len(data), length=length)
+    anyio.run(_answer, run, seen)
+    body = _body(seen)
+    ends = [m for m in seen["sent"] if m["type"] == "http.response.body" and not m["more_body"]]
+    assert len(body) == length and len(ends) == 1
+    if length > 100_000:  # (4 s at 64 kbit/s is about 32 KB)
+        assert body.rstrip(b"\0") != body and len(body.rstrip(b"\0")) < 40_000
+    assert seen["released"] == 1 and not conversions.processes

@@ -29,15 +29,18 @@ for another representation: no earlier file of the song is chosen for it by its
 conditions (``intercept._earlier_file``), and the listener's play of the song as it is goes
 on with the original it was made of.
 
-Parity with Navidrome 0.64.2 (``core/stream/decider.go``, ``core/ffmpeg/ffmpeg.go``,
-``core/stream/media_streamer.go``): the bitrate is the requested one for lossless audio
-(else the format's default, from Navidrome's table), and the source's own capped by the
-request for lossy audio, as TagLib reads it; the sample rate and channels are the source's
-within the codec's limits; the arguments are Navidrome's ``buildDynamicArgs`` with the
-input a pipe. The answer is a fresh conversion's: 200, ``Accept-Ranges: none``, no
-``Content-Length`` (Navidrome's estimate when ``estimateContentLength`` asks), no
-validator, the request's conditions not looked at, ``X-Content-Duration`` the library
-file's length as Navidrome keeps it (else the placeholder's).
+Parity with Navidrome 0.65.0 (``core/stream/decider.go``, ``core/ffmpeg/ffmpeg.go``,
+``core/ffmpeg/mp3_xing.go``, ``core/stream/media_streamer.go``): the bitrate is the
+requested one for lossless audio (else the format's default, from Navidrome's table), and
+the source's own capped by the request for lossy audio, as TagLib reads it; the sample rate
+and channels are the source's within the codec's limits; the arguments are Navidrome's
+``buildDynamicArgs`` with the input a pipe, and an MP3's output gets the Info frame that
+states its length, which ffmpeg cannot write to a pipe (``piped_head``). The answer is a
+fresh conversion's: 200, ``Accept-Ranges: none``, no ``Content-Length``, no validator, the
+request's conditions not looked at, ``X-Content-Duration`` the library file's length as
+Navidrome keeps it (else the placeholder's). When ``estimateContentLength`` asks, the length
+is Navidrome's estimate and the body is cut or padded with zeros to it, as Navidrome's
+default (``DevMatchEstimatedContentLength``) sends it.
 
 ffmpeg is fed the answer a plain stream of the song would have been sent - the song in its
 final form, its tags the library's - read through the play's own link, held and read on as
@@ -56,6 +59,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import re
 import shutil
 import struct
@@ -78,7 +82,7 @@ from shijhon.proxy.upstream import Receive, Send
 
 log = logging.getLogger(__name__)
 
-# Navidrome 0.64.2's built-in lossy transcodings (``consts.DefaultTranscodings``): the
+# Navidrome 0.65.0's built-in lossy transcodings (``consts.DefaultTranscodings``): the
 # ffmpeg codec, output format and content type (Navidrome's mime table) of each; its
 # command as stored, to tell a customized one; its default bitrate.
 CODECS = {"mp3": "libmp3lame", "opus": "libopus", "aac": "aac"}
@@ -96,7 +100,12 @@ DEFAULT_BITRATES = {"mp3": 192, "opus": 128, "aac": 256}
 FALLBACK_BITRATE = 256  # Navidrome's, for a format with no default
 # The codecs' own limits (``core/stream/codec.go``).
 FIXED_RATES = {"opus": 48000}
-MAX_RATES = {"mp3": 48000, "aac": 96000}
+# The only sample rates the MP3 and AAC encoders take, in ascending order.
+RATES = {
+    "mp3": (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000),
+    "aac": (7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000,
+            88200, 96000),
+}  # fmt: skip
 MAX_CHANNELS = {"mp3": 2, "opus": 8}
 
 SETTINGS_SECONDS = 60.0  # Navidrome's transcodings and players are remembered this long
@@ -146,7 +155,7 @@ def estimated(call: RestCall) -> bool:
 
 
 def converts(requested: str, bitrate: int, source: Source, downsampling: str | None) -> bool | None:
-    """Whether Navidrome 0.64.2 would convert this source for a request of ``requested``
+    """Whether Navidrome 0.65.0 would convert this source for a request of ``requested``
     (format, "" none) and ``bitrate`` (``ResolveRequest``, legacy client): a format of
     its own is direct play unless the source's bitrate is above the request's; a bitrate
     alone converts (to ``downsampling``) only below the source's. None: the source's
@@ -175,8 +184,8 @@ def plan(wanted: Wanted, source: Source, ffmpeg: str = "ffmpeg") -> Plan | None:
     if wanted.bitrate and bitrate > 0 and bitrate > wanted.bitrate:
         bitrate = wanted.bitrate
     rate = FIXED_RATES.get(fmt, source.rate)
-    if (most := MAX_RATES.get(fmt)) is not None and rate > most:
-        rate = most
+    if (rates := RATES.get(fmt)) and rate > 0:  # the next one taken, else the highest
+        rate = next((r for r in rates if r >= rate), rates[-1])
     channels = source.channels
     if (most := MAX_CHANNELS.get(fmt)) is not None and channels > most:
         channels = most
@@ -217,9 +226,106 @@ def duration_of(duration_ms: int) -> float:
     return navidrome_seconds(milliseconds)
 
 
-def content_length(duration: float, bitrate: int) -> int:
-    """Navidrome's estimated length of a conversion (``EstimatedContentLength``, float32)."""
-    return int(_float32(_float32(duration) * bitrate) / 8 * 1024)
+def content_length(duration: float, bitrate: int) -> int | None:
+    """Navidrome's estimated length of a conversion from the start
+    (``EstimatedContentLength``: the float32 length in float64 arithmetic); None when it
+    is 0, which Navidrome does not send."""
+    return int(_float32(duration) * bitrate * 1000 / 8) or None
+
+
+# --- the MP3 Info frame (Navidrome's ``core/ffmpeg/mp3_xing.go``) --------------------
+
+_MP3_BITRATES = (
+    (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0),  # MPEG 1
+    (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0),  # MPEG 2 and 2.5
+)
+_MP3_RATES = (
+    (11025, 12000, 8000, 0),  # MPEG 2.5
+    (0, 0, 0, 0),  # reserved
+    (22050, 24000, 16000, 0),  # MPEG 2
+    (44100, 48000, 32000, 0),  # MPEG 1
+)
+_ID3_HEADER = 10
+_INFO_TAG = 12  # "Info", its flags and the frame count
+_MAX_TAG = 64 << 10  # past it the stream is left as it is
+
+
+@dataclass(frozen=True)
+class _Frame:
+    rate: int
+    samples: int  # per frame
+    size: int  # bytes, the header's too
+    tag_at: int  # where a Xing tag sits in it (after a CRC, when one follows the header)
+
+
+def _mp3_frame(header: bytes) -> _Frame | None:
+    """An MPEG Layer III frame's header read, or None."""
+    version, layer = (header[1] >> 3) & 0x03, (header[1] >> 1) & 0x03
+    if header[0] != 0xFF or header[1] & 0xE0 != 0xE0 or version == 1 or layer != 1:
+        return None
+    mpeg1 = version == 3
+    rate = _MP3_RATES[version][(header[2] >> 2) & 0x03]
+    bitrate = 1000 * _MP3_BITRATES[0 if mpeg1 else 1][header[2] >> 4]
+    if not rate or not bitrate:
+        return None
+    samples = 1152 if mpeg1 else 576
+    mono = (header[3] >> 6) & 0x03 == 3
+    side = (17 if mono else 32) if mpeg1 else (9 if mono else 17)
+    size = samples // 8 * bitrate // rate + ((header[2] >> 1) & 0x01)
+    tag_at = 4 + side + (2 if header[1] & 0x01 == 0 else 0)
+    return _Frame(rate, samples, size, tag_at)
+
+
+def _info_frame(first: bytes, duration: float) -> bytes | None:
+    """A silent Info frame stating how many frames follow it: the first frame's header
+    without its CRC, its bitrate raised until the tag fits."""
+    header = bytearray(first[:4])
+    header[1] |= 0x01
+    frame = _mp3_frame(bytes(header))
+    while frame is not None and frame.size < frame.tag_at + _INFO_TAG:
+        header[2] = (header[2] + 0x10) & 0xFF  # the next bitrate (15 is none: the end)
+        frame = _mp3_frame(bytes(header))
+    if frame is None:
+        return None
+    frames = math.floor(_float32(duration) * frame.rate / frame.samples + 0.5)
+    if not 1 <= frames <= 0xFFFFFFFF:
+        return None
+    out = bytearray(frame.size)
+    out[:4] = header
+    out[frame.tag_at : frame.tag_at + _INFO_TAG] = b"Info" + struct.pack(">II", 1, frames)
+    return bytes(out)
+
+
+def piped_head(data: bytes, duration: float) -> bytes | int:
+    """The first bytes of a conversion as Navidrome sends them (``patchPipedHeader``): an
+    MP3's with an Info frame before its first frame, which ffmpeg writes into a file but
+    not into a pipe, so that players know its length; else as they are. An int: how many
+    bytes it needs to tell (fewer at the end of the output: as they are)."""
+    if _float32(duration) <= 0:
+        return data
+    if len(data) < _ID3_HEADER:
+        return _ID3_HEADER
+    start = 0
+    if data[:3] == b"ID3":
+        start = _ID3_HEADER + (
+            (data[6] & 0x7F) << 21 | (data[7] & 0x7F) << 14 | (data[8] & 0x7F) << 7
+            | (data[9] & 0x7F)
+        ) + (_ID3_HEADER if data[5] & 0x10 else 0)  # fmt: skip
+        if start > _MAX_TAG:
+            return data
+    if len(data) < start + 4:
+        return start + 4
+    frame = _mp3_frame(data[start : start + 4])
+    if frame is None:
+        return data
+    if len(data) < start + frame.size:
+        return start + frame.size
+    if data[start + frame.tag_at : start + frame.tag_at + 4] in (b"Xing", b"Info"):
+        return data
+    info = _info_frame(data[start : start + 4], duration)
+    if info is None:
+        return data
+    return data[:start] + info + data[start:]
 
 
 def headers(fmt: str, duration: float, length: int | None) -> list[tuple[bytes, bytes]]:
@@ -378,6 +484,8 @@ class Conversions:
         size: int | None,
         release: Callable[[], None],
         *,
+        duration: float = 0.0,
+        length: int | None = None,
         title: str = "",
         began: Callable[[], None] | None = None,
         fallback: Callable[[Receive, Send], Awaitable[None]] | None = None,
@@ -386,6 +494,7 @@ class Conversions:
         """A conversion decided, its place taken (``release``): see :class:`Run`."""
         return Run(
             self, plan, response, source, close, size, release,
+            duration=duration, length=length,
             title=title, began=began, fallback=fallback, background=background,
         )  # fmt: skip
 
@@ -398,7 +507,9 @@ class Run:
     way out; one that is never called (the request ended otherwise) gives them back when
     it is let go of, or by ``discard``.
 
-    Its headers go once ffmpeg produced its first bytes (``began`` then); a launch that
+    Its headers go once ffmpeg produced its first bytes (``began`` then), with the MP3
+    Info frame stating ``duration`` (``piped_head``), and its body is cut or padded with
+    zeros to ``length`` (the estimate it states, if any); a launch that
     fails, or ffmpeg ending with no audio before that, is answered by ``fallback``
     (download-first), after the answer was closed and the place given back. A source that
     breaks off, before its stated size or by an error, ends the answer without a clean end
@@ -414,6 +525,8 @@ class Run:
         size: int | None,
         release: Callable[[], None],
         *,
+        duration: float,
+        length: int | None,
         title: str,
         began: Callable[[], None] | None,
         fallback: Callable[[Receive, Send], Awaitable[None]] | None,
@@ -421,6 +534,7 @@ class Run:
     ) -> None:
         self.conversions, self.plan, self.response = conversions, plan, response
         self.source, self.size, self.title = source, size, title
+        self.duration, self.length = duration, length
         self.began, self.fallback = began, fallback
         self._close, self._release = close, release
         self._state = {"taken": False}  # called, or discarded
@@ -501,12 +615,15 @@ class Run:
                 first = bytearray()
                 output = stdout.__aiter__()
                 ended = False
-                while len(first) < FIRST_BYTES:
+                while True:
+                    head = piped_head(bytes(first), self.duration)
+                    needed = max(FIRST_BYTES, head if isinstance(head, int) else 0)
+                    if ended or len(first) >= needed:
+                        break
                     try:
                         first += await output.__anext__()
                     except StopAsyncIteration:
                         ended = True
-                        break
                 code: int | None = None
                 if ended:
                     code = await process.wait()
@@ -524,20 +641,39 @@ class Run:
                     self.began()
                 sent = True
                 await send({"type": "http.response.start", "status": 200, "headers": self.response})
-                await send({"type": "http.response.body", "body": bytes(first), "more_body": True})
-                if not ended:
+                limit, count = self.length or 0, 0
+
+                async def body(chunk: bytes) -> bool:
+                    """``chunk`` sent, within the length stated; whether that is complete."""
+                    nonlocal count
+                    if limit:
+                        chunk = chunk[: limit - count]
+                    if chunk:
+                        await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                        count += len(chunk)
+                    return bool(limit) and count >= limit
+
+                complete = await body(bytes(first) if isinstance(head, int) else head)
+                if not ended and not complete:
                     async for chunk in output:
-                        if chunk:
-                            await send(
-                                {"type": "http.response.body", "body": chunk, "more_body": True}
-                            )
-                    code = await process.wait()
+                        if await body(chunk):
+                            complete = True
+                            break
+                    if not complete:
+                        code = await process.wait()
+                if complete:
+                    # (Navidrome cuts what goes past its estimate.)
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+                    tg.cancel_scope.cancel()
+                    return
                 if broken or code != 0:
                     # Truncated: the connection is dropped, as Navidrome does, never a clean
                     # end of a shorter song.
                     log.info("%r: the conversion ended early (exit %s)", title, code)
                     tg.cancel_scope.cancel()
                     return
+                while count < limit:  # (short of its estimate: zeros, as Navidrome pads it)
+                    await body(bytes(min(limit - count, 1 << 16)))
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
                 tg.cancel_scope.cancel()
 

@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.12.0
+
+- Shijhon now works with Navidrome 0.65.0, and only with it. The Compose file starts
+  Navidrome 0.65.0 from its official image, `navidrome/navidrome`, and the NixOS module
+  expects 0.65.0 from Nixpkgs. Make a backup set first, then update Shijhon and Navidrome
+  together: on NixOS, update Nixpkgs in the same switch, and with a Navidrome you run
+  yourself, stop both, update both and start them again. Navidrome updates its own
+  database when it starts, and albums, songs, favorites and playlists keep their IDs.
+  Until Navidrome is updated, Diagnostics and `shijhon check` say it is too old. If you
+  stay on Navidrome 0.64, stay on Shijhon 0.11.0.
+- Leave your library's "Album grouping" setting in Navidrome as the update leaves it.
+  Navidrome 0.65 keeps the grouping a library already had, and changing it gives albums
+  new IDs, so apps lose albums they saved. Shijhon follows the grouping each library uses.
+  When it changes, Shijhon pauses adding music and says why on the Diagnostics page, until
+  you set it back or keep the new one there.
+- In a new library, Navidrome no longer keeps two albums of the same name and artist apart
+  by their release date. In a library grouped by folder, Shijhon adds catalog albums but
+  doesn't complete your albums.
+- Navidrome's "Recently added" now follows when albums first appeared in the library, so
+  its order changes once after the update.
+- Apps can sign in through Shijhon with an API key made in Navidrome.
+- Songs converted to MP3 while they play now tell the player their length, as Navidrome's
+  own conversions do.
+- With sign-in by a reverse proxy's header, Shijhon ignores that header on requests that
+  another site started, as Navidrome now does.
+- A rating outside 0 to 5 gets Navidrome's error and no longer adds a catalog album.
+- An album or single you own no longer shows a second time from the catalog when the
+  catalog's title adds a guest or "- Single". Favoriting that catalog album or adding its
+  song to a playlist now uses your own copy instead of failing.
+- An album credited to several artists is listed under each of them, also when a song
+  has a guest or was split earlier, and downloaded audio gets each artist too.
+- When your own file of a song joins an album Shijhon completed, the song Shijhon added
+  for it goes, so the album no longer lists it twice. One that someone favorited, rated,
+  bookmarked, shared or put in a playlist stays.
+- An administrator can list an album with a joined artist name under each of its artists
+  when no catalog confirms them, from the end of the Catalog page.
+- Last.fm now answers only API keys whose account has Last.fm Pro. A key it refuses no
+  longer stops radio: those people get ListenBrainz's similar songs instead.
+- On **Playlists**, each person chooses where their listening history (Navidrome's plays,
+  ListenBrainz or Last.fm), similar songs (ListenBrainz, Navidrome's own or Last.fm) and
+  tags (MusicBrainz, Last.fm or none) come from. The free sources are the defaults, an
+  account that used a Last.fm key keeps Last.fm, and the page says when Last.fm refuses a
+  key. Tags already fetched from Last.fm stay in use.
+
 ## 0.11.0
 
 - Each release is published as an image for Linux on x86-64 and ARM64,

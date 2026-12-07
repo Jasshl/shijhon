@@ -26,9 +26,13 @@ from shijhon.fill.fills import (
     joined_links,
     release_facts,
 )
+from shijhon.matching.grouping import DEFAULT_RULE, PREVIOUS_RULE, AlbumRule
 from shijhon.matching.matcher import Matcher, OwnedAlbum, OwnedSong, confirm
 from shijhon.placeholders.engine import ApprovalRefused, MaterializeError, PlaceholderEngine
 from shijhon.store import Store
+
+PREVIOUS = AlbumRule.parse(PREVIOUS_RULE)  # 0.64's, kept by libraries scanned before 0.65
+DEFAULT = AlbumRule.parse(DEFAULT_RULE)  # 0.65's default
 
 ARTIST = "Various Artists"
 TITLES = ("Arrival", "Lanterns", "Crossing", "Afterglow", "Return")
@@ -109,8 +113,20 @@ class Library:
         return {"searchResult3": {"album": self._found[query][offset : offset + count]}}
 
 
+class Grouping:
+    """The library's album rule, as ``AlbumGrouping.rule`` gives it."""
+
+    def __init__(self, rule: AlbumRule) -> None:
+        self._rule = rule
+
+    async def rule(self) -> AlbumRule:
+        return self._rule
+
+
 @asynccontextmanager
-async def fills(tmp_path: Path, library: Library) -> AsyncIterator[Fills]:
+async def fills(
+    tmp_path: Path, library: Library, rule: AlbumRule = DEFAULT
+) -> AsyncIterator[Fills]:
     store = await Store.open(tmp_path / "db")
     try:
 
@@ -120,7 +136,7 @@ async def fills(tmp_path: Path, library: Library) -> AsyncIterator[Fills]:
         result = Fills(
             store,
             SimpleNamespace(album=album, subsonic=library.subsonic),
-            SimpleNamespace(),
+            SimpleNamespace(grouping=Grouping(rule)),
             Matcher(SimpleNamespace()),
             scope="demo.xx",
         )
@@ -355,6 +371,11 @@ def test_an_owned_album_navidrome_would_group_the_release_with_is_refused(
 
 
 def test_which_albums_navidrome_would_group_a_release_with() -> None:
+    """Under 0.64's rule, which a library scanned before 0.65 keeps."""
+
+    def grouped(entry: dict[str, Any], release: CatalogRelease) -> bool:
+        return _would_group(entry, release, PREVIOUS)
+
     clean = replace(RELEASE, clean=True)
     dated = {
         "name": RELEASE.title,
@@ -363,39 +384,63 @@ def test_which_albums_navidrome_would_group_a_release_with() -> None:
         "version": "",
         "musicBrainzId": "",
     }
-    assert _would_group(dated, RELEASE)
-    assert _would_group(dated | {"name": RELEASE.title.upper()}, RELEASE)  # any letter case
-    assert _would_group(dated | {"artist": ARTIST.lower()}, RELEASE)
+    assert grouped(dated, RELEASE)
+    assert grouped(dated | {"name": RELEASE.title.upper()}, RELEASE)  # any letter case
+    assert grouped(dated | {"artist": ARTIST.lower()}, RELEASE)
     # Another album tag is another album, also with edition words title_key leaves aside;
     # so is another album artist tag, also one a comparison of names takes as the same.
-    assert not _would_group(dated | {"name": "Night Letters"}, RELEASE)
-    assert not _would_group(dated | {"artist": "VariousArtists"}, RELEASE)
-    assert not _would_group(dated | {"musicBrainzId": "an-album-id"}, RELEASE)
-    assert not _would_group(dated | {"releaseDate": {"year": 2019}}, RELEASE)
-    assert not _would_group(dated | {"releaseDate": {}}, RELEASE)
-    assert not _would_group(dated | {"version": "Deluxe"}, RELEASE)
-    assert not _would_group(dated, clean)
+    assert not grouped(dated | {"name": "Night Letters"}, RELEASE)
+    assert not grouped(dated | {"artist": "VariousArtists"}, RELEASE)
+    assert not grouped(dated | {"musicBrainzId": "an-album-id"}, RELEASE)
+    assert not grouped(dated | {"releaseDate": {"year": 2019}}, RELEASE)
+    assert not grouped(dated | {"releaseDate": {}}, RELEASE)
+    assert not grouped(dated | {"version": "Deluxe"}, RELEASE)
+    assert not grouped(dated, clean)
     # Navidrome names a versioned album "Title (Version)".
     versioned = dated | {"name": f"{RELEASE.title} (Clean)", "version": "Clean"}
-    assert _would_group(versioned, clean)
-    assert _would_group(versioned | {"version": "clean"}, clean)  # any letter case: in doubt
+    assert grouped(versioned, clean)
+    assert grouped(versioned | {"version": "clean"}, clean)  # any letter case: in doubt
     day = replace(RELEASE, release_date="2020-05-01")
-    assert _would_group(dated | {"releaseDate": {"year": 2020, "month": 5, "day": 1}}, day)
-    assert not _would_group(dated, day)
+    assert grouped(dated | {"releaseDate": {"year": 2020, "month": 5, "day": 1}}, day)
+    assert not grouped(dated, day)
     # Navidrome's album identity: str.Clear(strings.ToLower(tag)), rune by rune.
     curly = replace(RELEASE, title="Owner's Letters", artist="Tide-Paper")
     plain = dated | {"name": "Owner's Letters", "artist": "Tide-Paper"}
-    assert _would_group(plain | {"name": "OWNER\u2019S LETTERS"}, curly)  # a curly quote
-    assert _would_group(plain | {"artist": "Tide\u2014Paper"}, curly)  # an em dash
-    assert _would_group(plain | {"artist": "Tide\u2010Paper"}, curly)  # a hyphen sign
-    assert not _would_group(plain | {"artist": "Tide Paper"}, curly)
-    assert not _would_group(plain | {"name": "Owners Letters"}, curly)
+    assert grouped(plain | {"name": "OWNER\u2019S LETTERS"}, curly)  # a curly quote
+    assert grouped(plain | {"artist": "Tide\u2014Paper"}, curly)  # an em dash
+    assert grouped(plain | {"artist": "Tide\u2010Paper"}, curly)  # a hyphen sign
+    assert not grouped(plain | {"artist": "Tide Paper"}, curly)
+    assert not grouped(plain | {"name": "Owners Letters"}, curly)
     sigma = replace(curly, title="\u039f\u0394\u039f\u03a3")  # ΟΔΟΣ: no final-ς context
-    assert _would_group(plain | {"name": "\u03bf\u03b4\u03bf\u03c3"}, sigma)
+    assert grouped(plain | {"name": "\u03bf\u03b4\u03bf\u03c3"}, sigma)
     unknown = {"name": RELEASE.title, "artist": ARTIST, "version": ""}
-    assert _would_group(unknown, RELEASE)  # its date unknown
-    assert _would_group(dated, replace(RELEASE, release_date="May 2020"))  # read otherwise
-    assert _would_group(dated | {"releaseDate": {}}, replace(RELEASE, release_date=None))
+    assert grouped(unknown, RELEASE)  # its date unknown
+    assert grouped(dated, replace(RELEASE, release_date="May 2020"))  # read otherwise
+    assert grouped(dated | {"releaseDate": {}}, replace(RELEASE, release_date=None))
+
+
+def test_which_albums_navidrome_would_group_a_release_with_under_its_new_default() -> None:
+    """Navidrome 0.65's default rule leaves the date out: an owned album of the release's
+    title and artist with another date (or none) takes the release's songs; the version
+    and a MusicBrainz album ID still tell albums apart."""
+    dated = {
+        "name": RELEASE.title,
+        "artist": ARTIST,
+        "releaseDate": {"year": 2001},
+        "version": "",
+        "musicBrainzId": "",
+    }
+    assert _would_group(dated, RELEASE, DEFAULT)
+    assert _would_group(dated | {"releaseDate": {}}, RELEASE, DEFAULT)
+    assert not _would_group(dated | {"musicBrainzId": "an-album-id"}, RELEASE, DEFAULT)
+    assert not _would_group(dated, replace(RELEASE, clean=True), DEFAULT)
+    assert not _would_group(dated | {"artist": "Tide Paper"}, RELEASE, DEFAULT)
+    # Grouped by folder: placeholders, in their own folder, never join an owned album.
+    folder = AlbumRule.parse("folder")
+    assert not _would_group(dated | {"releaseDate": {"year": 2020}}, RELEASE, folder)
+    # An attribute the album entry does not show counts as the same (in doubt: yes).
+    custom = AlbumRule.parse("albumartistid,album,catalognumber")
+    assert _would_group(dated, RELEASE, custom)
 
 
 def test_an_uncredited_release_is_looked_up_by_its_title(tmp_path: Path) -> None:
@@ -737,12 +782,13 @@ def test_sharing_no_song_the_year_and_covers_decide(
 ) -> None:
     """A second disc of the album on its own (no song in common) joins it; the band's
     other album of the same name - another year, or clearly another cover - stays an
-    album of its own."""
+    album of its own (under 0.64's rule: the owned files' entries show no release date,
+    the release has one)."""
     other = tide("other", [("Earlier Song", 1), ("Earlier Hymn", 2)], year)
     library = Library([other], [])
 
     async def run() -> None:
-        async with fills(tmp_path, library) as rig:
+        async with fills(tmp_path, library, PREVIOUS) as rig:
             decisions = await joined(rig)
             asked = covered(rig, mine, theirs)
             assert await rig.first_use(TIDE, "star") == (other.id if joins else None)
@@ -799,9 +845,41 @@ def test_a_clean_or_explicit_edition_the_album_is_not_stays_apart(tmp_path: Path
     library = Library([clean], [])
 
     async def run() -> None:
-        async with fills(tmp_path, library) as rig:
+        async with fills(tmp_path, library, PREVIOUS) as rig:
             await joined(rig)
             assert await rig.first_use(replace(TIDE, explicit=True), "star") is None
+
+    anyio.run(run)
+
+
+def test_another_album_of_the_name_takes_the_release_under_the_new_default(
+    tmp_path: Path,
+) -> None:
+    """Under Navidrome 0.65's default rule the date no longer keeps the band's earlier
+    album of the same name apart: the release's songs would join it, so the first use is
+    refused before anything is written (not written and rolled back)."""
+    other = tide("other", [("Earlier Song", 1), ("Earlier Hymn", 2)], 1994)
+    library = Library([other], [])
+
+    async def run() -> None:
+        async with fills(tmp_path, library, DEFAULT) as rig:
+            with pytest.raises(ChoiceRefused) as caught:
+                await rig.first_use(TIDE, "star")
+            assert caught.value.category == "album_collision"
+            assert not await rig.store.fetchall("SELECT * FROM album_matches")
+
+    anyio.run(run)
+
+
+def test_under_folder_grouping_the_release_is_an_album_of_its_own(tmp_path: Path) -> None:
+    """Grouped by folder, placeholders never join an owned album: no album is claimed,
+    the release is added as an album of its own."""
+    library = Library([LIVE], [])
+
+    async def run() -> None:
+        async with fills(tmp_path, library, AlbumRule.parse("folder")) as rig:
+            assert await rig.first_use(TIDE, "star") is None
+            assert not await rig.store.fetchall("SELECT * FROM album_matches")
 
     anyio.run(run)
 

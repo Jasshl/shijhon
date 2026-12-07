@@ -125,6 +125,17 @@ def definition(form: dict[str, str]) -> Definition:
     return spec
 
 
+def history_setup(connection: Connection | None) -> str:
+    """What the account's source of listening history still needs ("": nothing)."""
+    if connection is None:
+        return ""
+    try:
+        connection.require_history()
+    except PlaylistError as exc:
+        return str(exc)
+    return ""
+
+
 class Pages:
     def __init__(self, dashboard: Dashboard) -> None:
         self.dashboard = dashboard
@@ -155,7 +166,7 @@ class Pages:
 
     @property
     def radio(self) -> bool:
-        """Whether radio and similar artists are answered from Last.fm (and ListenBrainz)."""
+        """Whether Shijhon answers radio and similar artists (from each source of similar songs)."""
         services = self.dashboard.services
         return bool(services and services.catalog and services.radio and services.radio.enabled)
 
@@ -324,9 +335,14 @@ class Pages:
             if mix
             else None
         )
+        chosen = connection or Connection.model_construct()
         fields: dict[str, Any] = {
             "history_user": connection.history_user if connection else "",
             "history_source": connection.history_source if connection else "navidrome",
+            "listens_source": chosen.listens_source,
+            "listenbrainz_user": chosen.listenbrainz_user,
+            "similar_source": chosen.similar_source,
+            "tags_source": chosen.tags_source,
             "backend": connection.backend if connection else "none",
             "model": connection.model if connection else "",
             "endpoint": connection.endpoint if connection else "",
@@ -363,6 +379,14 @@ class Pages:
             sign_in_again=error in SIGN_IN_MESSAGES,
             connected=bool(connection),
             **fields,
+            # What the chosen source of listening history still needs, if anything.
+            history_setup=history_setup(connection),
+            # Last.fm refused the saved key (its account lacks Last.fm Pro).
+            key_refused=bool(
+                connection
+                and connection.history_key.get_secret_value()
+                and service.history.refusals.refused(connection.history_key)
+            ),
             saved_history_source=(
                 connection.history_source
                 if connection and connection.history_key.get_secret_value()
@@ -448,8 +472,7 @@ class Pages:
         - Navidrome's key is read again at each save, so a key changed in Navidrome is used.
           When it can't be read, a switch to it or a new username is refused and the
           previous settings stay; otherwise the key saved from Navidrome earlier stays.
-        - A blank username turns listening history off and keeps the source's key, which
-          radio and similar artists go on using.
+        - A blank username keeps the source's key, for the other sources that use it.
         """
         switched = source != old.history_source
         if source == "navidrome":
@@ -486,6 +509,15 @@ class Pages:
                 history_source = form.get("history_source", old.history_source)
                 history_user = form.get("history_user", old.history_user).strip()
                 history_key = await self.history_key(form, old, history_source, history_user)
+                sources = {
+                    name: form.get(name, getattr(old, name))
+                    for name in (
+                        "listens_source",
+                        "listenbrainz_user",
+                        "similar_source",
+                        "tags_source",
+                    )
+                }
                 ai_mode = form.get("ai_mode", "keep")
                 if ai_mode not in ("keep", "shared", "none"):
                     raise PlaylistError("Choose a saved AI service or no AI.")
@@ -509,6 +541,7 @@ class Pages:
                     history_user=history_user,
                     history_key=history_key,
                     history_source=history_source,
+                    **sources,
                     backend=backend,
                     endpoint=endpoint,
                     model=model,
@@ -523,8 +556,17 @@ class Pages:
                         )
                     ),
                 )
-                if history_user and not connection.history_key.get_secret_value():
-                    raise PlaylistError("Enter a Last.fm API key.")
+                lastfm = (
+                    connection.listens_source,
+                    connection.similar_source,
+                    connection.tags_source,
+                )
+                if "lastfm" in lastfm and connection.lastfm_key is None:
+                    raise PlaylistError("Enter a Last.fm API key, or choose another source.")
+                if connection.listens_source == "lastfm" and not history_user:
+                    raise PlaylistError("Enter your Last.fm username for its listening history.")
+                if connection.listens_source == "listenbrainz" and not connection.listenbrainz_user:
+                    raise PlaylistError("Enter your ListenBrainz username for its listens.")
                 await service.save_connection(
                     connection,
                     # Saved only while this session is still signed in: a sign-in after a
@@ -541,6 +583,9 @@ class Pages:
                         else None
                     ),
                 )
+            # A key in use that is new, or that Last.fm refused, is asked about once: the
+            # page then says so when Last.fm refuses it (``key_refused``).
+            await service.history.recheck(connection)
             return self.dashboard._see("/playlists")
         except (PlaylistError, ValidationError) as exc:
             error = str(exc) if isinstance(exc, PlaylistError) else "Check the connection fields."

@@ -105,8 +105,8 @@ their own permission and are outside this skill; [the API reference](references/
 lists them.
 
 `get_song_facts`, `get_playlist_profile` and the `include_sound` option of
-`search_library` and `get_native_playlists` add year, genres, Last.fm tags (when the user
-connected a Last.fm key) and, for songs Shijhon's sound analysis has, tempo, key, energy
+`search_library` and `get_native_playlists` add year, genres, community tags (from the
+tag source the user chose: MusicBrainz or Last.fm) and, for songs Shijhon's sound analysis has, tempo, key, energy
 and feature percentiles within the library. These are approximate hints and many songs
 have none. Your own knowledge of the music comes first, and a song is never rejected only
 because facts are missing.
@@ -120,8 +120,9 @@ many songs you could not check. When Shijhon's own AI describes the playlist,
 sound-suggested songs join only if you set `use_library`.
 
 `find_listened_together` lists songs people listen to together with up to five seed
-songs (library song IDs or artist and title), from ListenBrainz and, with the user's
-Last.fm key, Last.fm. They are names that may or may not be in the library or the
+songs (library song IDs or artist and title), from the user's chosen source of similar
+songs: ListenBrainz (with Navidrome's own for seeds it does not know), Navidrome's own,
+or Last.fm with ListenBrainz. They are names that may or may not be in the library or the
 catalog: judge them yourself, and submit the ones you choose as artist/title tracks to
 `create_playlist`.
 
@@ -131,9 +132,9 @@ catalog: judge them yourself, and submit the ones you choose as artist/title tra
   Daily/weekly refreshes of a described playlist need an explicit user request,
   `save_instructions: true` and saved server AI. Shijhon runs them while you are
   offline; connecting an agent does not delegate its AI subscription.
-- `create_discovery_mix` makes a playlist of songs similar to the user's Last.fm
-  history, chosen on the server. It needs history permission and a connected Last.fm
-  profile. `update_discovery_mix` changes its rules. Turn on refreshes
+- `create_discovery_mix` makes a playlist of songs similar to the user's listening
+  history, chosen on the server. It needs history permission and a working source of
+  listening history (`get_capabilities` reports it under `sources`). `update_discovery_mix` changes its rules. Turn on refreshes
   (`enable_refreshes` with a daily or weekly cadence) only when the user asks.
 - `manage_playlist_refresh` pauses, resumes or runs once (`refresh`, or `preview` to
   review first) the server's refreshes of described playlists and discovery mixes, only
@@ -174,7 +175,8 @@ for review: show the user the `selected` songs and publish or discard with
 `configure_playlist_connection` changes the model on Shijhon's existing server AI
 connection, with its separate permission and the user's direction. Shijhon uses
 that model for description-based and recurring playlists; it does not change your
-own model. Last.fm account changes, new credentials and endpoints belong in signed-in
+own model. Changes to the sources of listening history, similar songs and tags, new
+credentials and endpoints belong in signed-in
 browser setup; installing/authenticating a server runner belongs on the host.
 Report the specific prerequisite rather than asking for credentials or inventing
 an external schedule.

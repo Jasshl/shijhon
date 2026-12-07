@@ -50,11 +50,14 @@ from typing import Any
 
 from mutagen.id3 import ID3
 
-from shijhon.matching.grouping import album_key, compilation, first_artist
+from shijhon.matching.grouping import PREVIOUS_RULE, AlbumRule, compilation, first_artist
 from shijhon.music_imports import tagmap
 from shijhon.placeholders import tags as tagging
 
 COPIED = tagmap.COPIED
+# The album identity a copy must read back with: 0.64's rule names every attribute either
+# default rule does (the copy carries all of ``COPIED`` alike).
+READ_BACK = AlbumRule.parse(PREVIOUS_RULE)
 CHUNK = 1024 * 1024
 
 
@@ -77,7 +80,7 @@ def retag(
     tagmap.save(audio, found, target)
     copied = tagmap.parse(target, suffix)
     mine = tagmap.album_tags(copied, tagmap.tags_of(copied, target))
-    if album_key(mine, "") != album_key(tags, artist):
+    if READ_BACK.key(mine, "") != READ_BACK.key(tags, artist):
         raise ValueError
 
 
@@ -90,7 +93,7 @@ def retag_matroska(
         tags["albumartist"] = [artist]
     tagmap.matroska_copy(source_fd, target_fd, tags)
     mine = tagmap.matroska_album_tags(f"/dev/fd/{target_fd}")
-    if album_key(mine, "") != album_key(tags, artist):
+    if READ_BACK.key(mine, "") != READ_BACK.key(tags, artist):
         raise ValueError
 
 
@@ -114,7 +117,7 @@ def _identity(audio: Any, tags: Any = None) -> tuple[Any, ...]:
     artist = tagging.mapped(raw, tagging.ARTIST_ALIASES)
     artists = tagging.mapped(raw, tagging.ARTISTS_ALIASES)
     return (
-        album_key(album, first_artist(artist, artists)),
+        READ_BACK.key(album, first_artist(artist, artists)),
         title[0] if title else "",
         _numbers(audio, raw),
         release_track[0] if release_track else "",
@@ -162,10 +165,15 @@ def carry(
 # Why a file does not take its artist lists (the words the caller records; nothing else
 # about the file leaves this process).
 REFUSED = frozenset({"format", "listed", "identified", "changed", "other_tags", "identity"})
-# MusicBrainz artist identifiers: Navidrome pairs them with the names by position.
-_ARTIST_IDS = (
+# MusicBrainz artist identifiers: Navidrome pairs them with the names of their own role by
+# position, so a track's identifiers keep its artists from being listed, and an album
+# artist's its album artists (a track's alone do not: Navidrome 0.65.0 lists the album
+# artists of ``ALBUMARTISTS`` beside them).
+_TRACK_ARTIST_IDS = (
     "txxx:musicbrainz artist id", "musicbrainz_artistid", "musicbrainz artist id",
     "----:com.apple.itunes:musicbrainz artist id", "musicbrainz/artist id",
+)  # fmt: skip
+_ALBUM_ARTIST_IDS = (
     "txxx:musicbrainz album artist id", "musicbrainz_albumartistid",
     "musicbrainz album artist id", "----:com.apple.itunes:musicbrainz album artist id",
     "musicbrainz/album artist id",
@@ -212,7 +220,9 @@ def lists(
         raise Refused("listed")
     if "albumartist" in adding and tagging.mapped(before, tagmap.LISTED["albumartist"]):
         raise Refused("listed")
-    if adding and tagging.mapped(before, _ARTIST_IDS):
+    if "artists" in adding and tagging.mapped(before, _TRACK_ARTIST_IDS + _ALBUM_ARTIST_IDS):
+        raise Refused("identified")
+    if adding and tagging.mapped(before, _ALBUM_ARTIST_IDS):
         raise Refused("identified")
     if artist is not None and tagging.mapped(before, tagging.ARTIST_ALIASES) != [artist]:
         raise Refused("changed")

@@ -27,7 +27,7 @@ import anyio
 from shijhon.collection.contracts import Access, CollectionError
 from shijhon.locks import KeyedLocks, Pause
 from shijhon.matching import covers
-from shijhon.matching.grouping import album_artist
+from shijhon.matching.grouping import DEFAULT_RULE, AlbumRule, album_artist
 from shijhon.matching.normalize import fold
 from shijhon.music_imports import tagmap
 from shijhon.music_imports.assets import AssetResolver
@@ -70,6 +70,7 @@ from shijhon.store import Store
 
 if TYPE_CHECKING:
     from shijhon.music_imports.lists import ImportLists
+    from shijhon.navidrome.album_rule import AlbumGrouping
 
 log = logging.getLogger(__name__)
 
@@ -374,6 +375,9 @@ class Intake:
         self.lists: ImportLists | None = None
         # Library writes pause for a backup's moment (``locks.Pause``; set by the app).
         self.fence: Pause | None = None
+        # The library's album grouping (``navidrome/album_rule.py``; set by the app):
+        # files are compared by its rule, and none is published while it pauses additions.
+        self.grouping: AlbumGrouping | None = None
         self.storage = Storage(library_path, imports_folder, managed_folder)
         self.assets = AssetResolver(
             store,
@@ -459,6 +463,16 @@ class Intake:
         except BaseException:
             self.storage.close()
             raise
+
+    async def album_rule(self) -> AlbumRule:
+        """The library's album rule (without a grouping watcher: Navidrome's default)."""
+        if self.grouping is None:
+            return AlbumRule.parse(DEFAULT_RULE)
+        return await self.grouping.rule()
+
+    async def adding_paused(self) -> bool:
+        """Whether the library's album grouping pauses additions (asked of Navidrome now)."""
+        return self.grouping is not None and bool(await self.grouping.adding_refused())
 
     async def aclose(self) -> None:
         # Parent cancels/joins the worker and requests before releasing this root lock.
@@ -1386,6 +1400,7 @@ class Intake:
             album_tags=tags,
             minimum=minimum,
             catalog=self.catalog.find if self.catalog is not None else None,
+            rule=await self.album_rule(),
         )
 
     async def _classify(self, job: dict[str, Any]) -> None:

@@ -64,6 +64,16 @@ def forms(html: str) -> dict[str, dict[str, str]]:
     return parser.forms
 
 
+# The Playlists page's source choices: Last.fm for all three (a key it accepts), or the
+# free defaults.
+LASTFM_SOURCES = {"listens_source": "lastfm", "similar_source": "lastfm", "tags_source": "lastfm"}
+FREE_SOURCES = {
+    "listens_source": "navidrome",
+    "similar_source": "listenbrainz",
+    "tags_source": "musicbrainz",
+}
+
+
 class Browser:
     def __init__(self, base_url: str, *, prefix: str = "") -> None:
         """``prefix``: ``[server] path_prefix`` of the Shijhon at ``base_url`` (the

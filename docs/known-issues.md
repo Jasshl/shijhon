@@ -23,7 +23,9 @@ These are the limits you are likely to run into. Narrower cases are in the
   ([collection](collection.md#search-the-catalog)); the app shows them after its next sync.
 - **Shijhon adds music to one library**, the first one unless `[navidrome] library_id`
   names another. Apps show the other libraries' music as before.
-- **Shijhon supports Navidrome 0.64.2**, the only version it is tested with.
+- **Shijhon supports Navidrome 0.65.0**, the only version it is tested with.
+- **In a library whose albums Navidrome groups by folder, Shijhon doesn't complete
+  albums.** It still adds catalog albums there as albums of their own.
 - **Under a path of your address, Navidrome's web interface needs the same path** as its
   `BaseURL` to open through Shijhon
   ([details](deployment.md#under-a-path-of-your-address)).
@@ -137,9 +139,9 @@ has less to go on than a complete catalog:
   Clean and explicit versions are not marked.
 - **A favorite or a playlist entry of a song from search results or top songs** looks
   its album up first, which takes a few seconds.
-- **A radio needs ListenBrainz or Last.fm.** With ListenBrainz turned off, only a person
-  who set up Last.fm on the Playlists page gets similar songs from the catalog; everyone
-  else gets Navidrome's own radio, which is empty for music that is only in the catalog
+- **Catalog songs in a radio need ListenBrainz or Last.fm.** A person who chose Navidrome's
+  own for similar songs gets Navidrome's radio, and so does everyone without a working
+  Last.fm key while ListenBrainz is turned off. It has no music that is only in the catalog
   ([how it works](how-it-works.md#radio-and-similar-artists)). The first radio from an item
   can be short when the catalog answers slowly. Asked for again, it has all its songs.
 - **A radio holds only the similar songs the catalog or your library has under the same

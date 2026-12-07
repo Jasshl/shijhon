@@ -12,6 +12,7 @@ import pytest
 from mutagen.flac import FLAC
 
 from shijhon.catalog.base import SearchResults
+from shijhon.matching.grouping import PREVIOUS_RULE
 from shijhon.playlists.model import Connection, PlaylistError
 from tests.acceptance.test_I_exact_release import FILLERS, filler
 from tests.acceptance.test_R_playlists import RELEASE, SONGS, connected_admin, wait_state
@@ -567,8 +568,10 @@ def crowded(
     navidrome_factory: NavidromeFactory, tmp_path: Path
 ) -> Iterator[tuple[tuple[DeliveryWorld, Browser], str, list[Path]]]:
     """The release's artist with more albums than one lookup reads, among them an earlier
-    album of the release's title with other songs."""
-    nd = navidrome_factory()
+    album of the release's title with other songs - kept apart by its date under 0.64's
+    album rule, which libraries scanned before 0.65 keep (under 0.65's default the release
+    would join it, and is refused: ``test_I_exact_release.py``)."""
+    nd = navidrome_factory({"ND_PID_ALBUM": PREVIOUS_RULE})
     earlier = Album(
         RELEASE.artist,
         RELEASE.title,

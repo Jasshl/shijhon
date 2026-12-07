@@ -435,3 +435,37 @@ async def test_a_song_s_album_hidden_beside_an_owned_album_takes_the_song_along(
     # Neither: nothing goes, and nothing is asked without owned albums.
     assert await views._hidden_albums(found, [("o1", owned)], set()) == set()
     assert await views._hidden_albums(found, [], set()) == set()
+
+
+@pytest.mark.anyio
+async def test_a_release_an_owned_album_has_every_song_of_stands_for_it_once() -> None:
+    """An owned single matched to "Song (feat. B) - Single" (a ``complete`` match, as
+    ``completing`` gives it): its card goes while the caller's selection shows the owned
+    album; while it hides it, the card stands for it once. A remix single of the title
+    keeps its card either way."""
+    owned = LibraryAlbum("Harbor Lights", "Mara Vance", 2021, 1)
+    feat = release("f", "Harbor Lights (feat. Ostin Vale) - Single", "2021-04-02", 1,
+                   ReleaseKind.SINGLE)  # fmt: skip
+    remix = release("x", "Harbor Lights (Night Remix) - Single", "2021-06-01", 1,
+                    ReleaseKind.SINGLE)  # fmt: skip
+    views = additions(Stub())
+    visible: set[str] = {"o1"}
+
+    async def completing(albums: Any, refs: Any) -> dict[str, str]:
+        return {"o1": "demo:f"} if "demo:f" in set(refs) else {}
+
+    async def committed(refs: list[str]) -> dict[str, tuple[str, ...]]:
+        return {}
+
+    async def shown(kind: str, idents: Any) -> frozenset[str]:
+        return frozenset(set(idents) & visible)
+
+    views.completing = completing
+    views._committed = committed  # type: ignore[method-assign]
+    # Without the match the guest's card stays (a single keeps its name).
+    assert [r.ref.id for r in dedupe_editions([feat, remix], [owned])] == ["f", "x"]
+    found = await views._missing_releases([feat, remix], [owned], shown)
+    assert [r.ref.id for r in found] == ["x"]
+    visible.clear()  # the selection hides the owned single
+    found = await views._missing_releases([feat, remix], [owned], shown)
+    assert [r.ref.id for r in found] == ["f", "x"]

@@ -48,11 +48,12 @@ Its SHA-256 is
   names. See the [Speex tools](https://www.speex.org/downloads/).
 
 FFmpeg and ffprobe were both 9.0.2; Mutagen was 1.48.1. The native server was the
-test harness's SHA-256-pinned unmodified Navidrome 0.64.2 Darwin ARM64 binary.
-The tested `Scanner.Extractor=ffmpeg` setting logs that the extractor is missing,
+test harness's SHA-256-pinned unmodified Navidrome 0.65.0 Darwin ARM64 binary.
+The tested `Scanner.Extractor=ffmpeg` setting logs that it is invalid,
 falls back to TagLib and still skips TAK. This is not conditional TAK support.
-The same 53-original matrix also passes with the SHA-256-pinned Linux ARM64
-Navidrome 0.64.2 binary, Debian FFmpeg/ffprobe 5.1.9 and Mutagen 1.48.1.
+The same 53-original matrix also passed with the SHA-256-pinned Linux ARM64
+Navidrome 0.65.0 binary, Debian FFmpeg/ffprobe 5.1.9 and Mutagen 1.48.1, in a container
+of the production image's Python 3.12 Debian 12 base (2026-12-06).
 The separate TrueAudio matrix generates tagged/untagged `.tta` with FFmpeg's
 `-c:a tta`: Linux imports both through native download/raw stream and full decode
 (55 accepted originals across 24 extensions in total). The Darwin scanner does

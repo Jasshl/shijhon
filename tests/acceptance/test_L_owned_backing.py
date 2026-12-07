@@ -2,7 +2,7 @@
 
 A catalog release that contains a recording the owner already has on another release
 plays the local file's bytes for that track; add-ons are not asked. User actions stay on
-the placeholder — including "now playing": Navidrome 0.64.2 sets it only from
+the placeholder — including "now playing": Navidrome 0.65.0 sets it only from
 ``scrobble(submission=false)`` and ``reportPlayback``, which carry the placeholder's ID.
 
 The owned recordings are found when the placeholders are created (the same ISRC, or the

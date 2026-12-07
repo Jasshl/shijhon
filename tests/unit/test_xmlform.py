@@ -18,9 +18,9 @@ from shijhon.views.entries import album_child, album_entry, artist_entry, song_e
 NS = 'xmlns="http://subsonic.org/restapi"'
 ENVELOPE = (
     f'<subsonic-response {NS} status="ok" version="1.16.1" type="navidrome"'
-    ' serverVersion="0.64.2 (test)" openSubsonic="true">'
+    ' serverVersion="0.65.0 (test)" openSubsonic="true">'
 )
-# Shaped like Navidrome 0.64.2's answers (invented names), with every kind of element.
+# Shaped like Navidrome 0.65.0's answers (invented names), with every kind of element.
 SONG = (
     '<song id="s1" parent="al1" isDir="false" title="Paper &#34;Tides&#34; &amp; &lt;Rivers&gt;"'
     ' album="Amber Harbor" artist="Mara Vance" track="1" year="1995" genre="Rock"'
@@ -181,7 +181,7 @@ def test_replay_gain_as_navidrome_writes_it() -> None:
 
 def test_shijhon_s_own_answers_are_written_as_navidrome_writes_them() -> None:
     fields = {"status": "ok", "version": "1.16.1", "type": "navidrome", "openSubsonic": True,
-              "serverVersion": "0.64.2 (test)"}  # fmt: skip
+              "serverVersion": "0.65.0 (test)"}  # fmt: skip
     album, song, artist = entries()
     body = xmlform.answer(fields, {"album": album}).decode()
     assert body.startswith(ENVELOPE + '<album id="sh.al.demo.900000001" name="Quiet Meadow"')
@@ -267,7 +267,7 @@ def test_jsonp_and_errors_as_navidrome_writes_them() -> None:
     def call(query: str) -> RestCall:
         return RestCall.build("getAlbum", "GET", b"/rest/getAlbum", query.encode(), [], None)
 
-    server = {"version": "1.16.1", "type": "navidrome", "serverVersion": "0.64.2 (test)",
+    server = {"version": "1.16.1", "type": "navidrome", "serverVersion": "0.65.0 (test)",
               "openSubsonic": True}  # fmt: skip
     kind, body = encoded(call("f=jsonp&callback=cb"), "ok", {"album": {"id": "a"}}, server)
     assert kind == b"application/javascript"

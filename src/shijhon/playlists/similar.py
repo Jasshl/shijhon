@@ -29,7 +29,7 @@ import httpx
 from pydantic import SecretStr
 
 from shijhon.matching.normalize import fold
-from shijhon.playlists.history import ENDPOINT, History, items, text
+from shijhon.playlists.history import ENDPOINT, History, is_refusal, items, text
 from shijhon.playlists.listenbrainz import ListenBrainz, ListeningUnavailable
 from shijhon.playlists.model import is_text
 
@@ -39,12 +39,17 @@ SIMILAR_SECONDS = 5.0  # one Last.fm request
 BODY_LIMIT = 1_000_000
 NOT_FOUND = 6  # Last.fm's error for an artist or a song it does not know
 
-LASTFM, LISTENBRAINZ = "lastfm", "listenbrainz"
+LASTFM, LISTENBRAINZ, NAVIDROME = "lastfm", "listenbrainz", "navidrome"
 Titles = Callable[[], Awaitable[Sequence[str]]]
 
 
 class SimilarUnavailable(Exception):
     """The caller's source did not answer usably: nothing is known now."""
+
+
+class KeyRefused(SimilarUnavailable):
+    """Last.fm refuses the key (its account lacks Last.fm Pro). No outage: the key is not
+    asked with again for a day, and its caller is treated as one without a key."""
 
 
 @dataclass(frozen=True)
@@ -143,6 +148,10 @@ class Similarity:
                 pairs = await self._lastfm_tracks(key, artist, title, limit)
         return pairs
 
+    def refused(self, key: SecretStr) -> bool:
+        """Whether Last.fm refused this key lately."""
+        return self.history.refusals.refused(key)
+
     # --- Last.fm ----------------------------------------------------------------------------
 
     async def _lastfm_tracks(
@@ -171,7 +180,10 @@ class Similarity:
         return list(found)[:limit]
 
     async def _ask(self, key: SecretStr, method: str, **params: Any) -> dict[str, Any] | None:
-        """Last.fm's answer; None when it does not know the artist or the song."""
+        """Last.fm's answer; None when it does not know the artist or the song.
+        :class:`KeyRefused` for a key it refuses, which is then not asked with for a day."""
+        if self.refused(key):
+            raise KeyRefused
         async with self.history.pace:
             self.requests += 1
             try:
@@ -197,6 +209,9 @@ class Similarity:
                 raise SimilarUnavailable from None
         if not isinstance(data, dict):
             raise SimilarUnavailable
+        if is_refusal(data):
+            self.history.refusals.refuse(key)
+            raise KeyRefused
         if data.get("error") == NOT_FOUND:
             return None
         if data.get("error") or response.status_code != 200:

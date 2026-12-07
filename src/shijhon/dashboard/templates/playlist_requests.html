@@ -67,7 +67,7 @@
 <p class="group-help">Catalog tracks can add whole releases as placeholders or missing tracks to a matched album. This does not download their audio. A preparation failure can leave releases added.</p></div>
 {% if run.data.releases %}<details class="form-more"><summary>Releases this can add ({{ run.data.releases|length }})</summary><ul>{% for release in run.data.releases %}<li>{{ release.title }} · {{ release.artist }} · {{ release.tracks }} tracks in the catalog release</li>{% endfor %}</ul></details>{% endif %}
 {% if c.facts or c.sound_suggested or c.sound_unavailable or c.tags_unavailable %}
-<p class="curation-note">{% if c.facts %}{{ c.facts|join(' · ') }}.{% endif %}{% if c.sound_suggested %} Sound analysis suggested {{ c.sound_suggested }} library song{{ 's' if c.sound_suggested != 1 }} as candidates.{% endif %}{% if c.sound_unavailable %} Sound analysis didn't answer during this run.{% endif %}{% if c.tags_unavailable %} Last.fm didn't answer during this run.{% endif %}</p>
+<p class="curation-note">{% if c.facts %}{{ c.facts|join(' · ') }}.{% endif %}{% if c.sound_suggested %} Sound analysis suggested {{ c.sound_suggested }} library song{{ 's' if c.sound_suggested != 1 }} as candidates.{% endif %}{% if c.sound_unavailable %} Sound analysis didn't answer during this run.{% endif %}{% if c.tags_unavailable %} The source of tags didn't answer during this run.{% endif %}</p>
 {% endif %}
 {% if c.energy %}<p class="curation-note">Energy is a percentile in your library: 90 means louder or livelier than 90% of the songs analyzed.{% if c.reference.energy is not none %} The line on each bar marks the reference's typical energy.{% endif %}</p>{% endif %}
 <ol class="curated" role="list">

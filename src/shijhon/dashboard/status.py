@@ -20,7 +20,7 @@ from shijhon.catalog.base import CatalogError
 from shijhon.navidrome.client import NavidromeError, NavidromeService
 from shijhon.store import Store
 
-PINNED_NAVIDROME = "0.64.2"  # packaging/compose.yaml pins the same version
+PINNED_NAVIDROME = "0.65.0"  # packaging/compose.yaml pins the same version
 LIMIT = 5.0
 
 

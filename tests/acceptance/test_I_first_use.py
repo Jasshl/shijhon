@@ -474,7 +474,8 @@ def test_a_failed_first_use_never_becomes_a_catalog_copy(
     assert album["songCount"] == 14
     track = next(s for s in album["song"] if s["id"].startswith("sh.tr."))
     engine = world.services.engine
-    engine.tag_hook = lambda comments: comments.__setitem__("releasedate", ["1901"])  # a split
+    # Another album version: a split under either default album rule.
+    engine.tag_hook = lambda comments: comments.__setitem__("albumversion", ["Split"])
     try:
         first = viewer.request("star", {"id": track["id"]}).json()["subsonic-response"]
         again = viewer.request("star", {"id": track["id"]}).json()["subsonic-response"]

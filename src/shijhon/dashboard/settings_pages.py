@@ -64,10 +64,10 @@ SECTION_WORDS = {
     ),
     "listenbrainz": (
         "ListenBrainz",
-        "Songs and artists that ListenBrainz's listeners play together: radio and similar"
-        " artists, discovery mixes and agents use them next to"
-        " Last.fm's similar songs. Only artist and song names are sent, never an account or"
-        " what anyone listened to.",
+        "Songs and artists that ListenBrainz's listeners play together, for radio and similar"
+        " artists, discovery mixes and agents. Accounts can also choose it on the Playlists"
+        " page for their listening history and for MusicBrainz tags. Only artist and song"
+        " names are sent, and the ListenBrainz username an account entered for its history.",
     ),
     "notifications": (
         "Notifications",
@@ -590,6 +590,9 @@ class SettingsPages(DashboardCore):
             for key, address in out_of_place(self.host.configured, saved, self.host.locked)
             if key in labels and address in labels
         ]
+        # Albums with a joined artist name to confirm: a fold at the page's end links them.
+        lists = services.artist_lists if services else None
+        info["joined"] = lists is not None and bool(await lists.proposals(quick=True))
         return info
 
     async def _sound_status(self, saved: Any) -> dict[str, Any]:

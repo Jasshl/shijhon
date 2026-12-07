@@ -110,6 +110,8 @@ class VirtualViews:
         # A release shown with an owned album before its fill: that album's ID, and
         # Navidrome's album entry for it.
         self.owner: Callable[[str], Awaitable[str | None]] | None = None
+        # A release an owned album has every song of: that album's ID (``Fills.exact``).
+        self.exact: Callable[[str], Awaitable[str | None]] | None = None
         self.album_of: Callable[[str], Awaitable[dict[str, Any]]] | None = None
         # A catalog artist's similar artists (``views/radio.py``); none without it.
         self.similar: (
@@ -158,7 +160,7 @@ class VirtualViews:
         cid, proceed = await self._target(call, ctx, "al")
         if cid is None or not proceed:
             return None
-        native = await self.materialized.album(cid.ref)
+        native = await self.materialized.album(cid.ref) or await self._owner(cid)
         if native is not None:
             return Forward(rewrite(call, {"id"}, {str(cid): native}))
         catalog = self._serves(cid)
@@ -213,7 +215,13 @@ class VirtualViews:
             return None
 
     async def _owner(self, cid: CatalogId) -> str | None:
-        return await self.owner(str(cid.ref)) if self.owner is not None else None
+        """The owned album a catalog album's ID opens: the one it is shown with before its
+        fill, else the one that has every song of it."""
+        ref = str(cid.ref)
+        found = await self.owner(ref) if self.owner is not None else None
+        if found is None and self.exact is not None:
+            found = await self.exact(ref)
+        return found
 
     async def get_album_info(self, call: RestCall, ctx: RequestContext) -> HandlerResult:
         cid, proceed = await self._target(call, ctx, "al")

@@ -5,9 +5,10 @@ a catalog item, a library item by its own ID, or the catalog ID of an item in th
 -, the ``similarArtist`` list of ``getArtistInfo`` and ``getArtistInfo2`` of a catalog
 artist, and that list of a library artist's (by its own ID). One rule for every item (the
 owner, 2026-11-29): ListenBrainz (unless it is turned off) and Last.fm - asked with the
-Last.fm key the caller connected for discovery mixes, when there is one - name what is
-similar, their lists in turn (``playlists/similar.py``), and the catalog and the library
-say which of it they have:
+caller's Last.fm key when the caller chose Last.fm for similar songs on the Playlists page -
+name what is similar, their lists in turn (``playlists/similar.py``), and the catalog and
+the library say which of it they have (a caller who chose Navidrome's own similar songs
+gets Navidrome's answer, for which Shijhon makes no list):
 
 - a song: the songs listed as similar to it, each looked up in the library first (by title,
   for an artist the library has): its only song of that artist and title that Shijhon links
@@ -65,8 +66,11 @@ catalog that declares none), a list's in its order. An artist's radio is the sam
 whatever their number. A list made again makes again what it is made of (similar artists,
 an artist's radio, top songs) when that is past its age, keeping the old when that fails.
 Nothing is asked while a client walks artist pages or trips the search guard, for a while
-after every similarity source or the catalog failed, or for a caller without a Last.fm key
-while ListenBrainz is off.
+after the catalog failed, for a while after the sources of a kind of list failed (those
+made with Last.fm and those made without it rest apart), for a caller without a Last.fm
+key while ListenBrainz is off, or for one who chose Navidrome's own similar songs. A key
+Last.fm refuses (its account lacks Last.fm Pro) is no failure: its caller is treated as one
+without a key.
 
 Three kinds of list are saved for an item, by the ending of their keys. Made with Last.fm
 alone (no ending): for a caller with a key while ListenBrainz is off, and while
@@ -131,7 +135,7 @@ from shijhon.navidrome.client import NavidromeError
 from shijhon.playlists.listenbrainz import ListenBrainz, ListeningUnavailable
 from shijhon.playlists.repository import Repository
 from shijhon.playlists.resolve import choose, searched
-from shijhon.playlists.similar import Similarity, SimilarUnavailable, in_turn
+from shijhon.playlists.similar import KeyRefused, Similarity, SimilarUnavailable, in_turn
 from shijhon.proxy.app import Handler, HandlerResult, Reply, RequestContext
 from shijhon.proxy.auth import Caller, CheckFailed
 from shijhon.proxy.params import RestCall
@@ -417,8 +421,11 @@ class Radio:
         # Set once playlists are there: Last.fm and ListenBrainz, and the Last.fm key of an
         # account (None: it connected none).
         self.similarity: Similarity | None = None
-        self.key_of: Callable[[str], Awaitable[SecretStr | None]] | None = None
-        self.resting_until = 0.0
+        self.key_of: Callable[[str], Awaitable[Choice]] | None = None
+        self.resting_until = 0.0  # (the catalog failing: nothing is asked)
+        # ... Last.fm's lists (and those made with both), after no source answered for one
+        # of them,
+        self.lastfm_resting_until = 0.0
         # ... and the lists made without Last.fm, after no source answered for one of them
         # (ListenBrainz failing for a caller without a key never holds Last.fm's lists).
         self.listening_resting_until = 0.0
@@ -505,8 +512,8 @@ class Radio:
         caller = await ctx.caller()
         if caller is None:
             return None  # Navidrome answers with its own credential error
-        key = await self._key(caller)
-        if key is None and not self._listening():
+        key, asks = await self._choice(caller)
+        if not asks:
             return None
         report = RadioReport(call, "a library item")
         try:
@@ -1066,8 +1073,8 @@ class Radio:
         caller = await ctx.caller()
         if count <= 0 or caller is None:
             return []
-        key = await self._key(caller)
-        if key is None and not self._listening():
+        key, asks = await self._choice(caller)
+        if not asks:
             return []
         report = RadioReport(call, "a catalog artist's similar artists")
         try:
@@ -1122,8 +1129,8 @@ class Radio:
                     caller = await ctx.caller()  # (before any work of Shijhon's)
                     if caller is None:
                         return  # Navidrome's answer has its own credential error
-                    key = await self._key(caller)
-                    if key is not None or self._listening():
+                    key, asks = await self._choice(caller)
+                    if asks:
                         callers.append((caller, key))
             except Exception as exc:  # (no verdict on the credentials too: Navidrome's)
                 log.info("%s: credentials not told: %s", call.name, type(exc).__name__)
@@ -1377,9 +1384,13 @@ class Radio:
     def _held(self, client: Client, key: str, kind: str, *, noted: bool = False) -> str | None:
         """Why no list is made now, if so. ``noted``: the client's request for ``key`` was
         counted already (a burst is only looked at)."""
-        resting = self.resting_until
-        if key.endswith(WITHOUT_LASTFM):
-            resting = max(resting, self.listening_resting_until)
+        # (A source failing rests only the lists that need it.)
+        resting = max(
+            self.resting_until,
+            self.listening_resting_until
+            if key.endswith(WITHOUT_LASTFM)
+            else self.lastfm_resting_until,
+        )
         if self.clock() < resting or self.clock() < self.additions.resting_until:
             return "resting after a failure"
         if self.additions._quiet(client):
@@ -1432,12 +1443,15 @@ class Radio:
                     else:
                         await save(key, making.so_far())
                 made = True
+            except KeyRefused:
+                # No outage and no rest: the caller is treated as one without a key from now on.
+                log.info("radio: Last.fm refused the caller's key")
             except SimilarUnavailable:
                 log.info("radio: no similarity source answered")
                 if key.endswith(WITHOUT_LASTFM):
                     self.listening_resting_until = self.clock() + REST_SECONDS
                 else:
-                    self.resting_until = self.clock() + REST_SECONDS
+                    self.lastfm_resting_until = self.clock() + REST_SECONDS
             except CatalogError as exc:
                 log.info("radio: the catalog unavailable: %s", exc.reason)
                 if exc.kind in ("unavailable", "rate_limited"):
@@ -2069,14 +2083,20 @@ class Radio:
             return WITHOUT_LASTFM
         return WITH_LISTENBRAINZ if self._listening() else ""
 
-    async def _key(self, caller: Caller) -> SecretStr | None:
-        """The caller's Last.fm key; None without one (or when that cannot be told)."""
+    async def _choice(self, caller: Caller) -> tuple[SecretStr | None, bool]:
+        """The caller's Last.fm key (None without one, when that cannot be told, or when
+        Last.fm refuses it: then the caller gets what one without a key gets), and whether
+        Shijhon makes lists for the caller at all: not for one who chose Navidrome's own
+        similar songs, nor for one without a key while ListenBrainz is off."""
         assert self.key_of is not None
         try:
-            return await self.key_of(caller.username)
+            source, key = await self.key_of(caller.username)
         except Exception as exc:
-            log.info("radio: the caller's Last.fm key not told (%s)", type(exc).__name__)
-            return None
+            log.info("radio: the caller's source not told (%s)", type(exc).__name__)
+            source, key = "listenbrainz", None
+        if key is not None and self.similarity is not None and self.similarity.refused(key):
+            key = None
+        return key, source != "navidrome" and (key is not None or self._listening())
 
     async def _library_entries(self) -> dict[str, dict[str, Any]]:
         """Navidrome's entries of the library's artists by folded name (none when
@@ -2093,20 +2113,25 @@ class Radio:
         return {name: str(e["id"]) for name, e in (await self._library_entries()).items()}
 
 
+type Choice = tuple[str, SecretStr | None]  # (the source of similar songs, a Last.fm key)
+
+
 class CallerKeys:
-    """The Last.fm key an account connected on the Playlists page (the one its discovery
-    mixes use), by the name Navidrome accepted its credentials for."""
+    """An account's choice of similar songs on the Playlists page, by the name Navidrome
+    accepted its credentials for: its source, and its Last.fm key when that is Last.fm.
+    ListenBrainz for an account that chose nothing."""
 
     def __init__(self, access: AccessService, repository: Repository) -> None:
         self.access = access  # the account's immutable ID: connections belong to it
         self.repository = repository
 
-    async def __call__(self, username: str) -> SecretStr | None:
+    async def __call__(self, username: str) -> Choice:
         principal = await self.access.grants(username)
         connection = await self.repository.connection(principal.user_id)
-        if connection is None or not connection.history_key.get_secret_value():
-            return None
-        return connection.history_key
+        if connection is None:
+            return "listenbrainz", None
+        key = connection.lastfm_key if connection.similar_source == "lastfm" else None
+        return connection.similar_source, key
 
 
 # --- helpers ------------------------------------------------------------------------------

@@ -71,7 +71,9 @@ from tests.acceptance.test_I_auto_pick import (
 from tests.acceptance.test_I_auto_pick import (
     album_id as picked_album_id,
 )
+from tests.acceptance.test_music_import_overlap import DATED_ALBUMS
 from tests.conftest import NavidromeFactory
+from tests.harness.artist_lists import NoReleases
 from tests.harness.collection import prepare_collection
 from tests.harness.delivery import DeliveryWorld, delivery_world
 from tests.harness.engine import (
@@ -1128,7 +1130,7 @@ async def test_a_change_while_the_artist_list_repair_rewrites_the_owned_song_is_
     navidrome.scan(full=True)
     album_id = owned_id(navidrome, title)
 
-    class Listing:
+    class Listing(NoReleases):
         async def resolve(
             self, subject: Subject, *, link: bool = True, skips: Any = None
         ) -> Resolution:
@@ -1621,6 +1623,8 @@ def test_what_records_no_use_on_a_missing_song_is_navidromes_to_answer(
         ("getSong", [("id", goes)], "GET"),
         ("unstar", [("id", goes)], "GET"),
         ("setRating", [("id", goes), ("rating", "0")], "GET"),
+        ("setRating", [("id", goes), ("rating", "6")], "GET"),  # (refused by Navidrome)
+        ("setRating", [("id", goes), ("rating", "-1")], "GET"),
         ("reportPlayback", [("mediaId", goes), ("mediaType", "podcast")], "GET"),
     ]
     for method, params, verb in forwarded:
@@ -2256,6 +2260,102 @@ async def test_a_replacement_killed_at_any_step_ends_with_the_file_its_row_names
             await parts.engine.replace_with_delivered(song, audio)
         assert await parts.engine.revert_to_placeholder(song)
         await assert_in_step(parts, folder)
+
+
+@pytest.mark.parametrize("step", SWAP_STEPS)
+@pytest.mark.parametrize("fmt", ["flac", "m4a"])
+async def test_a_retag_of_delivered_audio_killed_at_any_step_keeps_the_row_and_file_together(
+    navidrome: NavidromeInstance, state: Path, tmp_path: Path, fmt: str, step: str
+) -> None:
+    """Delivered audio given its album's list (owner, 2026-12-04): killed before the row's
+    update, the old audio is back (by the retag's receipt); after it, the new one stays."""
+    key = f"r-dretag-{fmt}-" + step.replace(" ", "-")
+    song, folder = await one_placeholder(navidrome, state, key)
+    async with engine_for(navidrome, state) as parts:
+        await parts.engine.replace_with_delivered(song, delivered_audio(tmp_path, fmt, key))
+        await parts.store.execute(
+            "UPDATE placeholders SET last_used_at = 0 WHERE song_id = ?", [song]
+        )
+        before = await row_of(parts, song)
+        old = parts.engine.layout.contained(before["path"]).read_bytes()
+    names = ["Rae Lind", "Sol Mire"]
+    await kill_at(
+        navidrome, state, swap_step("delivered retag", step), action="list_album", song=song,
+        names=names,
+    )  # fmt: skip
+    async with restarted(navidrome, state) as parts:
+        await assert_in_step(parts, folder)
+        row = await row_of(parts, song)
+        assert row["state"] == "delivered" and row["path"] == before["path"]
+        assert row["retag"] is None
+        audio = parts.engine.layout.contained(row["path"]).read_bytes()
+        tags = json.loads(row["tags"])
+        if step == "committed":
+            assert tags.get("albumartists") == names and audio != old
+        else:
+            assert tags == json.loads(before["tags"]) and audio == old  # (exactly as it was)
+        assert not list(parts.engine.layout.staging.glob(f"backup-{song}.*"))
+        song_now = await parts.navidrome.song(song)
+        assert song_now is not None and song_now["size"] == len(audio)
+        # Done again from there.
+        await parts.engine.list_album_artists_of(song, names)
+        assert json.loads((await row_of(parts, song))["tags"]).get("albumartists") == names
+
+
+@pytest.mark.parametrize("unread", ["always", "once"])
+async def test_a_retag_backup_that_cannot_be_read_now_is_kept_for_a_later_repair(
+    navidrome: NavidromeInstance,
+    state: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unread: str,
+) -> None:
+    """A retag of delivered audio killed after its swap, before its row's update: while the
+    retag's backup (the old audio) cannot be read - also when only its first read fails -
+    the repair changes and deletes nothing, and the receipt stays; readable again, the old
+    audio is back."""
+    key = f"r-dretag-unread-{unread}"
+    song, folder = await one_placeholder(navidrome, state, key)
+    async with engine_for(navidrome, state) as parts:
+        await parts.engine.replace_with_delivered(song, delivered_audio(tmp_path, "flac", key))
+        await parts.store.execute(
+            "UPDATE placeholders SET last_used_at = 0 WHERE song_id = ?", [song]
+        )
+        before = await row_of(parts, song)
+        old = parts.engine.layout.contained(before["path"]).read_bytes()
+    await kill_at(
+        navidrome, state, "delivered retag swapped", action="list_album", song=song,
+        names=["Rae Lind", "Sol Mire"],
+    )  # fmt: skip
+    async with engine_for(navidrome, state) as parts:
+        staging = parts.engine.layout.staging
+        backups = sorted(staging.glob(f"backup-{song}.retag.*"))
+        assert backups
+        retagged = parts.engine.layout.contained(before["path"]).read_bytes()
+        assert retagged != old
+        marker_of = engine_module.tagging.marker_of
+        failed: list[str] = []
+
+        def flaky(path: Any) -> Any:
+            if ".retag." in Path(path).name and (unread == "always" or not failed):
+                failed.append(str(path))
+                return None
+            return marker_of(path)
+
+        monkeypatch.setattr(engine_module.tagging, "marker_of", flaky)
+        with pytest.raises(ReplaceError, match="cannot be read"):
+            async with parts.engine.lock_for(f"song:{song}"):
+                await parts.engine._recover(song)
+        assert sorted(staging.glob(f"backup-{song}.retag.*")) == backups
+        assert (await row_of(parts, song))["retag"] is not None
+        assert parts.engine.layout.contained(before["path"]).read_bytes() == retagged
+        monkeypatch.undo()
+    async with restarted(navidrome, state) as parts:
+        await assert_in_step(parts, folder)
+        row = await row_of(parts, song)
+        assert row["retag"] is None and json.loads(row["tags"]) == json.loads(before["tags"])
+        assert parts.engine.layout.contained(row["path"]).read_bytes() == old
+        assert not list(parts.engine.layout.staging.glob(f"backup-{song}.*"))
 
 
 @pytest.mark.parametrize("step", SWAP_STEPS)
@@ -3001,6 +3101,7 @@ async def _restart(w: Any) -> None:
         refresh=old.refresh,
         native_song=old.native_song,
     )
+    w.imports.grouping = old.grouping
     await w.imports.initialize()
 
 
@@ -3033,7 +3134,7 @@ async def test_an_import_copy_stopped_at_any_step_is_made_once(
     from shijhon.music_imports import service as service_module
     from tests.acceptance.test_music_import_overlap import LANTERNS, LIBRARY, world
 
-    nd = navidrome_factory()
+    nd = navidrome_factory(DATED_ALBUMS)
     write_album(nd.music, LIBRARY)
     w = await world(nd, tmp_path, ("ben",))
     ben = w.users["ben"][0]
@@ -3191,7 +3292,7 @@ async def test_an_import_sent_back_to_review_when_stopped_at_any_step_is_reviewe
         world,
     )
 
-    nd = navidrome_factory()
+    nd = navidrome_factory(DATED_ALBUMS)
     w = await world(nd, tmp_path, ("ana", "ben"))
     album = Album("Glass Orchard", "Paper Garden", LANTERNS[:4], folder="Paper Garden")
     first = write_album(
@@ -3257,7 +3358,7 @@ async def test_copies_a_new_review_gives_up_keep_their_reservation_until_deleted
     idle worker for an import stopped meanwhile."""
     from tests.acceptance.test_music_import_overlap import LANTERNS, LIBRARY, settle, upload, world
 
-    nd = navidrome_factory()
+    nd = navidrome_factory(DATED_ALBUMS)
     write_album(nd.music, LIBRARY)
     w = await world(nd, tmp_path, ("ben",))
     ben = w.users["ben"][0]
@@ -3332,7 +3433,7 @@ async def test_a_copy_stopped_while_made_is_deleted_also_when_its_file_is_exclud
     from shijhon.music_imports import service as service_module
     from tests.acceptance.test_music_import_overlap import LANTERNS, LIBRARY, settle, world
 
-    nd = navidrome_factory()
+    nd = navidrome_factory(DATED_ALBUMS)
     write_album(nd.music, LIBRARY)
     w = await world(nd, tmp_path, ("ben",))
     ben = w.users["ben"][0]

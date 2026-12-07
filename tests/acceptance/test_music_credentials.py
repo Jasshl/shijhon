@@ -124,7 +124,7 @@ def test_old_credentials_cannot_read_warmed_current_owners_private_annotations(
         assert comparable(through) == comparable(own)
         assert world.app.checker.pings == pings + 1
         assert failures(nd) == refused + 1
-        assert [asked.args[1] for asked in send.await_args_list] == [b"/rest/getUser"]
+        assert [asked.args[1] for asked in send.await_args_list] == [b"/rest/tokenInfo"]
 
 
 FORMATS = [
@@ -171,7 +171,7 @@ def test_warm_revoked_credentials_keep_exact_native_refusal_format_and_one_faile
         # the original request once. Selected reads require one fresh proof here.
         assert world.app.checker.pings == pings + int(not bad_callback)
         paths = [asked.args[1] for asked in send.await_args_list]
-        assert paths == ([b"/rest/getSongsByGenre"] if bad_callback else [b"/rest/getUser"])
+        assert paths == ([b"/rest/getSongsByGenre"] if bad_callback else [b"/rest/tokenInfo"])
         verify.assert_not_awaited()
         if method == "HEAD":
             assert through.content == b""
@@ -200,5 +200,5 @@ def test_warmed_music_query_fails_closed_when_fresh_credentials_are_unavailable(
         assert through.status_code == 502 and through.headers["retry-after"] == "5"
         assert b"starred" not in through.content
         assert world.app.checker.pings == pings + 1
-        assert [asked.args[1] for asked in send.await_args_list] == [b"/rest/getUser"]
+        assert [asked.args[1] for asked in send.await_args_list] == [b"/rest/tokenInfo"]
         verify.assert_not_awaited()

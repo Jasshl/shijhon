@@ -23,6 +23,7 @@ from shijhon.dashboard.core import PATH, Host
 from shijhon.dashboard.credits import Pages as CreditPages
 from shijhon.dashboard.diagnostics_pages import DiagnosticsPages
 from shijhon.dashboard.downloads import Pages as DownloadPages
+from shijhon.dashboard.joined_artists import Pages as JoinedArtistPages
 from shijhon.dashboard.library_pages import LibraryPages
 from shijhon.dashboard.library_setup import Pages as LibrarySetupPages
 from shijhon.dashboard.music_imports import Pages as MusicImportPages
@@ -93,6 +94,7 @@ class Dashboard(LibraryPages, DiagnosticsPages, CleanupPages, PersonalPages, Sig
             Route("/cleanup/downloads", page(self.cleanup_save), methods=["POST"]),
             Route("/cleanup/check", page(self.cleanup_check), methods=["POST"]),
             Route("/diagnostics", page(self.diagnostics_page), methods=["GET"]),
+            Route("/grouping/keep", page(self.grouping_keep), methods=["POST"]),
             Route("/settings/find", page(self.find_page), methods=["GET"]),
             Route("/settings/find.json", page(self.find_index), methods=["GET"]),
             Route("/restart", page(self.restart_now), methods=["POST"]),
@@ -113,6 +115,7 @@ class Dashboard(LibraryPages, DiagnosticsPages, CleanupPages, PersonalPages, Sig
         routes.extend(CreditPages(self).routes())
         routes.extend(CatalogSearchPages(self).routes())
         routes.extend(CollectionPages(self).routes())
+        routes.extend(JoinedArtistPages(self).routes())
         self.app = Starlette(routes=[Mount(PATH, routes=routes)])
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:

@@ -84,23 +84,35 @@ Signing an agent in does not hand its model subscription to Shijhon.
   them, because they are your own choice and may be a service on this machine or your home
   network; Apprise's services make their own connections (HTTP, email, MQTT and others).
   Anyone who can sign in to the dashboard as an administrator can set them.
-- Last.fm is asked for similar songs and artists when a person who set up Last.fm on the
+- Each person's choices on the Playlists page decide where their listening history,
+  similar songs and tags are asked for. Navidrome's plays and Navidrome's own similar songs
+  are read from Navidrome as that person. The history itself is never sent, but a
+  discovery mix asks the chosen source of similar songs about the artists and titles of
+  the songs played most in it, Navidrome's plays included, without the account's name or
+  any counts. ListenBrainz gets the username a person enters for their listens, read from
+  api.listenbrainz.org without a token, and the artists and titles of songs whose
+  MusicBrainz tags are wanted, looked up at labs.api.listenbrainz.org and then read from
+  api.listenbrainz.org, also without a token. Last.fm gets that person's API key with their
+  Last.fm username for listening history, or with artists' and songs' names for similar
+  songs and tags.
+- Last.fm is asked for similar songs and artists when a person who chose Last.fm on the
   Playlists page starts a radio from a song, an album or an artist, or opens an artist's
   page, in their library or in the catalog
   ([how it works](how-it-works.md#radio-and-similar-artists)). A request holds an artist's
   name, or an artist's name and a song's title, and that person's Last.fm API key. It
   holds no Last.fm username and nothing about what anyone listened to. The lists made from
-  the answers are saved without the person's name and are used for everyone who has set
-  up Last.fm. `[search] radio = false` turns these requests off.
-- ListenBrainz is asked for songs and artists listened together, by default and for
-  everyone, without any setup: for a radio from a song, an album or an artist, for an
-  artist's similar artists (in the library or in the catalog), for discovery mixes'
-  candidates and for agents' `find_listened_together`
+  the answers are saved without the person's name and are used for everyone who chose
+  Last.fm. `[search] radio = false` turns these requests off.
+- ListenBrainz is asked for songs and artists listened together, by default and without
+  any setup: for a radio from a song, an album or an artist, for an artist's similar
+  artists (in the library or in the catalog), for discovery mixes' candidates and for
+  agents' `find_listened_together`
   ([how it works](how-it-works.md#radio-and-similar-artists)). Shijhon asks
   labs.api.listenbrainz.org, and with a token also api.listenbrainz.org. A request holds
   artists' names and songs' titles, or the MusicBrainz IDs ListenBrainz gave for them,
-  and the optional installation-wide token goes only to api.listenbrainz.org. Discovery mixes send the artists and titles of the most played
-  songs of a person's imported history as such names, without saying whose they are.
+  and the optional installation-wide token goes only to api.listenbrainz.org. Discovery
+  mixes send the artists and titles of the most played songs of a person's listening
+  history as such names, without saying whose they are.
   Shijhon names itself and its version in each request. The answers are kept in memory for
   a day, and the radio lists made from them are saved like the others, without a person's
   name. The ListenBrainz page, or `[listenbrainz] enabled = false`, turns these requests
@@ -144,7 +156,8 @@ the catalog, it holds:
   add to their accounts' libraries, with each one's outcome;
 - sound facts read from AudioMuse-AI, if used: per song ID, its tempo, key, energy, six
   scores and style labels;
-- Last.fm tags of songs (by artist and title), fetched again after 30 days.
+- the community tags of songs from MusicBrainz or Last.fm (by artist and title), fetched
+  again after 30 days and kept while they cannot be.
 
 About the installation, it holds the add-ons' URLs and settings, which can hold keys; the
 settings saved on the dashboard, secrets included, with who saved them and when; and the
@@ -204,8 +217,9 @@ recording you already have. Shijhon writes nowhere else in your library, except 
 imports folder when [music imports](music-imports.md) are on, which holds the files people
 upload, and the artist lists of files in your music folder when **Also fix files in your
 music folder** is on ([how it works](how-it-works.md#each-artist-of-a-joined-credit); off
-by default). Optional playlist discovery imports a personal history profile; playback scrobbles
-remain authoritative in Navidrome.
+by default). Optional playlist discovery imports a personal history profile from Last.fm or
+ListenBrainz, or reads Navidrome's plays without saving them; playback scrobbles remain
+authoritative in Navidrome.
 
 ## What the cleanup reads
 

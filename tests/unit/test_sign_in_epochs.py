@@ -40,7 +40,7 @@ def native_token(claims: dict[str, Any] | str, header: str = '{"alg":"HS256"}') 
 @pytest.mark.parametrize(
     ("token", "expected"),
     [
-        # Navidrome 0.64.2 leaves the claim out while the epoch is 0 (and a Navidrome
+        # Navidrome 0.65.0 leaves the claim out while the epoch is 0 (and a Navidrome
         # without token epochs never has it): 0.
         (native_token({"uid": "owner-id", "sub": "owner"}), 0),
         (native_token({"uid": "owner-id", "sub": "owner", "ep": 3}), 3),

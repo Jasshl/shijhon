@@ -23,7 +23,7 @@ from shijhon.playlists.requests import RequestError
 from tests.acceptance.test_R_playlists import wait_state
 from tests.conftest import NavidromeFactory
 from tests.harness.agents import connect_agent
-from tests.harness.dashboard import Browser
+from tests.harness.dashboard import LASTFM_SOURCES, Browser
 from tests.harness.delivery import DeliveryWorld, delivery_world
 from tests.harness.library import Album, Track, write_album
 from tests.harness.navidrome import ADMIN_PASSWORD, ADMIN_USER
@@ -135,6 +135,7 @@ def test_personal_navigation_profiles_and_installation_denials(world: DeliveryWo
                 {
                     "history_user": "invented-profile-a",
                     "history_source": "manual",
+                    **LASTFM_SOURCES,
                     "history_key": "invented-profile-key",
                 },
                 "playlists/connection",
@@ -454,6 +455,7 @@ def test_deleted_recreated_name_inherits_no_session_profile_or_grant(world: Deli
             "playlists",
             {
                 "history_source": "manual",
+                **LASTFM_SOURCES,
                 "history_user": "old-profile",
                 "history_key": "invented-old-key",
             },

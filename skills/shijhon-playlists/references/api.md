@@ -259,14 +259,14 @@ authority the playlist was made with.
   asked when the mix was made.
 - `manage_playlist_refresh` actions `pause`, `resume`, `refresh`, `preview` (refresh
   for review) and `forget_edits` apply to described playlists (server AI) and discovery
-  mixes (history permission, Last.fm). An agent-curated playlist takes only `pause` and
+  mixes (history permission, a source of listening history). An agent-curated playlist takes only `pause` and
   `forget_edits`. `forget_edits` with `song_ids` forgets only those songs' edits, for
   example to let one removed song back.
 - `create_discovery_mix` (`mix`: `name`, `count` 1..100, `unfamiliar_percent`,
   `max_per_artist`, `exclude_days`, `repeat_days`, `cadence`, `instructions` (server AI),
   `preview`, `enable_refreshes`; an `idempotency_key`) and `update_discovery_mix`
-  (`request_id`, `mix`) need `create` and `history` permission and a connected Last.fm
-  profile.
+  (`request_id`, `mix`) need `create` and `history` permission and a working source of
+  listening history.
 - `import_playlist` (`name`, `idempotency_key`, and either `lines`, up to 100,000
   characters, or `entries` of `artist`, `title`, `album`, `version`, `isrc`, `song_id`)
   needs `create` and `library` permission and uses the dashboard's import matching, which
@@ -359,14 +359,15 @@ history permission or request opt-in. Song IDs are the Navidrome IDs that
 artist/title track. Results never include play counts, ratings or favorites.
 
 Song entries also show `year`, `genres` and, when the file has them, `bpm` and `moods`;
-unknown values are left out. When the user's playlist connection has a Last.fm API key,
-entries also show up to five community `tags`: lists (`search_library`,
-`get_native_playlists`) show only the tags Shijhon already knows and ask Last.fm for
-nothing, while the tools below look them up for their songs within about five seconds and
+unknown values are left out. Unless the user chose no tags, entries also show up to five
+community `tags` from their chosen source (MusicBrainz, through ListenBrainz, or Last.fm):
+lists (`search_library`, `get_native_playlists`) show only the tags Shijhon already knows
+and ask for nothing, while the tools below look them up for their songs within about five seconds and
 40 requests a call, so a long result may be only partly tagged and a repeated call adds
 more. Results that may carry tags report `tags`: `ok`, `partial` (time or the request
-limit ran out), `unavailable`, `not_configured` (no Last.fm key; lists leave the field
-out) or `cached_only` (lists). A missing or slow Last.fm never fails a tool. With `include_sound: true` (on `search_library` and
+limit ran out), `unavailable`, `not_configured` (no tags chosen, or the chosen source
+cannot be asked; tags already known are still shown, and lists leave the field out) or
+`cached_only` (lists). A missing or slow tag source never fails a tool. With `include_sound: true` (on `search_library` and
 `get_native_playlists`, always on the tools below) a song that sound analysis has
 carries `sound`: `tempo`, `key`, `energy`, `features` and `labels`. `energy` and
 `features` (`danceable`, `aggressive`, `happy`, `party`, `relaxed`, `sad`) are
@@ -383,12 +384,12 @@ AudioMuse-AI connection described in [sound analysis](../../../docs/sound-analys
 | `find_similar_songs` | `seed_song_ids` (up to 20) and/or `playlist_id`, `avoid_song_ids` (up to 20), `count=30` (1 to 100) | `songs`, `seeds`, `unreadable_seed_ids`, `unreadable_song_ids`, `sound_analysis`, `tags` |
 | `search_by_sound` | `text` (up to 300 characters, English), `more` and `less` (up to 10 phrases each, up to 100 characters), `count=30` (1 to 100) | `songs`, `unreadable_song_ids`, `sound_analysis`, `tags` |
 | `find_sound_path` | `start_song_id`, `end_song_id`, `steps=12` (2 to 30) | `songs` in order, both ends included; `unreadable_song_ids`, `sound_analysis`, `tags` |
-| `find_listened_together` | `seed_song_ids` and/or `seed_tracks` (`artist`, `title`), up to 5 seeds in all; `count=30` (1 to 100) | `songs` (`artist`, `title`, `sources`), `seeds`, `unreadable_seed_ids`, `sources` (`listenbrainz`: `ok`, `partial`, `unavailable` or `off`; `lastfm`: `ok`, `partial`, `unavailable` or `not_configured`) |
+| `find_listened_together` | `seed_song_ids` and/or `seed_tracks` (`artist`, `title`), up to 5 seeds in all; `count=30` (1 to 100) | `songs` (`artist`, `title`, `sources`), `seeds`, `unreadable_seed_ids`, `sources` (`listenbrainz`, `lastfm` and `navidrome`, each `ok`, `partial`, `unavailable` or `not_chosen`; also `off` for ListenBrainz, `not_needed` for Navidrome when ListenBrainz knew every seed, and `not_configured` or `refused` for Last.fm) |
 
 `get_playlist_profile` reads an owned native playlist. Its `summary` covers up to the
 first 500 songs and gives `songs` (profiled), `playlist_songs`, `year`
 and `bpm` (`songs` with a value, `min`, `median`, `max`), `genres` (most common first,
-with a song count), `tags` and `with_tags` (the Last.fm tags known for the profiled
+with a song count), `tags` and `with_tags` (the community tags known for the profiled
 songs: those of the first `limit` songs are looked up, the others only if already known),
 `with_sound_facts` and, when some songs have facts, `sound`: spreads of `energy`, `tempo`
 and each feature, and the most common `labels`.
@@ -402,12 +403,18 @@ Playlists of another account are never readable here.
 `get_capabilities` reports the same in `features.sound_analysis` (`configured`,
 `reachable`, `analyzed_songs`, `tools`, `setup_url`: the Sound analysis page, which a Navidrome
 administrator uses to connect AudioMuse-AI); `features.song_facts` lists the tools that
-work without it and whether Last.fm `tags` are available. Songs the account cannot read are listed as unreadable, not described.
+work without it, whether `tags` are available and their `tags_source`. Songs the account cannot read are listed as unreadable, not described.
 
-`find_listened_together` needs neither sound analysis nor server AI. It answers
-`setup_required` (`missing_configuration: ["listening_similarity"]`) only when
-ListenBrainz is turned off and the user has no Last.fm key;
+`find_listened_together` needs neither sound analysis nor server AI. When the chosen
+source cannot answer (a refused Last.fm key, or ListenBrainz turned off), it uses
+ListenBrainz or Navidrome's own instead, as radio does;
 `features.listening_similarity` in `get_capabilities` says which `sources` answer.
+
+`get_capabilities` also reports `sources`: for `listening_history`, `similar_songs` and
+`tags`, the source the user `chosen` on the Playlists page, the one `in_use` (`none` when
+it cannot answer) and its `missing_configuration`; `lastfm_key_refused` is true when
+Last.fm refuses the user's key (its account lacks Last.fm Pro), and `setup_url` is the
+Playlists page where the user changes them.
 
 ## Server audio preparation (MCP)
 

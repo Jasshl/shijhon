@@ -98,16 +98,17 @@ set, except those you changed.
 ## Radio and similar artists
 
 A radio is made the same way for every song, album and artist, whether it is in your
-library or only in the catalog. Its songs are what ListenBrainz and Last.fm list as
-similar, in their order, so a radio started from a song you own also brings music you do
-not have yet.
+library or only in the catalog. Its songs are what your chosen source lists as similar,
+in its order, so a radio started from a song you own also brings music you do not have
+yet.
 
-ListenBrainz lists the songs and artists its listeners play together. It is on by default
-for everyone ([`[listenbrainz]`](configuration.md#listenbrainz)). Last.fm lists similar
-songs and artists. It is asked only for a person who has set up Last.fm on the Playlists
-page ([playlists.md](playlists.md#discovery-playlists)), with that person's key. A song's
-radio is the songs listed as similar to it, found in the catalog, or in your library when
-the catalog lacks one. An artist's radio, and an album's, mixes the top songs of the
+Each person chooses the source of similar songs on the Playlists page
+([playlists.md](playlists.md#discovery-playlists)). ListenBrainz, the default, lists the
+songs and artists its listeners play together and needs no account
+([`[listenbrainz]`](configuration.md#listenbrainz)). Last.fm lists similar songs and
+artists, asked with that person's key, and ListenBrainz's lists join its own. Navidrome's
+own covers only music in your library. A song's radio is the songs listed as similar to
+it, found in the catalog, or in your library when the catalog lacks one. An artist's radio, and an album's, mixes the top songs of the
 artist and of similar artists, and a compilation's those of its leading performers. An
 artist's similar artists, on its page, are the ones listed: your library's artist of that
 name if you have one, and the catalog's artist otherwise.
@@ -125,7 +126,8 @@ asked for again answers at once and has the rest. An app that asks for a few son
 time gets a random pick of the most similar ones (`[search] radio_varied_picks`). An
 artist's similar artists appear from the second time its page is opened.
 
-When ListenBrainz is off, a person without Last.fm gets Navidrome's own answer, as before.
+A person whose Last.fm key Last.fm refuses gets ListenBrainz's lists instead. When
+ListenBrainz is off, they and the people who chose it get Navidrome's own answer.
 Everyone gets that answer while `[search] radio` is off, and also whenever nothing similar
 is known. The [detailed rules](reference/how-it-works.md#radio-and-similar-artists) say how
 the two lists are combined, how ListenBrainz's songs are found and when a source is not
@@ -149,7 +151,9 @@ add-ons that are a catalog only. Shijhon uses a list only when the catalog's nam
 nothing but separators between them, are exactly the file's text. A band such as "Salt,
 Ash & Ember" therefore stays one artist, and Shijhon never splits a text on its own. It
 writes only the lists and, where a file has no album artist, the album artist. Every other
-tag stays as it was.
+tag stays as it was. An album credited to several artists is listed under each of them,
+also when one of its songs has a guest. An album whose joined credit no catalog confirms
+can be split by an administrator at the end of the Catalog page.
 
 Your imports and Shijhon's own songs get their lists with the setting alone. Files in your
 music folder get them only when **Also fix files in your music folder** is on too (the

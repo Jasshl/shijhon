@@ -3067,6 +3067,29 @@ select.select-small {
   overflow-wrap: anywhere;
 }
 
+/* Albums with a joined artist name: the proposed names, one after another. */
+.joined-names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.joined-names li {
+  padding: 0 var(--space-2);
+  background: var(--sunken);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-group);
+}
+.joined-table .cell-action {
+  text-align: right;
+  white-space: nowrap;
+}
+.joined-fold > .group-help {
+  margin-top: var(--space-3);
+}
+
 .pager {
   display: flex;
   flex-wrap: wrap;

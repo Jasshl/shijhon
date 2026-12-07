@@ -9,8 +9,10 @@ import anyio
 import pytest
 from starlette.requests import Request
 
+from shijhon.config import PlaylistSettings
 from shijhon.dashboard.auth import Session
 from shijhon.dashboard.playlists import Pages, version
+from shijhon.playlists.history import History
 from shijhon.playlists.model import Definition, PlaylistError
 from shijhon.playlists.repository import Repository
 from shijhon.store import Store
@@ -46,6 +48,7 @@ async def discovery(tmp_path):
         notify=lambda: None,
         settings=SimpleNamespace(allow_cli=False, history_days=90),
         oauth=None,
+        history=History(None, PlaylistSettings()),  # type: ignore[arg-type]
         requests=SimpleNamespace(tokens=AsyncMock(return_value=[]), library="1"),
     )
     dashboard = Dashboard(None)

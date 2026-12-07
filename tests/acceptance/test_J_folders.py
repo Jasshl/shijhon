@@ -1,6 +1,6 @@
 """Suite J (continued) - the folder methods answer as their ID3 twins do, in their form.
 
-Navidrome 0.64.2 answers ``getIndexes``, ``getMusicDirectory``, ``getAlbumList``,
+Navidrome 0.65.0 answers ``getIndexes``, ``getMusicDirectory``, ``getAlbumList``,
 ``getStarred`` and ``search2`` from the same artists and albums as the ID3 methods, with
 the same IDs: an artist's directory lists its albums as directory entries, an album's its
 songs. So a catalog item keeps its one ID there. ``search2`` gets the additions of
@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 
 from shijhon.catalog.model import CatalogRelease
+from shijhon.matching.grouping import PREVIOUS_RULE
 from tests.acceptance.test_J_contract import check, item
 from tests.acceptance.test_J_xml import both, entries, own_elements_as_navidrome_wrote_them
 from tests.conftest import NavidromeFactory
@@ -69,7 +70,10 @@ def world(
     tmp_path_factory: pytest.TempPathFactory,
     replay: Replay,
 ) -> Iterator[DeliveryWorld]:
-    nd = navidrome_factory()
+    # 0.64's album rule, which libraries scanned before 0.65 keep: the owned single "Iron
+    # Wolves" (no release date) stays apart from the catalog's album of that name (under
+    # 0.65's default they would be one album).
+    nd = navidrome_factory({"ND_PID_ALBUM": PREVIOUS_RULE})
     for album in OWNED:
         write_album(nd.music, album)
     nd.scan(full=True)

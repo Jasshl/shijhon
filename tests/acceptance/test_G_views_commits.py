@@ -165,6 +165,7 @@ def test_catalog_only_albums_get_the_catalog_cover(
     art = client.request("getCoverArt", {"id": f"al-{vid('al', name)}", "size": "300"})
     assert art.is_success and art.headers["content-type"].startswith("image/")
     assert replay.artwork_requests == requests  # served by Navidrome now
+    assert art.headers["content-security-policy"] == "sandbox; default-src 'none'"
 
 
 @pytest.mark.parametrize(
@@ -249,6 +250,7 @@ def test_catalog_artwork_that_is_no_raster_image_is_never_served(
     assert again.headers["content-type"] == "image/jpeg"
     assert again.content == cover_image("blue").read_bytes()
     assert again.headers["x-content-type-options"] == "nosniff"
+    assert again.headers["content-security-policy"] == "sandbox; default-src 'none'"
 
 
 def test_a_cover_that_is_no_jpeg_is_not_written_into_the_library(

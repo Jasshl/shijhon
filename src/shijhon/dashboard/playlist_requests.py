@@ -144,7 +144,7 @@ def curation(shown: dict[str, Any]) -> dict[str, Any]:
     facts = []
     for state, key, words in (
         ("sound", "with_sound", "sound facts"),
-        ("tags", "with_tags", "Last.fm tags"),
+        ("tags", "with_tags", "tags"),
     ):
         if counted and states[state] in ("used", "unavailable"):
             have = number(coverage.get(key)) or 0

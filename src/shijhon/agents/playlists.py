@@ -715,9 +715,10 @@ def register_playlist_tools(mcp: MCPServer, tools: Tools) -> None:
 
     @mcp.tool(annotations=write)
     async def create_discovery_mix(mix: DiscoveryMix, idempotency_key: str) -> CallToolResult:
-        """Create a discovery mix: Shijhon picks songs similar to the user's Last.fm
-        listening history, mostly ones they have not heard, on the server. Needs history
-        permission and a connected Last.fm profile; `instructions` also need server AI.
+        """Create a discovery mix: Shijhon picks songs similar to the user's listening
+        history (from the source they chose: Navidrome's plays, ListenBrainz or Last.fm),
+        mostly ones they have not heard, on the server. Needs history permission and that
+        source set up; `instructions` also need server AI.
         Refreshes only with an explicit user request (`enable_refreshes` and a cadence).
         """
         return await tools.guarded(lambda: playlists.discover(mix, idempotency_key))

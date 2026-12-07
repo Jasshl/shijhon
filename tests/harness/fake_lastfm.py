@@ -11,6 +11,12 @@ import anyio
 import httpx
 
 KEY = "invented-application-key"
+# What Last.fm answers a key whose account lacks Last.fm Pro, for every read method.
+REFUSAL = {
+    "message": "Pro Required - The owner of this API key must have an active Pro"
+    " subscription to call this method",
+    "error": 33,
+}
 
 
 class FakeLastFm:
@@ -22,6 +28,7 @@ class FakeLastFm:
         self.status = 200
         self.delay = 0.0
         self.body: bytes | None = None  # answered as it is, when set
+        self.refuse = False  # every read method refused: the key's account lacks Last.fm Pro
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self)
@@ -34,6 +41,8 @@ class FakeLastFm:
         self.requests.append(params)
         if self.delay:
             await anyio.sleep(self.delay)
+        if self.refuse:
+            return httpx.Response(403, json=REFUSAL)
         if self.body is not None:
             return httpx.Response(self.status, content=self.body)
         if self.status != 200:

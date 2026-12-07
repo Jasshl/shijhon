@@ -260,7 +260,7 @@ def test_positions_to_remove_as_the_account_counts_them() -> None:
 def test_xml_answers_keep_navidrome_s_elements() -> None:
     envelope = (
         '<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1"'
-        ' type="navidrome" serverVersion="0.64.2 (test)" openSubsonic="true">'
+        ' type="navidrome" serverVersion="0.65.0 (test)" openSubsonic="true">'
     )
     entry = '<entry id="{0}" isDir="false" title="{0}" duration="3" bpm="0"></entry>'
     bodies = {

@@ -52,14 +52,14 @@ the catalog's top songs of that artist, as catalog songs
 like search results, up to the requested count (the catalog's first 10). The request
 names the artist; the name is the catalog artist shown most recently with exactly that
 name (a search result, an artist page), else the first exact match of a catalog search.
-A catalog artist ID (Navidrome 0.64.2 also takes ``id``) is that artist, or - one the
+A catalog artist ID (Navidrome 0.65.0 also takes ``id``) is that artist, or - one the
 library has - the library artist's. An artist with songs in the library gets Navidrome's
 answer. It is a view: top songs are saved like discographies, only an artist without
 saved ones waits for the catalog (the same budget), nothing is asked while the client
 walks artist pages or trips the search guard, and a catalog that fails or is too slow
 leaves Navidrome's answer (its empty one).
 
-The folder methods get the same, in their own form (Navidrome 0.64.2 answers them from
+The folder methods get the same, in their own form (Navidrome 0.65.0 answers them from
 the same artists and albums, with the same IDs): ``search2`` as ``search3`` - artists as
 ``{id, name}``, albums as directory entries -, and ``getMusicDirectory`` of a library
 artist as ``getArtist``, its catalog releases as directory entries of that directory. An
@@ -1076,7 +1076,7 @@ class CatalogAdditions:
         owned one, a placeholder) is the library's own entry for the client; the others
         are catalog songs. Navidrome's answer alone whenever the catalog has no list in
         time, or the library's songs cannot be told. The artist is named, or given by an
-        ID (Navidrome 0.64.2 takes one): a catalog artist's, or a library artist's own.
+        ID (Navidrome 0.65.0 takes one): a catalog artist's, or a library artist's own.
         None (before any work): the catalog IDs in the request are mapped as in any
         method."""
         catalog = self.catalog

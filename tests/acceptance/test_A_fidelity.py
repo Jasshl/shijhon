@@ -429,7 +429,7 @@ def test_a_large_form_is_read_as_navidrome_reads_it(world: World) -> None:
 
 
 def test_as_many_parameters_as_navidrome_reads(world: World) -> None:
-    """Navidrome 0.64.2 reads 10,000 parameters of a form (Go's limit) and answers one
+    """Navidrome 0.65.0 reads 10,000 parameters of a form (Go's limit) and answers one
     with more with an error: the same through Shijhon, which reads no more either."""
     direct, proxied = world.clients()
     form = {"content-type": "application/x-www-form-urlencoded"}

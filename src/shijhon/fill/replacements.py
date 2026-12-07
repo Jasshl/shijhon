@@ -44,7 +44,6 @@ the album's next use.
 from __future__ import annotations
 
 import logging
-import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping
 from contextlib import asynccontextmanager
@@ -57,7 +56,7 @@ import anyio
 from shijhon.navidrome.client import NavidromeError, NavidromeService
 from shijhon.placeholders.engine import PlaceholderEngine
 from shijhon.proxy.app import Reply, RequestContext
-from shijhon.proxy.params import RestCall
+from shijhon.proxy.params import RestCall, rating
 from shijhon.proxy.responses import subsonic_error
 from shijhon.store import Store
 
@@ -69,7 +68,7 @@ log = logging.getLogger(__name__)
 # (checked against the tested Navidrome) and keep its own answers.
 USES: dict[str, tuple[str, ...]] = {
     "star": ("id",),
-    "setRating": ("id",),  # (above 0)
+    "setRating": ("id",),  # (1-5)
     "scrobble": ("id",),
     "reportPlayback": ("mediaId",),
     "createPlaylist": ("songId",),
@@ -90,17 +89,6 @@ NOT_FOUND = 70  # the Subsonic API's "the requested data was not found"
 WAIT_SECONDS = 30.0
 UNDER_WAY = "its album is being filled from another release: try again later"
 NOT_ASKED = "Navidrome could not be asked about the song: try again later"
-
-
-RATING = re.compile(r"[+-]?[0-9]+")
-
-
-def _rates(text: str | None) -> bool:
-    """Whether ``setRating``'s rating gives a song a rating: a whole number other than 0,
-    as Navidrome reads it ("0", "00", "+0" and "-0" take a rating back). One that is
-    missing or no number records nothing: Navidrome answers it."""
-    value = (text or "").strip()
-    return bool(RATING.fullmatch(value)) and int(value) != 0
 
 
 @dataclass(frozen=True)
@@ -380,8 +368,8 @@ class Replacements:
         keys = USES.get(call.name)
         if keys is None:
             return []
-        if call.name == "setRating" and not _rates(call.get("rating")):
-            return []  # a rating taken back, or one Navidrome will not read
+        if call.name == "setRating" and not rating(call):
+            return []  # a rating taken back, or one Navidrome refuses (it answers)
         if call.name == "reportPlayback" and (call.get("mediaType") or "song") != "song":
             return []
         return [value for key, value in call.params if key in keys and value]

@@ -47,7 +47,7 @@ from tests.conftest import NavidromeFactory
 from tests.harness import xsd
 from tests.harness.collection import prepare_collection, select_catalog
 from tests.harness.collection_app import prepared_searches
-from tests.harness.dashboard import Browser
+from tests.harness.dashboard import LASTFM_SOURCES, Browser
 from tests.harness.delivery import DeliveryWorld, delivery_world
 from tests.harness.engine import catalog_release
 from tests.harness.fake_addon import FakeTrack
@@ -382,6 +382,7 @@ def library(
                     "history_user": "invented-history",
                     "history_key": "invented-history-key-907",
                     "history_source": "manual",
+                    **LASTFM_SOURCES,
                 },
                 "playlists/connection",
             )

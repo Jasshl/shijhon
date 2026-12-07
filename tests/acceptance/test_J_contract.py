@@ -4,14 +4,14 @@ Strict OpenSubsonic clients reject a whole answer when one entry misses a key th
 type always has or has a value of another type ("Data error: search failed"). For every
 endpoint that returns catalog entries - search3, getAlbum, getSong, getArtist (catalog
 artists and library artists' pages with additions) - each catalog entry must have the
-keys Navidrome 0.64.2 always emits for its type and every key its own entries of that type
+keys Navidrome 0.65.0 always emits for its type and every key its own entries of that type
 have in the same answer, with the same JSON types; every artist reference has an ID.
 The folder methods' entries (search2, directories): ``test_J_folders.py``.
 Lists (getAlbumList2, getRandomSongs, getStarred2) carry no catalog entries: Navidrome
 answers them alone - but for the newest albums of an account that follows artists, whose
 new releases are the artist page's entries checked here (``test_G_new_releases.py``).
 
-The schema is Navidrome 0.64.2's (``server/subsonic/responses/responses.go``: Child,
+The schema is Navidrome 0.65.0's (``server/subsonic/responses/responses.go``: Child,
 AlbumID3, ArtistID3, ArtistID3Ref; OpenSubsonic fields included, as Navidrome emits them
 for clients that are not "legacy"); Navidrome's own entries are checked against it too.
 Documented exceptions, keys a catalog entry may lack although Navidrome's have them:

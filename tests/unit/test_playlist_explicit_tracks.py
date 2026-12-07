@@ -783,7 +783,7 @@ def test_additions_are_remembered_beyond_the_latest_runs(tmp_path: Path) -> None
     anyio.run(run)
 
 
-def test_a_history_change_gives_a_waiting_addition_s_tracks_back(tmp_path: Path) -> None:
+def test_a_history_change_keeps_a_waiting_addition_and_the_refreshes(tmp_path: Path) -> None:
     async def run() -> None:
         async with service_at(tmp_path / "db", ai=False) as service:
             install(service)
@@ -793,10 +793,14 @@ def test_a_history_change_gives_a_waiting_addition_s_tracks_back(tmp_path: Path)
             assert await service.requests.add_tracks("owner", ident, "add-key-1", addition)
             waiting = (await service.repo.runs(ident))[0]
             assert waiting["state"] == "queued"
+            enabled = (await service.repo.mix(ident, "owner"))["enabled"]
             await service.repo.connect(connected(history_user="new-profile", history_key="k"))
-            assert (await service.repo.run(waiting["id"]))["state"] == "discarded"
+            await service.repo.connect(connected(listens_source="navidrome"))
+            # Nothing of it read the history: it stays as it was, and so do the refreshes.
+            assert (await service.repo.run(waiting["id"]))["state"] == "queued"
+            assert (await service.repo.mix(ident, "owner"))["enabled"] == enabled
             after = json.loads((await service.repo.mix(ident, "owner"))["definition"])
-            assert (after["tracks"], after["count"]) == (before["tracks"], before["count"])
+            assert after["tracks"] != before["tracks"]  # (the addition still waits)
 
     anyio.run(run)
 

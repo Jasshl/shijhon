@@ -292,7 +292,9 @@ def test_missing_ai_does_not_block_reads_or_ordered_creation_and_refresh_keeps_o
             assert capabilities["features"]["library"]["ready"]
             assert capabilities["features"]["agent_curated_playlist"]["ready"]
             assert not capabilities["features"]["description_playlist"]["ready"]
-            assert not capabilities["features"]["listening_history"]["configured"]
+            # Navidrome's own plays are the history by default: nothing to set up.
+            assert capabilities["features"]["listening_history"]["configured"]
+            assert capabilities["sources"]["listening_history"]["chosen"] == "navidrome"
             assert "native-secret" not in json.dumps(capabilities)
             app.service.client.call = AsyncMock(
                 return_value={

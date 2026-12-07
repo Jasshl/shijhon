@@ -191,7 +191,7 @@ The same, from `packaging/`:
 
 ### What Shijhon needs from Navidrome
 
-- **Version 0.64.2**, unmodified, **not reachable from outside**. If it has a `BaseURL`,
+- **Version 0.65.0**, unmodified, **not reachable from outside**. If it has a `BaseURL`,
   give it as the path of `[navidrome] url`
   ([under a path of your address](#under-a-path-of-your-address)).
 - **A service account**, a Navidrome admin account used only by Shijhon, not a person's.
@@ -520,13 +520,14 @@ docker compose exec shijhon shijhon check
 ```
 
 Its exit status is 0 when apps can use the library, 3 when Shijhon answers but something is
-not ready yet (also while it starts), and 1 when Shijhon doesn't answer or something else
-answers in its place, such as a reverse proxy's error page. `--wait SECONDS` asks again
-until it is ready.
+not ready yet (also while it starts, and while Navidrome is older than Shijhon needs), and
+1 when Shijhon doesn't answer or something else answers in its place, such as a reverse
+proxy's error page. `--wait SECONDS` asks again until it is ready.
 
 `/health` at Shijhon's address answers the same for Docker's health check, uptime monitors
 and reverse proxies, without signing in: `200` when apps can use the library and `503`
-otherwise, with a short JSON body of states and no addresses, names or versions.
+otherwise (also while Navidrome is older than Shijhon needs), with a short JSON body of
+states and no addresses, names or versions.
 `docker compose ps` shows Shijhon as healthy once apps can use the library; a first start
 reads the whole library, so failures only count after ten minutes. A monitor that should
 only tell whether Shijhon runs at all can accept a `503` whose body has `"serving": true`,
@@ -554,7 +555,12 @@ restart_by_supervisor = true` under a service manager that restarts Shijhon afte
   `docker compose pull && docker compose up -d`. When the image is
   [built here](#shijhons-image), build it again instead: `docker compose up -d --build`.
   The line in `.env` installs its adapters again; a folder of wheels has to be given again.
-- Stay on the Navidrome version the Shijhon release is tested with.
+- Each Shijhon release names the Navidrome version it is tested with
+  ([known issues](known-issues.md)). When that changes, make a backup set and update both
+  together, which the Compose file does. With a Navidrome you run yourself, stop Shijhon
+  and Navidrome, update both, then start Navidrome and Shijhon. Until Navidrome is updated,
+  Shijhon can't check apps' sign-ins, and Diagnostics and `shijhon check` say Navidrome is
+  too old. If you stay on Navidrome 0.64, stay on Shijhon 0.11.0.
 - With music imports enabled, back up the whole imports folder before upgrading.
 
 Shijhon's database migrates itself at startup, and an older Shijhon does not start on a
@@ -573,6 +579,11 @@ a [backup](#backups) now. `upgrade_snapshots = false` (or
 `SHIJHON_UPGRADE_SNAPSHOTS=false`) migrates without a snapshot. The
 [details](reference/advanced-deployment.md#upgrades-in-detail) cover the snapshots' names,
 a damaged database, and what each schema changed.
+
+Leave each library's **Album grouping** in Navidrome's library settings as it is. A library
+updated from Navidrome 0.64 keeps the grouping it had. Changing it regroups the library and
+gives albums new IDs, so apps lose albums they saved, and Shijhon pauses adding music until
+you set it back or keep the new grouping on the Diagnostics page.
 
 To go back, stop Shijhon, restore the snapshot and what changed with it, and only then
 start the earlier version ([restoring](reference/advanced-deployment.md#restoring-a-snapshot)).

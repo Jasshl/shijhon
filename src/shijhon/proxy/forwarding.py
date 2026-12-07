@@ -1,6 +1,6 @@
 """Who the client is, as Navidrome sees it.
 
-Navidrome 0.64.2 limits failed logins per client address (on ``/rest`` together with the
+Navidrome 0.65.0 limits failed logins per client address (on ``/rest`` together with the
 user name), and takes the client's address from forwarding headers only when the request
 comes from one of its trusted sources (``ExtAuth.TrustedSources``) - which also makes it
 accept a reverse-proxy user header (``Remote-User``) from them. Behind Shijhon every

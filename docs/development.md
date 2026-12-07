@@ -57,6 +57,8 @@ or catalogs), `client` (playback in a real audio player).
 - **The tests in `tests/client/` need a Mac that can play audio.** With the screen
   locked or the lid closed they fail.
 - **Tests that make a folder read-only fail when run as root.**
+- **Keep `--basetemp` out of `/tmp` on macOS.** Files there get the group `wheel`, and the
+  artist-list tests then skip them as another group's files and fail.
 
 Fixtures that compare native metadata across requests call `nd.wait_artwork()` after
 `nd.scan()`: scan completion does not include Navidrome's background artwork queue.
@@ -345,12 +347,14 @@ A failure is a difference in Navidrome to look at before upgrading, not somethin
 the tests to. `SHIJHON_NAVIDROME_BIN` points the harness at a local binary. The canary runs each suite on a fresh Navidrome, so it cannot see a
 migration that changes existing IDs. Once it passes, update the version and pins:
 `PINNED_VERSION` and `PINNED_SHA256` in `tests/harness/navidrome.py`, `TESTED_VERSION` in
-`src/shijhon/navidrome/checks.py`, and the image tag and digest in
-`packaging/compose.yaml`. Update the CI cache key in `.github/workflows/ci.yml` too.
-Find version references in the public guides and code with:
+`src/shijhon/navidrome/checks.py`, `PINNED_NAVIDROME` in `src/shijhon/dashboard/status.py`,
+`testedNavidrome` in `nix/module.nix` (with `flake.lock`'s nixpkgs), and the image tag and
+digest in `packaging/compose.yaml` and `packaging/compose.demo.yaml`. Update the CI cache
+key in `.github/workflows/ci.yml` too. Find version references in the public guides and
+code with:
 
 ```sh
-rg -n '0\.64\.2' README.md .github/workflows/ci.yml packaging/compose.yaml src tests docs
+rg -n '0\.65\.0' README.md .github packaging nix src tests docs
 ```
 
 Check the version claims and source links in `README.md`, `docs/deployment.md`,

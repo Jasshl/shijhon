@@ -14,9 +14,12 @@ Matching writes only to Shijhon's own database: an album a release completes is 
 its plan (``deferred``), so that a view shows it complete at once, even among many, and its
 first use fills it (``fill/fills.py``). The check adds no songs itself.
 
-After its albums, a run reads the track lists of some releases already in the library
-again (``fill.track_lists``: tracks the catalog added since and lengths it corrected,
-nothing else), in the same pace - unless that is switched off.
+After its albums, a run takes out the stand-ins of completed albums whose tracks the
+owner now has in them (``Fills.owned_stand_ins``: a filled album with more songs than
+Shijhon's records give it is looked at, once for each number of songs), then reads the
+track lists of some releases already in the library again (``fill.track_lists``: tracks the
+catalog added since and lengths it corrected, nothing else), in the same pace - unless
+that is switched off.
 """
 
 from __future__ import annotations
@@ -61,6 +64,8 @@ class LibraryPass:
         self.last: dict[str, int] = {}  # the outcomes of the last run
         # Added releases' track lists, read again after a run's albums (None: not built).
         self.track_lists = track_lists
+        # The last run's list of albums, with their numbers of songs (for the stand-ins).
+        self._albums: list[tuple[str, int, int | None]] = []
 
     async def run(self) -> None:
         """For the application's lifetime: a run after the start delay, then one every
@@ -81,13 +86,30 @@ class LibraryPass:
         try:
             done = await self._run_once()
             if done is not None:
+                await self._stand_ins()
                 await self._track_lists()
             return done
         finally:
             self.running = False
 
+    async def _stand_ins(self) -> None:
+        """The run's next part: the stand-ins of filled albums whose tracks the owner now has
+        in them taken out (never in the albums' way: a failure is logged, and the next run
+        looks again)."""
+        try:
+            due = await self.fills.stand_ins_due(self._albums)
+        except Exception as exc:
+            log.warning("stand-ins: not looked at: %s", type(exc).__name__)
+            return
+        for album_id, songs in due:
+            await self.fills.wait_idle()  # opened and shown albums first
+            try:
+                await self.fills.owned_stand_ins(album_id, songs=songs)
+            except Exception as exc:  # the next album still gets its turn
+                log.warning("stand-ins: album %s not looked at: %s", album_id, type(exc).__name__)
+
     async def _track_lists(self) -> None:
-        """The run's second part: track lists that are due (never in the albums' way: a
+        """The run's last part: track lists that are due (never in the albums' way: a
         failure is logged and the next run tries again)."""
         if self.track_lists is None:
             return
@@ -101,7 +123,7 @@ class LibraryPass:
         await self.fills.wait_idle()  # e.g. a rest of the catalog
         self.fills.complete_reads = COMPLETE_READS
         try:
-            albums = await self.navidrome.album_counts()
+            albums = self._albums = await self.navidrome.album_counts()
             todo = [a for a, songs, _ in albums if await self.fills.due(a, songs=songs)]
         except NavidromeError as exc:
             log.warning("%s: Navidrome unavailable (%s); trying again later", NAME, exc)

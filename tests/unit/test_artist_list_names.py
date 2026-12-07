@@ -4,7 +4,15 @@ from __future__ import annotations
 
 import pytest
 
-from shijhon.artist_lists.names import listed, maybe_joined
+from shijhon.artist_lists.names import (
+    SPLIT_NAMES,
+    SPLIT_TEXT,
+    listed,
+    listed_in_any_order,
+    maybe_joined,
+    one_of,
+    split,
+)
 
 WIDE = "\uff2c\uff55\uff4d\uff45\uff4e"  # "Lumen" in full-width letters
 
@@ -112,3 +120,86 @@ def test_names_that_are_not_exactly_the_text_are_not(text: str, names: list[str]
 )
 def test_texts_that_may_join_several_artists(text: str, joined: bool) -> None:
     assert maybe_joined(text) is joined
+
+
+@pytest.mark.parametrize(
+    ("text", "names", "expected"),
+    [
+        ("Mira Dune, Kael Tor", ["Kael Tor", "Mira Dune"], ["Mira Dune", "Kael Tor"]),
+        ("Ash Vane, Bell Orrin, Cole Wren", ["Ash Vane", "Cole Wren", "Bell Orrin"],
+         ["Ash Vane", "Bell Orrin", "Cole Wren"]),
+        ("ash vane & BELL ORRIN", ["Bell Orrin", "Ash Vane"], ["ash vane", "BELL ORRIN"]),
+        # Still the whole text and nothing else, in whatever order.
+        ("Mira Dune, Kael Tor", ["Kael Tor", "Mira Dune", "Sol Fen"], None),
+        ("Mira Dune, Kael Tor & Sol Fen", ["Kael Tor", "Mira Dune"], None),
+        ("Mira Dune", ["Mira Dune"], None),
+    ],
+)  # fmt: skip
+def test_names_in_another_order_are_listed_in_the_text_s_order(
+    text: str, names: list[str], expected: list[str] | None
+) -> None:
+    assert listed_in_any_order(text, names) == expected
+    if expected is not None and names != expected:
+        assert listed(text, names) is None  # (the catalog's own order alone is not it)
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "expected"),
+    [
+        ("do not resurrect, Ak3k", "Ak3k", True),
+        ("do not resurrect, Ak3k", "Do Not Resurrect", True),
+        ("Mira Dune and Kael Tor", "kael tor", True),
+        ("Mira Dune x Kael Tor", "Mira Dune", True),
+        ("Mira Dune, Kael Tor", "Mira Dune, Kael Tor", False),  # (all of it)
+        ("Ashen Vale & Bell", "Ash", False),  # (part of a name)
+        ("Mira Dune, Kael Tor", "Dune", False),
+        ("Mira Dune, Kael Tor", "Kael", False),
+        ("Mira Dune, Kael Tor", "Mira", False),
+        ("Mira Dune, Kael Tor", "Sol Fen", False),
+    ],
+)
+def test_one_of_several_names_in_a_text(text: str, name: str, expected: bool) -> None:
+    assert one_of(text, name) is expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("MIRO VANTE, Selka, Ondrew", ["MIRO VANTE", "Selka", "Ondrew"]),
+        ("7rune & Calla Mer", ["7rune", "Calla Mer"]),
+        ("Ash,Bell&Cora", ["Ash", "Bell", "Cora"]),
+        ("Ash, Bell, and Cora", ["Ash", "Bell", "Cora"]),
+        ("Ash,,Bell", ["Ash", "Bell"]),
+        ("Lumen  Vale with Orrin Pike", ["Lumen Vale", "Orrin Pike"]),
+        ("Rook Tam AND Ivy Sel", ["Rook Tam", "Ivy Sel"]),
+        # A band's name is cut too: only a proposal, which an administrator confirms or not.
+        ("Salt, Ash & Ember", ["Salt", "Ash", "Ember"]),
+        # An escaped separator stays in its name; so does one that begins a name.
+        ("Tyler Quill\\, The Maker & Kali Fen", ["Tyler Quill, The Maker", "Kali Fen"]),
+        ("Ash\\, Ember & Bell", ["Ash, Ember", "Bell"]),
+        ("Ash & +44", ["Ash", "+44"]),
+        ("Ash +44", ["Ash", "44"]),
+        # No separator, one name, or names that would not count: no proposal.
+        ("Lumen Vale", None),
+        ("Malcolm Ivo X", None),
+        ("Bell &", None),
+        ("& Bell", None),
+        ("Ash & ash", None),
+        ("Various Artists, Bell", None),
+        ("", None),
+    ],
+)
+def test_a_joined_text_split_at_its_separators(text: str, expected: list[str] | None) -> None:
+    assert split(text) == expected
+    if expected is not None:  # (what the album pass writes for a list of these names)
+        assert listed(text, expected) == expected
+
+
+def test_a_split_is_proposed_for_a_bounded_number_of_names_and_characters() -> None:
+    names = [f"Name {n}" for n in range(1, 1_101)]
+    assert split(", ".join(names)) is None  # (no recursion through 1,100 names)
+    assert split(", ".join(names[:SPLIT_NAMES])) == names[:SPLIT_NAMES]
+    assert split(", ".join(names[: SPLIT_NAMES + 1])) is None
+    long = "A" * (SPLIT_TEXT - 4) + " & B"
+    assert split(long) == ["A" * (SPLIT_TEXT - 4), "B"]
+    assert split("A" + long) is None

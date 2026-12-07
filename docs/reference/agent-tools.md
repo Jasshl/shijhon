@@ -5,8 +5,10 @@ This page describes the tools, permissions and recovery rules in detail. The too
 describe their own inputs to the agent.
 
 Start with `get_capabilities`. It reports each feature's configuration, permissions and
-missing setup separately. It does not import music or history, or call a model.
-Configured server AI can still fail at runtime.
+missing setup separately, and under `sources` which source of listening history, similar
+songs and tags the user chose, which one is in use and whether Last.fm refuses their key.
+It does not import music or history, or call a model. Configured server AI can still fail
+at runtime.
 
 ## What the tools do
 
@@ -19,13 +21,13 @@ Configured server AI can still fail at runtime.
   [sound analysis](../sound-analysis.md) (tempo, key, energy and feature percentiles within
   the library, labels) to the songs that have them. Listening data such as play counts
   and ratings is never included.
-- Community tags from Last.fm appear on entries when the user's playlist connection has
-  a Last.fm API key. Lists show only tags Shijhon already knows and ask Last.fm for
-  nothing; `get_song_facts`, `get_playlist_profile` (for the songs it lists) and the sound
+- Community tags appear on entries from the tag source the user chose on the
+  **Playlists** page, MusicBrainz (the default) or Last.fm. Lists show only tags Shijhon
+  already knows and ask for nothing; `get_song_facts`, `get_playlist_profile` (for the songs it lists) and the sound
   tools look tags up for their songs, within about five seconds and 40 requests a call,
   so a long list may be only partly tagged and a second call adds more. A missing or
-  slow Last.fm never makes a tool fail; the result's `tags` says `not_configured`,
-  `partial`, `unavailable` or `ok`. Only artist and title go to Last.fm.
+  slow tag source never makes a tool fail; the result's `tags` says `not_configured`,
+  `partial`, `unavailable` or `ok`. Only artist and title go to the tag source.
 - `get_song_facts` and `get_playlist_profile` (library-read permission) return those
   facts for songs and summarize an owned playlist: year range, top genres and tags,
   medians of energy, tempo and the feature percentiles, and how many songs have sound
@@ -40,24 +42,31 @@ Configured server AI can still fail at runtime.
   and songs without facts are never a reason to drop a song.
 - `find_listened_together` (library-read permission) lists songs that people listen to
   together with up to five seeds: library songs by Navidrome song ID (`seed_song_ids`)
-  and songs named by artist and title (`seed_tracks`). It asks
-  [ListenBrainz](../configuration.md#listenbrainz) for everyone, unless an administrator
-  turned it off, and Last.fm when the user's playlist connection has a Last.fm key, and
-  sends them only the seeds' artists and titles. It returns up to 100 songs (`count`,
+  and songs named by artist and title (`seed_tracks`). It asks the user's chosen source of
+  similar songs: [ListenBrainz](../configuration.md#listenbrainz), with Navidrome's own
+  for the seeds ListenBrainz does not know, Navidrome's own alone, or Last.fm with
+  ListenBrainz. A key Last.fm refuses, or ListenBrainz turned off, gives way to
+  ListenBrainz or Navidrome's own, as for radio. Outside sources get only the seeds'
+  artists and titles. It returns up to 100 songs (`count`,
   30 by default), the songs on several lists and high on them first, each with its artist,
   title and the `sources` that list it; the seeds themselves are left out. `sources` in
   the result says for each source `ok`, `partial` (it answered for some seeds, but failed
   or ran out of the call's twelve seconds for others), `unavailable` (it answered for
-  none), `off` (ListenBrainz turned off) or `not_configured` (no Last.fm key). Each
-  source's songs are kept as they arrive: one source running out of time never loses the
-  other's. Without either source the tool answers `setup_required` with
-  `listening_similarity`, as `get_capabilities` reports. The songs are names: whether the
+  none), `not_chosen`, `off` (ListenBrainz turned off), `not_needed` (Navidrome's own,
+  when ListenBrainz knew every seed), `not_configured` (no Last.fm key) or `refused` (a
+  key Last.fm refuses). Each source's songs are kept as they arrive: one source running
+  out of time never loses the others'. The songs are names: whether the
   library or the catalog has them is not looked up, so an agent finds them with
   `search_library` or `search_catalog`, or submits them as artist/title tracks to
   `create_playlist`. Like the sound tools, this is a hint for the agent's own judgment.
-- `get_listening_history` returns bounded artist/title listen counts from the
-  connected Last.fm history source, restricted to the configured `history_days` window.
-  It needs that source configured and history permission; it does not substitute library membership for listening evidence.
+- `get_listening_history` returns bounded artist/title counts from the user's chosen
+  source of listening history, restricted to the configured `history_days` window. Its
+  `source` says which: `lastfm_listens` and `listenbrainz_listens` count the listens in
+  the window, while `navidrome_plays` lists the songs last played in it, each with its
+  `plays` over all time, because Navidrome's API keeps no single plays. `complete` is
+  false when Navidrome's plays were read only for the most recently played albums, within
+  the read's time limit. It needs that source configured and history permission; it does
+  not substitute library membership for listening evidence.
 - `get_new_releases` returns the new releases of the artists the account follows, its
   favorite and most played artists, as its apps' newest albums start with them
   ([new releases](../how-it-works.md#new-releases)): each with its catalog album ID,
@@ -143,7 +152,7 @@ Configured server AI can still fail at runtime.
   refreshes learned from the user's edits (the result's `forgotten` counts the songs;
   the playlist itself does not change).
 - `create_discovery_mix` and `update_discovery_mix` make and change discovery mixes. They
-  need the history permission and a connected Last.fm profile.
+  need the history permission and a working source of listening history.
 - `import_playlist` imports pasted lines or structured entries through the same matching
   as the dashboard's import, with the library permission. Matching runs in the background
   and can take a while. `get_playlist_import` reads the matches and shows `checked` of
@@ -295,7 +304,8 @@ choice without exposing host credentials or endpoints. Shijhon uses the choice f
 description-based and recurring playlists. This does not change
 the external agent's model or give Shijhon access to its AI account.
 
-Change the Last.fm account and enter new AI credentials, AI endpoints and history
+Change the sources of listening history, similar songs and tags, the Last.fm account,
+and enter new AI credentials, AI endpoints and history
 application keys through the signed-in **Playlists** page linked in setup results.
 Installing and signing in a [local AI runner](local-ai-runners.md) remain installation
 tasks, and allowing AI on private addresses is an administrator setting. An agent connecting over MCP cannot make its own AI account available to

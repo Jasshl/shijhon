@@ -79,7 +79,7 @@ class TrackEdit(Model):
 
 
 class DiscoveryMix(Model):
-    """A playlist of songs similar to the owner's Last.fm listening history."""
+    """A playlist of songs similar to the owner's listening history."""
 
     name: str = Field(default="Discovery mix", min_length=1, max_length=100)
     count: int = Field(default=30, ge=1, le=100, strict=True)
@@ -375,7 +375,7 @@ class Changes:
         self.service.notify()
 
     async def discovery(self, owner: str) -> None:
-        """Discovery mixes read the owner's Last.fm listening history."""
+        """Discovery mixes read the owner's listening history."""
         connection = await self.service.connection(owner)
         try:
             connection.require_history()

@@ -9,7 +9,7 @@ import anyio
 
 from shijhon.locks import fenced
 from shijhon.music_imports.audio_links import CatalogAudioLinks
-from shijhon.music_imports.model import ImportError
+from shijhon.music_imports.model import AddingPaused, ImportError
 from shijhon.music_imports.publishing import Publishing
 
 IDLE_SECONDS = 60.0  # the worker looks for work it postponed at least this often
@@ -26,6 +26,13 @@ class MusicImports(Publishing, CatalogAudioLinks):
                 " ('checking','approved','publishing')"
                 " ORDER BY created LIMIT 1"
             )
+            if row and row["state"] != "checking" and await self.adding_paused():
+                # Nothing is published while the library's album grouping pauses
+                # additions (the dashboard says why); files are still checked.
+                row = await self.store.fetchone(
+                    "SELECT * FROM music_import_jobs WHERE state='checking'"
+                    " ORDER BY created LIMIT 1"
+                )
             if not row:
                 # Upgrades a stop interrupted are rolled back first, then copies a new
                 # review gave up and stopped imports' linked files are deleted, then
@@ -85,6 +92,8 @@ class MusicImports(Publishing, CatalogAudioLinks):
                                 " AND state='publishing'",
                                 [job["id"]],
                             )
+                except AddingPaused:  # (it waits, approved: nothing placed meanwhile)
+                    return False
                 except Exception as exc:
                     code = exc.code if isinstance(exc, ImportError) else "retry"
                     await self.store.execute(

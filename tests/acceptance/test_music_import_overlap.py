@@ -18,10 +18,12 @@ import pytest
 from shijhon.collection.origins import Origins
 from shijhon.collection.reader import CallerLibrary
 from shijhon.collection.service import Collection
+from shijhon.matching.grouping import PREVIOUS_RULE
 from shijhon.music_imports import ImportError as ImportError_
-from shijhon.music_imports import ImportLimits, ManifestEntry, MusicImports
+from shijhon.music_imports import ImportLimits, ManifestEntry, MusicImports, publishing
 from shijhon.music_imports.overlap import SAME_BYTES
 from shijhon.music_imports.removal import ImportRemovals
+from shijhon.navidrome.album_rule import AlbumGrouping
 from shijhon.navidrome.checks import PlaceholderWrites
 from shijhon.navidrome.client import NavidromeService
 from shijhon.navidrome.scans import ScanCoordinator
@@ -38,6 +40,9 @@ pytestmark = [pytest.mark.anyio, pytest.mark.canary]
 ARTIST, TITLE = "Tide Paper", "Night Letters"
 LANTERNS = tuple(Track(f"Lantern {n}", n, seconds=1.0 + n / 10) for n in range(1, 7))
 LIBRARY = Album(ARTIST, TITLE, LANTERNS[:4], folder="Library/Tide Paper/Night Letters")
+# 0.64's album rule, which a library scanned before 0.65 keeps: a file of the album with
+# another release date makes an album of its own, so an import makes a copy that joins.
+DATED_ALBUMS = {"ND_PID_ALBUM": PREVIOUS_RULE}
 
 
 @dataclass
@@ -84,6 +89,7 @@ async def world(nd: NavidromeInstance, tmp_path: Path, names: tuple[str, ...]) -
         refresh=collection.refresh,
         native_song=caller.song,
     )
+    imports.grouping = AlbumGrouping(native, store)  # (the library's rule, as the app's)
     collection.index.asset_lookup = imports.asset_lookup
     writes = PlaceholderWrites(native)
 
@@ -160,8 +166,151 @@ async def album_songs(w: World, name: str, title: str = TITLE) -> list[dict[str,
     return list(detail["album"].get("song", []))
 
 
-async def test_overlapping_imports_show_each_song_and_album_once(navidrome_factory, tmp_path):
+async def test_under_the_new_default_another_date_joins_the_album_as_it_is(
+    navidrome_factory, tmp_path
+):
+    """Navidrome 0.65's default album rule leaves the release date out: a file of the album
+    with another date joins it as it is, no copy made."""
     nd = navidrome_factory()
+    write_album(nd.music, LIBRARY)
+    w = await world(nd, tmp_path, ("ben",))
+    source = tmp_path / "ben"
+    dated = write_album(
+        source,
+        replace(LIBRARY, tracks=LANTERNS[5:], release_date="2020-03-01", folder="Dated"),
+    )
+    review = await upload(w, "ben", dated, source, "ben-dated")
+    assert [i["outcome"] for i in review["items"]] == ["new"] and review["copy_files"] == 0
+    await approve(w, "ben", review)
+    songs = await album_songs(w, "ben")
+    assert sorted(s["title"] for s in songs) == [
+        *(f"Lantern {n}" for n in range(1, 5)),
+        "Lantern 6",
+    ]
+
+
+async def test_a_changed_album_grouping_holds_imports_back_until_it_is_kept(
+    navidrome_factory, tmp_path
+):
+    """Files are still checked, but nothing is published while the library's album grouping
+    differs from the one Shijhon noted; once the new one is kept, the import goes on."""
+    nd = navidrome_factory()
+    write_album(nd.music, LIBRARY)
+    w = await world(nd, tmp_path, ("ben",))
+    grouping = w.imports.grouping
+    assert grouping is not None and (await grouping.decide(fresh=True)).state == "following"
+    source = tmp_path / "ben"
+    files = write_album(source, replace(LIBRARY, tracks=LANTERNS[4:5], folder="More"))
+    review = await upload(w, "ben", files, source, "ben-held")
+    library = nd.native("GET", "library/1").json()
+    changed = nd.native("PUT", "library/1", json={**library, "pidAlbum": PREVIOUS_RULE})
+    assert changed.status_code == 200, changed.text
+    await anyio.to_thread.run_sync(lambda: nd.scan(full=True))  # (its regrouping done)
+    ben = w.users["ben"][0]
+    await w.imports.approve(ben, review["id"], review["revision"], "go-held")
+    for _ in range(5):
+        await w.imports.tick()
+    assert (await w.imports.status(ben, review["id"]))["state"] == "approved"
+    assert len(await album_songs(w, "ben")) == 4
+    await grouping.accept("tests", PREVIOUS_RULE)
+    await settle(w, "ben", review["id"], "done")
+    assert len(await album_songs(w, "ben")) == 5
+
+
+async def test_a_grouping_changed_while_an_import_is_picked_holds_it_at_placement(
+    navidrome_factory, tmp_path
+):
+    """The grouping is asked again where a file is placed: one changed after the worker
+    picked the import places nothing, and the import waits, approved, not paused."""
+    nd = navidrome_factory()
+    write_album(nd.music, LIBRARY)
+    w = await world(nd, tmp_path, ("ben",))
+    grouping = w.imports.grouping
+    assert grouping is not None
+    source = tmp_path / "ben"
+    files = write_album(source, replace(LIBRARY, tracks=LANTERNS[4:5], folder="More"))
+    review = await upload(w, "ben", files, source, "ben-late")
+    batch = w.imports._batch
+
+    async def changed_meanwhile(job_id: str) -> list[dict[str, Any]]:
+        found = await batch(job_id)
+        library = nd.native("GET", "library/1").json()
+        if library.get("pidAlbum") != PREVIOUS_RULE:  # (after the worker's own look)
+            changed = nd.native("PUT", "library/1", json={**library, "pidAlbum": PREVIOUS_RULE})
+            assert changed.status_code == 200, changed.text
+        return found
+
+    w.imports._batch = changed_meanwhile  # type: ignore[method-assign]
+    ben = w.users["ben"][0]
+    await w.imports.approve(ben, review["id"], review["revision"], "go-late")
+    assert not await w.imports.tick()
+    status = await w.imports.status(ben, review["id"])
+    assert status["state"] == "publishing" and not status.get("error"), status
+    rows = await w.store.fetchall(
+        "SELECT state FROM music_import_items WHERE job_id=?", [review["id"]]
+    )
+    assert [r["state"] for r in rows] == ["eligible"]
+    assert not list((nd.music / "_imports").rglob("*.flac"))
+    await anyio.to_thread.run_sync(lambda: nd.scan(full=True))  # (its regrouping done)
+    w.imports._batch = batch  # type: ignore[method-assign]
+    await grouping.accept("tests", PREVIOUS_RULE)
+    await settle(w, "ben", review["id"], "done")
+    assert len(await album_songs(w, "ben")) == 5
+
+
+async def test_a_grouping_changed_during_a_batch_lets_it_finish_and_holds_the_next(
+    navidrome_factory, tmp_path, monkeypatch
+):
+    """A batch is placed whole once its first file is: a grouping changed after that file
+    leaves no file placed without its scan and records, and the next batch waits."""
+    nd = navidrome_factory()
+    write_album(nd.music, LIBRARY)
+    w = await world(nd, tmp_path, ("ben",))
+    grouping = w.imports.grouping
+    assert grouping is not None
+    source = tmp_path / "ben"
+    more = (*LANTERNS[4:], Track("Lantern 7", 7, seconds=1.8))
+    files = write_album(source, replace(LIBRARY, tracks=more, folder="More"))
+    review = await upload(w, "ben", files, source, "ben-batches")
+    sizes = sorted(f.stat().st_size for f in files)
+    monkeypatch.setattr(publishing, "PUBLISH_BATCH_BYTES", sizes[1] + sizes[2])  # two
+    storage = w.imports.storage
+    place = storage.place
+    placed: list[str] = []
+
+    def change_after_the_first(staging: str, final: str) -> None:
+        place(staging, final)
+        placed.append(final)
+        if len(placed) == 1:
+            library = nd.native("GET", "library/1").json()
+            changed = nd.native("PUT", "library/1", json={**library, "pidAlbum": PREVIOUS_RULE})
+            assert changed.status_code == 200, changed.text
+            nd.scan(full=True)  # (its regrouping done)
+
+    monkeypatch.setattr(storage, "place", change_after_the_first)
+    ben = w.users["ben"][0]
+    await w.imports.approve(ben, review["id"], review["revision"], "go-batches")
+    for _ in range(5):
+        await w.imports.tick()
+    rows = await w.store.fetchall(
+        "SELECT state, error FROM music_import_items WHERE job_id=?", [review["id"]]
+    )
+    assert sorted((r["state"], r["error"]) for r in rows) == [
+        ("complete", ""),
+        ("complete", ""),
+        ("eligible", ""),
+    ]
+    status = await w.imports.status(ben, review["id"])
+    assert status["state"] == "publishing" and not status.get("error"), status
+    assert len(placed) == 2
+    assert len(await album_songs(w, "ben")) == 6  # (the regrouped album, both songs in it)
+    await grouping.accept("tests", PREVIOUS_RULE)
+    await settle(w, "ben", review["id"], "done")
+    assert len(await album_songs(w, "ben")) == 7
+
+
+async def test_overlapping_imports_show_each_song_and_album_once(navidrome_factory, tmp_path):
+    nd = navidrome_factory(DATED_ALBUMS)
     write_album(nd.music, LIBRARY)
     w = await world(nd, tmp_path, ("ana", "ben"))
     ana, ben = w.users["ana"][0], w.users["ben"][0]
@@ -386,7 +535,7 @@ async def test_catalog_songs_and_not_the_same_song(navidrome_factory, tmp_path):
 
 
 async def test_reviewing_again_discards_copies_and_makes_them_once(navidrome_factory, tmp_path):
-    nd = navidrome_factory()
+    nd = navidrome_factory(DATED_ALBUMS)
     write_album(nd.music, LIBRARY)
     w = await world(nd, tmp_path, ("ben",))
     ben = w.users["ben"][0]
@@ -633,7 +782,7 @@ async def test_an_earlier_imports_file_put_back_in_its_place_is_checked_by_its_b
 
 
 async def test_concurrent_partial_imports_of_one_album_never_make_two(navidrome_factory, tmp_path):
-    nd = navidrome_factory()
+    nd = navidrome_factory(DATED_ALBUMS)
     w = await world(nd, tmp_path, ("ana", "ben"))
     album = Album("Glass Orchard", "Paper Garden", LANTERNS[:4], folder="Paper Garden")
     first = write_album(

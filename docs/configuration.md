@@ -124,7 +124,7 @@ On the dashboard's Catalog page.
 | `[search] budget_seconds` (8) | The longest a search, the page of an artist in your library, an artist's top songs or a radio waits for the catalog ([catalogs.md](catalogs.md#a-catalog-that-answers-slowly)). 120 at most |
 | `[search] radio_max_age_days` (1) | Saved radios and artists' similar artists are refreshed in the background after this many days ([how-it-works.md](how-it-works.md#radio-and-similar-artists)) |
 | `[search] radio_varied_picks` (on) | An app that asks a saved radio for fewer songs than it holds gets a random pick of its most similar songs. Off: the radio's first songs, in order |
-| `[search] radio` (on) | Radio and similar artists of songs, albums and artists, in your library or only in the catalog, from ListenBrainz (while [`[listenbrainz]`](#listenbrainz) is on) and from Last.fm for each person who set it up on the Playlists page ([how-it-works.md](how-it-works.md#radio-and-similar-artists)). Off: Navidrome's own answer (empty for music that is only in the catalog). Set in the configuration file or the environment |
+| `[search] radio` (on) | Radio and similar artists of songs, albums and artists, in your library or only in the catalog, from the source of similar songs each person chose on the Playlists page ([how-it-works.md](how-it-works.md#radio-and-similar-artists)). Off: Navidrome's own answer (empty for music that is only in the catalog). Set in the configuration file or the environment |
 
 More catalogs for the artist lists, and a report of what the artist lists would write
 before they write anything, are in the
@@ -165,16 +165,18 @@ which is set in the file or the environment only.
 
 ### `[listenbrainz]`
 
-On the dashboard's ListenBrainz page. ListenBrainz adds similar songs and artists, the
+On the dashboard's ListenBrainz page. ListenBrainz gives similar songs and artists, the
 ones its listeners play together, to radio and similar artists, discovery mixes and agents
-([how it works](how-it-works.md#radio-and-similar-artists)). It is on by default and needs
-no setup or account. Only artist and song names, and the MusicBrainz IDs ListenBrainz
-gives for them, are sent ([privacy](privacy-and-security.md#network)). These settings
+([how it works](how-it-works.md#radio-and-similar-artists)). It also gives MusicBrainz's
+tags of songs, and the listening history of people who choose their ListenBrainz listens
+on the Playlists page. It is on by default and needs no setup or account. Only artist and
+song names, the MusicBrainz IDs ListenBrainz gives for them and the usernames people enter
+for their listens are sent ([privacy](privacy-and-security.md#network)). These settings
 apply at once.
 
 | Setting | What it sets |
 |---|---|
-| `enabled` (on) | Whether ListenBrainz is asked. Off: radio and similar artists are made with Last.fm alone, for the people who set it up, and so are discovery mixes; agents' `find_listened_together` uses Last.fm alone |
+| `enabled` (on) | Whether ListenBrainz is asked. Off: people who chose it for similar songs get Navidrome's own instead, those who chose Last.fm get Last.fm's lists alone, and ListenBrainz listens and MusicBrainz tags are not read |
 | `token` | Optional. A ListenBrainz user token, from your ListenBrainz settings page, used for everyone. With it, a song ListenBrainz's first lookup does not find is looked up again with a looser match of its names ([details](reference/settings.md#listenbrainz)). It is sent only to api.listenbrainz.org and never shown or logged |
 
 ### `[notifications]`
@@ -275,17 +277,21 @@ and audio prepared for your apps, and **New releases** follows your artists
   long and how much saved audio is kept). A change that lets it take out
   more first shows what the next check would take out.
 - **Sound analysis**: the connection to AudioMuse-AI ([guide](sound-analysis.md)).
-- **ListenBrainz**: whether ListenBrainz is asked for songs and artists listened together,
-  and its optional token ([settings](#listenbrainz)).
+- **ListenBrainz**: whether ListenBrainz is asked for songs listened together, listens and
+  tags, and its optional token ([settings](#listenbrainz)).
 - **Notifications**: the Apprise addresses notifications go to, what is reported, and
   **Send a test notification** ([settings](#notifications)).
 - **Diagnostics**: the address apps connect to, Navidrome, the add-ons, the catalog,
   the latest song starts, backups, versions, recent errors, and **Restart Shijhon**.
 
 **Appearance** and **Audio quality**, at the foot of the sidebar, set the dashboard's colors
-and the lowest quality you hear ([Audio quality](#audio-quality)). **Playlists**
-connects your own listening profile and AI preferences; [Discovery playlists](playlists.md)
-covers AI connections, runtime limits and the optional `[playlists]` configuration.
+and the lowest quality you hear ([Audio quality](#audio-quality)). On **Playlists**, each
+person chooses where their listening history comes from (Navidrome's plays by default,
+ListenBrainz or Last.fm), their similar songs (ListenBrainz by default, Navidrome's own or
+Last.fm) and their tags (MusicBrainz by default, Last.fm or none), and their AI
+preferences. [Discovery playlists](playlists.md#discovery-playlists) explains the choices,
+and [the playlists guide](playlists.md) covers AI connections, runtime limits and the
+optional `[playlists]` configuration.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/dashboard-library-review-dark.png">

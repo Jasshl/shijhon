@@ -71,7 +71,7 @@ from shijhon.catalog.model import (
     release_data,
     release_from_data,
 )
-from shijhon.collection.retention import KEPT_RELEASE
+from shijhon.collection.retention import KEPT_RELEASE, KEPT_SONG
 from shijhon.locks import KeyedLocks, Pause
 from shijhon.navidrome.client import NavidromeError, NavidromeService
 from shijhon.navidrome.scans import ScanCoordinator
@@ -84,12 +84,17 @@ from shijhon.placeholders.silence import SilenceMaker, samples_for
 from shijhon.store import Store
 
 if TYPE_CHECKING:
+    from shijhon.navidrome.album_rule import AlbumGrouping
     from shijhon.placeholders.daily_cap import DailyCap, Hold
 
 log = logging.getLogger(__name__)
 
 
 _AUDIO_SUFFIXES = tagging.DELIVERED_SUFFIXES
+# Delivered audio played this recently keeps its bytes for now (a player may still be
+# reading the file in ranges): its credits are rewritten at a later pass.
+IN_USE_SECONDS = 3600.0
+RETAG_BACKUP = ".retag"  # (a delivered retag's backup: "backup-<id>.retag.<suffix>")
 
 
 class MaterializeError(RuntimeError):
@@ -202,6 +207,10 @@ class PlaceholderEngine:
         # before every library write: a release added, taken out or put back, a
         # placeholder's file swapped, a repair.
         self.writes_refused = writes_refused
+        # The library's album grouping (``navidrome/album_rule.py``): asked before music is
+        # added (a release written or added back) and before an owned album is completed;
+        # None (tests): never refuses.
+        self.grouping: AlbumGrouping | None = None
         self.navidrome = navidrome
         self.scans = scans
         self.silence = silence
@@ -646,6 +655,7 @@ class PlaceholderEngine:
         links = dict(links or {})
         only = list(only) if only is not None else None
         await self._writable()
+        await self._addable(completing=owned_album_id is not None)
         ref = str(release.ref)
         await self._settle_left(ref)
         if ref not in await self._removed_releases():
@@ -778,6 +788,19 @@ class PlaceholderEngine:
             raise MaterializeError(why)
         for authorize in self._write_guards.get():
             await authorize()
+
+    async def _addable(self, *, completing: bool = False) -> None:
+        """Refused (``MaterializeError``) while the library's album grouping says nothing
+        is added, or - ``completing``: placeholders that join an owned album - while owned
+        albums are not completed under it."""
+        if self.grouping is None:
+            return
+        if completing:
+            why = await self.grouping.completing_refused()
+        else:
+            why = await self.grouping.adding_refused()
+        if why:
+            raise MaterializeError(why)
 
     async def _swappable(self) -> None:
         if why := await self.refused():
@@ -1077,7 +1100,21 @@ class PlaceholderEngine:
         first = sorted(owned.songs, key=lambda s: (s.get("discNumber", 0), s.get("trackNumber", 0)))
         path = self.layout.absolute(first[0]["path"])
         try:
-            return await anyio.to_thread.run_sync(tagging.album_tags_of, path)
+            tags = await anyio.to_thread.run_sync(tagging.album_tags_of, path)
+            if "albumartists" not in tags:
+                # An album listed under each of its artists song by song (the artist lists'
+                # album pass, not finished yet): the list of a song that has it.
+                listed = next(
+                    (s for s in first[1:] if len((s.get("participants") or {}).get(
+                        "albumartist") or []) > 1),
+                    None,
+                )  # fmt: skip
+                if listed is not None:
+                    other = self.layout.absolute(listed["path"])
+                    found = await anyio.to_thread.run_sync(tagging.album_tags_of, other)
+                    if "albumartists" in found:
+                        tags["albumartists"] = found["albumartists"]
+            return tags
         except (
             tagging.UnsupportedFormat,
             OSError,
@@ -1433,6 +1470,144 @@ class PlaceholderEngine:
         log.info("took out %d placeholder(s) of %s - %s (%s)", len(rows), release["artist"],
                  release["title"], ref)  # fmt: skip
         return Removal(removed=len(rows))
+
+    async def remove_stand_in(
+        self,
+        song_id: str,
+        owned_song_id: str,
+        *,
+        check: UsageCheck | None = None,
+        also: Statements | None = None,
+    ) -> Removal:
+        """Take one placeholder of a fill out of the library: the album now has the owner's
+        own file of its track (``owned_song_id``), which becomes the release's song for that
+        track (an owned link: nothing adds the track again). The rest of the release, its
+        record and the album's match stay. Kept: an imported song or one saved in a
+        collection (``KEPT_SONG``), and whatever ``check`` finds - asked under the release's
+        and the song's locks, and again once its file is gone (a use meanwhile puts it
+        back). Delivered audio is taken out first (the silent placeholder put back in its
+        place), so that a failure puts back exactly the placeholder. As ``remove_release``:
+        the release is marked first, then the file goes and a targeted scan confirms it;
+        any failure puts it back (a stop in the middle: ``repair_removals`` at the next
+        start). Then, in one transaction, the placeholder's row and link go, the owned link
+        is written and ``also``'s statements run."""
+        await self._writable()
+        row = await self.placeholder_row(song_id)
+        if row is None:
+            return Removal()
+        ref = str(row["release_ref"])
+        async with self.lock_for(ref):
+            await self._settle_left(ref)
+            release = await self.store.fetchone(
+                "SELECT * FROM releases WHERE ref = ? AND owned_album_id IS NOT NULL"
+                " AND removing_at IS NULL",
+                [ref],
+            )
+            if release is None:
+                return Removal()
+            async with self.lock_for(f"song:{song_id}"):
+                try:
+                    await self._recover(song_id)
+                except (ReplaceError, OSError) as exc:
+                    return Removal(refused=f"an interrupted swap is not repaired: {exc}")
+                row = await self.placeholder_row(song_id)
+                if row is None or str(row["release_ref"]) != ref:
+                    return Removal()
+                used = max(float(row["last_used_at"] or 0), float(row["delivered_at"] or 0))
+                if self.clock() - used < IN_USE_SECONDS:  # (a player may still be reading it)
+                    return Removal(refused="played within the hour: taken out later")
+                if why := await self._stand_in_kept(row):
+                    return Removal(kept=why)
+                if check is not None and (why := await check([row], False)):
+                    return Removal(kept=why)
+            if row["state"] != "placeholder":
+                # (Its own lock, as every revert: the song's lock is not held here.)
+                try:
+                    await self.revert_to_placeholder(song_id)
+                except ReplaceError as exc:
+                    return Removal(refused=f"its delivered audio is not taken out now: {exc}")
+            async with self.lock_for(f"song:{song_id}"):
+                row = await self.placeholder_row(song_id)
+                if row is None or str(row["release_ref"]) != ref:
+                    return Removal()
+                if row["state"] != "placeholder":
+                    return Removal(refused="its delivered audio is not taken out now")
+                if why := await self._stand_in_kept(row):
+                    return Removal(kept=why)
+                await self._writable()  # ... and right before its file goes
+                await self.store.execute(
+                    "UPDATE releases SET removing_at = ? WHERE ref = ?", [self.clock(), ref]
+                )
+                try:
+                    await self._take_out_song(release, row)
+                    await self._at("stand-in taken out")
+                    if check is not None and (why := await check([row], True)):
+                        raise _InUse(why)
+                    async with self.store.transaction() as conn:
+                        for sql, kept in KEPT_SONG:  # (a save or an import meanwhile)
+                            async with conn.execute(sql, [song_id]) as cursor:
+                                if await cursor.fetchone() is not None:
+                                    raise _InUse([kept])
+                        await conn.execute("DELETE FROM placeholders WHERE song_id = ?", [song_id])
+                        await conn.execute(
+                            "INSERT OR REPLACE INTO track_links (track_ref, song_id, release_ref,"
+                            " owned) VALUES (?, ?, ?, 1)",
+                            [row["track_ref"], owned_song_id, ref],
+                        )
+                        if also is not None:
+                            await also(conn)
+                        await conn.execute(
+                            "UPDATE releases SET removing_at = NULL WHERE ref = ?", [ref]
+                        )
+                except BaseException as exc:
+                    with anyio.CancelScope(shield=True):
+                        back = await self._put_back(release, bound=_bound(exc))
+                    if isinstance(exc, _InUse):
+                        return Removal(kept=exc.reasons, unfinished=not back)
+                    if isinstance(exc, MaterializeError):
+                        raise
+                    if isinstance(exc, Exception):
+                        log.warning("taking a stand-in of %s out failed: %s", ref,
+                                    type(exc).__name__)  # fmt: skip
+                        raise MaterializeError(f"unexpected {type(exc).__name__}") from exc
+                    raise
+        await self._at("stand-in removed")
+        log.info("took out the stand-in %s of %s - %s (%s): the album has the owner's own file"
+                 " of %s (%s)", song_id, release["artist"], release["title"], ref, row["title"],
+                 owned_song_id)  # fmt: skip
+        return Removal(removed=1)
+
+    async def _stand_in_kept(self, row: Any) -> list[str]:
+        """What keeps a stand-in whatever Navidrome's records say: imported audio in its
+        place, an import linked to it, a save in a collection."""
+        reasons = ["an imported song's audio"] if row["import_item"] else []
+        for sql, kept in KEPT_SONG:
+            if await self.store.fetchone(sql, [row["song_id"]]):
+                reasons.append(kept)
+        return reasons
+
+    async def _take_out_song(self, release: Any, row: Any) -> None:
+        """One placeholder's file goes, until Navidrome lists its song as missing (the
+        release's folder stays, with its other songs)."""
+        folder = str(release["folder"])
+
+        def remove() -> None:
+            self.layout.ensure()
+            for path in {row["path"], row["placeholder_path"]}:
+                if (file := self._own(str(path))) is not None:
+                    file.unlink(missing_ok=True)
+            if (target := self._own(folder, folder=True)) is not None and target.exists():
+                durable.sync_dirs(target)
+
+        await anyio.to_thread.run_sync(remove)
+        path = str(row["path"])
+
+        async def gone() -> bool:
+            songs = await self.navidrome.songs_under(folder)
+            return not any(s["path"] == path and not s.get("missing") for s in songs)
+
+        if not await self.scans.until([folder], gone):
+            raise MaterializeError("the stand-in taken out is still listed")
 
     async def seen_uses(self, ref: str) -> list[str]:
         """The uses of the release a check saw in Navidrome's records, the earliest
@@ -1814,6 +1989,7 @@ class PlaceholderEngine:
         catalog album's cover (``cover``). Returns the album ID, or None when there is no
         record (added back already). Raises :class:`MaterializeError`."""
         await self._writable()
+        await self._addable()
         async with self.lock_for(ref):
             await self._writable()  # again under the lock: a record that no longer fits is
             await self._settle_left(ref)  # dropped with the files a stop left of it
@@ -2240,20 +2416,19 @@ class PlaceholderEngine:
             return True
 
     async def recredit(self, song_id: str, track: CatalogTrack) -> bool:
-        """Only a silent placeholder's credits rewritten in place (the credits' repair):
-        each artist of its credit listed (``artists``), as ``track`` names them or their
+        """Only a placeholder's credits rewritten in place (the credits' repair): each
+        artist of its credit listed (``artists``), as ``track`` names them or their
         items, and its album's listed artists (``albumartists``, from the release's album
         tags). Everything is read again here, under the song's lock: the song as its row
         has it now gets the lists, and its title, ISRC, length, position and other tags
         stay the row's - whatever ``track`` says of them (it was read before the catalog
         was asked, and the song may have been corrected since). Not done (False) when the
         row's credit is no longer the one ``track`` was resolved for, or nothing changes.
-        Delivered audio is left as it is (``ReplaceError``)."""
+        Delivered audio gets them too (``_retag_delivered``; owner, 2026-12-04), unless it
+        was played within the last hour (``ReplaceError``: a later pass)."""
         async with self.lock_for(f"song:{song_id}"):
             await self._recover(song_id)  # a swap of it a stop interrupted, first
             row = await self._placeholder(song_id)
-            if row["state"] != "placeholder":
-                raise ReplaceError("delivered audio is kept as it is")
             if row["artist"] != track.artist:
                 return False  # (another credit by now: asked about at a later pass)
             stored = await self.store.fetchone(
@@ -2279,16 +2454,149 @@ class PlaceholderEngine:
                 return False
             # (The credit's artists listed where they were not: the same recording.)
             relisted = "artists" in previous and previous["artists"] != comments.get("artists")
-            await self._rewrite(
+            await self._retag_credits(
                 row,
                 comments,
-                int(row["duration_ms"]),
                 update=(
                     "UPDATE placeholders SET tags = ?, backing_song_id = ? WHERE song_id = ?",
                     [json.dumps(comments), None if relisted else row["backing_song_id"], song_id],
                 ),
             )
             return True
+
+    async def list_album_artists_of(self, song_id: str, names: Sequence[str] | None) -> bool:
+        """A placeholder's album artists list (``albumartists``) set to ``names``, or taken
+        out (None), in its row's tags and its file - silent or delivered audio
+        (``_retag_credits``): the artist lists' album pass. Every other tag stays the
+        row's. Returns whether it was rewritten."""
+        key = tagging.VORBIS_KEY["albumartists"]
+        async with self.lock_for(f"song:{song_id}"):
+            await self._recover(song_id)  # a swap of it a stop interrupted, first
+            row = await self._placeholder(song_id)
+            previous: dict[str, list[str]] = json.loads(row["tags"])
+            comments = {k: v for k, v in previous.items() if k != key}
+            if names:
+                comments[key] = list(names)
+            if comments == previous:
+                return False
+            await self._retag_credits(
+                row,
+                comments,
+                update=(
+                    "UPDATE placeholders SET tags = ? WHERE song_id = ?",
+                    [json.dumps(comments), song_id],
+                ),
+            )
+            return True
+
+    async def _retag_credits(
+        self, row: Any, comments: dict[str, list[str]], *, update: tuple[str, list[Any]]
+    ) -> None:
+        """Under the song's lock: a placeholder's file with ``comments`` - its silent file
+        written anew (``_rewrite``), or its delivered audio retagged
+        (``_retag_delivered``)."""
+        if row["state"] == "placeholder":
+            await self._rewrite(row, comments, int(row["duration_ms"]), update=update)
+        else:
+            await self._retag_delivered(row, comments, update=update)
+
+    async def _retag_delivered(
+        self, row: Any, comments: dict[str, list[str]], *, update: tuple[str, list[Any]]
+    ) -> None:
+        """Under the song's lock: delivered audio tagged anew from ``comments`` (its row's
+        tags as they will be) as a replacement tags it (``tagging.write_delivered``), at the
+        same path: a copy in the staging folder takes its place, a targeted scan confirms
+        the song ID in the same album with the new file's size (made to differ), then the
+        row's ``update`` (``_swap``). Only Shijhon's delivered audio of this track (its
+        marker), never a link, and not while it was played within the last hour
+        (``IN_USE_SECONDS``): ``ReplaceError``, nothing changed."""
+        song_id = str(row["song_id"])
+        if float(row["last_used_at"] or 0) > self.clock() - IN_USE_SECONDS:
+            raise ReplaceError("its delivered audio was played within the hour")
+        await self._swappable()
+        current: str = row["path"]
+        source = self._inside(current)
+        if source.is_symlink() or not source.exists():
+            raise ReplaceError("its delivered file is a link or gone: left as it is")
+        marker = await anyio.to_thread.run_sync(tagging.marker_of, source)
+        if marker is None or marker.silence or marker.track != str(row["track_ref"]):
+            raise ReplaceError("its file is not Shijhon's delivered audio: left as it is")
+        try:
+            before = await self.navidrome.song(song_id)
+        except NavidromeError as exc:
+            raise ReplaceError(f"Navidrome could not be asked ({exc})") from None
+        album_id = before.get("albumId") if before else None
+        self.layout.ensure()
+        suffix = source.suffix.lower()
+        staged = self.layout.staging / f"{uuid.uuid4().hex}{suffix}"
+
+        def tag() -> None:
+            shutil.copyfile(source, staged)
+            size = source.stat().st_size
+            tagging.write_delivered(staged, comments, not_size=size)
+            if staged.stat().st_size == size:
+                # (A scan that read the new file tells by its size: one byte more padding.)
+                tagging.write_delivered(
+                    staged, comments, padding=lambda info: max(info.padding, 0) + 1
+                )
+            durable.sync_file(staged)
+
+        try:
+            await anyio.to_thread.run_sync(tag)
+        except BaseException as exc:
+            staged.unlink(missing_ok=True)
+            if not isinstance(exc, Exception):
+                raise
+            raise ReplaceError(f"cannot tag the delivered file ({type(exc).__name__})") from None
+        # (A name of its own: "backup-<id>.flac" is always the silent placeholder.)
+        backup = self._backup_path(song_id, RETAG_BACKUP + suffix)
+        # The receipt first: until the row's update clears it, a recovery that finds this
+        # backup knows the audio in place by its size (made to differ) and puts the old
+        # audio back - the row and the file always end up saying the same.
+        sizes = await anyio.to_thread.run_sync(
+            lambda: (source.stat().st_size, staged.stat().st_size)
+        )
+        with anyio.CancelScope(shield=True):
+            await self.store.execute(
+                "UPDATE placeholders SET retag = ? WHERE song_id = ?",
+                [json.dumps({"old_size": sizes[0], "new_size": sizes[1]}), song_id],
+            )
+        statement, values = update
+        assert statement.startswith("UPDATE placeholders SET ")
+        update = (statement.replace(" SET ", " SET retag = NULL, ", 1), values)
+
+        def swap() -> None:
+            os.replace(source, backup)
+            os.replace(staged, source)
+            durable.sync_dirs(source.parent, self.layout.staging)
+
+        try:
+            await self._swap(
+                song_id,
+                "delivered retag",
+                swap=swap,
+                at=current,
+                album_id=album_id,
+                staged=staged,
+                backup=backup,
+                update=update,
+                done=lambda r: (
+                    r["state"] == "delivered"
+                    and r["retag"] is None
+                    and json.loads(r["tags"]) == comments
+                ),
+                unconfirmed="the song ID or album changed; its delivered audio is as its row says",
+                failed="retagging its audio failed ({}); its delivered audio is as its row says",
+            )
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                staged.unlink(missing_ok=True)
+                if not backup.exists():  # (nothing moved, or put back: no receipt needed)
+                    await self.store.execute(
+                        "UPDATE placeholders SET retag = NULL WHERE song_id = ? AND tags = ?",
+                        [song_id, row["tags"]],
+                    )
+            raise
 
     async def _rewrite(
         self,
@@ -2338,24 +2646,42 @@ class PlaceholderEngine:
             failed="retagging failed ({}); the placeholder was restored",
         )
 
-    async def list_album_artists(self, ref: str, artists: list[str]) -> str | None:
+    async def list_album_artists(
+        self, ref: str, artists: list[str], *, owned: bool = False
+    ) -> str | None:
         """Add the album artists (``albumartists``) to a catalog-only release's album tags,
         which its placeholders get when retagged and its later tracks when written: the
         album stays the album (Navidrome's album ID is from the one ``albumartist``). Returns
         the album tags before, to put back (``set_album_tags``) if a retag finds the album
         changed after all; None: nothing to do (a filled owned album keeps its owned files'
-        album tags; the tag is there already)."""
+        album tags - unless ``owned``: the artist lists' album pass, which gives its owned
+        files the list too; the tag is there already)."""
         async with self.lock_for(ref):
             row = await self.store.fetchone(
                 "SELECT album_tags, owned_album_id FROM releases WHERE ref = ?", [ref]
             )
-            if row is None or row["owned_album_id"]:
+            if row is None or (row["owned_album_id"] and not owned):
                 return None
             tags = json.loads(row["album_tags"])
             if "albumartists" in tags:
                 return None
             await self.set_album_tags(ref, {**tags, "albumartists": artists}, held=True)
             return str(row["album_tags"])
+
+    async def unlist_album_artists(self, ref: str, artists: Sequence[str]) -> bool:
+        """The album artists ``list_album_artists`` gave a release's album tags taken out
+        again, while they are still those (the artist lists turned off). Returns whether
+        they were."""
+        async with self.lock_for(ref):
+            row = await self.store.fetchone("SELECT album_tags FROM releases WHERE ref = ?", [ref])
+            if row is None:
+                return False
+            tags = json.loads(row["album_tags"])
+            if tags.get("albumartists") != list(artists):
+                return False
+            del tags["albumartists"]
+            await self.set_album_tags(ref, tags, held=True)
+            return True
 
     async def set_album_tags(
         self, ref: str, tags: Mapping[str, list[str]], *, held: bool = False
@@ -2896,6 +3222,20 @@ class PlaceholderEngine:
         files = [b for b in backups if not b.is_symlink()]  # (a link is never read)
         named = [b for b in files if _names_row(b, row)]
         source = None if in_place or not named else named[0]
+        receipt = json.loads(row["retag"]) if not silent and row["retag"] else None
+        if receipt is not None:
+            # A retag of the delivered audio not committed (its row's update clears the
+            # receipt): the audio it had goes back, from the retag's own backup, whenever
+            # the file in place is the retagged one (or none is).
+            retagged = [b for b in files if b.name.startswith(f"backup-{song_id}{RETAG_BACKUP}.")]
+            undone = [b for b in retagged if b in named]
+            if retagged and not undone:
+                # Its old audio may be the backup that could not be read just now (each
+                # backup is read once, above): nothing is changed or deleted, the receipt
+                # stays, and a later repair tries again.
+                raise ReplaceError("the backup of its retagged audio cannot be read now")
+            if undone and (not in_place or target.stat().st_size == receipt["new_size"]):
+                in_place, source = False, undone[0]
         fresh = None
         if not in_place and source is None:
             if not silent:
@@ -2980,6 +3320,11 @@ class PlaceholderEngine:
             durable.sync_dir(self.layout.staging)
 
         await anyio.to_thread.run_sync(clear)
+        if row["retag"]:
+            with anyio.CancelScope(shield=True):
+                await self.store.execute(
+                    "UPDATE placeholders SET retag = NULL WHERE song_id = ?", [song_id]
+                )
         if not in_place:
             log.info("put right an interrupted swap of %s", song_id)
         return int(not in_place)
@@ -3182,7 +3527,7 @@ def _beside(path: Path, row: Any) -> tuple[list[Path], list[Path]]:
 def _copy_in_place(backup: Path, target: Path) -> None:
     """A backup's file into place again, the backup itself kept (a hard link to it, else a
     copy; never through a backup that is a symbolic link) - and
-    as modified now: Navidrome 0.64.2 reads a file again only when it was modified after
+    as modified now: Navidrome 0.65.0 reads a file again only when it was modified after
     the one it knows at that path, and the backup is the older file
     (``scanner/phase_1_folders.go``)."""
     if backup.is_symlink():  # never followed: a link would share the linked file's times

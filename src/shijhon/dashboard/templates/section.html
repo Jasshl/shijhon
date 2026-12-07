@@ -214,4 +214,10 @@
 {% endif %}
   </div>
 </form>
+{% if page == "catalog" and extra.joined is defined and extra.joined %}
+<details class="more-settings joined-fold" id="joined-artists">
+  <summary><span class="more-title">Albums with a joined artist name</span></summary>
+  <p class="group-help">Some albums name several artists in one text that no catalog confirmed as separate artists. You can <a href="{{ prefix }}/catalog/joined-artists">list them under each artist yourself</a>.</p>
+</details>
+{% endif %}
 {% endblock %}

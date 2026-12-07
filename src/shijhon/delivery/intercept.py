@@ -1,4 +1,4 @@
-"""Interception of placeholder audio for Navidrome 0.64.2's routes.
+"""Interception of placeholder audio for Navidrome 0.65.0's routes.
 
 For a placeholder song (and only then) Shijhon does work, so it checks credentials first:
 
@@ -151,7 +151,7 @@ _HTTP_ERROR = [
 
 def requested_processing(call: RestCall) -> tuple[str, int] | None:
     """The format and bitrate (kbit/s, 0: none) a stream asks for, when Navidrome may have to
-    convert real audio for it; None when Navidrome 0.64.2 serves the file as it is whatever it
+    convert real audio for it; None when Navidrome 0.65.0 serves the file as it is whatever it
     is: ``format=raw`` whatever bitrate or offset it names, no format and no bitrate -
     an offset alone applies only to a conversion. Either way a plain stream, not paced
     by the downloads' limits."""
@@ -170,7 +170,7 @@ def requested_processing(call: RestCall) -> tuple[str, int] | None:
 def converted(
     wanted: tuple[str, int], kind: str | None, kbps: int | None, downsampling: bool = True
 ) -> bool:
-    """Whether Navidrome 0.64.2 would convert audio of this format (as it names a file of it)
+    """Whether Navidrome 0.65.0 would convert audio of this format (as it names a file of it)
     and bitrate for a request of ``wanted`` (format, bitrate) - as it decides for a file: the
     requested format is the file's own and its bitrate at most the requested one (or none
     requested), or no format and at most the bitrate - or any bitrate, when Navidrome has no
@@ -1515,7 +1515,7 @@ class Interceptor:
         """A later range of a song whose audio is in the library, from an app that names
         the file it holds, when Shijhon does not know the play as one from the add-ons.
         The library's file only when Navidrome's answer has one of those tags (it gives
-        its audio none in 0.64.2) or is no audio at all; else the add-ons' file, as a play
+        its audio none in 0.65.0) or is no audio at all; else the add-ons' file, as a play
         from there goes on (what Shijhon holds of it, its link, or a new link) - each
         answer held to the tags named; when that file is not to be had, the library's copy
         as the last resort (``_serve``'s ``fallback``)."""
@@ -2182,6 +2182,8 @@ class Interceptor:
                 opened.close,
                 size,
                 release,
+                duration=duration,
+                length=length,
                 title=track.title,
                 began=began,
                 fallback=fallback,
@@ -2690,7 +2692,7 @@ class Interceptor:
     def _archive(self, call: RestCall, ident: str) -> Reply:
         """An album's, artist's or playlist's archive: refused when it would hold silent
         placeholders, else forwarded - with no new placeholders moving into the library
-        from the check until Navidrome's answer starts (Navidrome 0.64.2 lists an archive's
+        from the check until Navidrome's answer starts (Navidrome 0.65.0 lists an archive's
         songs before its first byte), and after the writes under way."""
 
         async def reply(receive: Receive, send: Send) -> None:
@@ -3482,7 +3484,7 @@ def original_quality(call: RestCall) -> bool:
     return True
 
 
-# Navidrome 0.64.2's names of one container (``core/stream/aliases.go``), as far as the
+# Navidrome 0.65.0's names of one container (``core/stream/aliases.go``), as far as the
 # add-ons' audio needs them; and of one codec.
 _CONTAINERS = (
     frozenset({"aac", "adts", "m4a", "mp4", "m4b", "m4p"}),
@@ -3508,7 +3510,7 @@ def _named(value: str, names: tuple[str, ...], groups: tuple[frozenset[str], ...
 @dataclass(frozen=True)
 class DirectPlay:
     """What a client plays as it is, by the direct-play profiles of its transcode decision
-    (the OpenSubsonic transcoding extension), read as Navidrome 0.64.2 reads them for a
+    (the OpenSubsonic transcoding extension), read as Navidrome 0.65.0 reads them for a
     file: a profile whose protocols name HTTP (or none), whose containers name the audio's
     (or none) and whose codecs name its codec (or none; an M4A, whose codec is not read,
     needs AAC and ALAC both), for two channels. Codec limitations do not matter: a

@@ -424,6 +424,52 @@ def _find(
     return next((t for t in at if same(t)), None) or next((t for t in tracks if same(t)), None)
 
 
+def recording_on(
+    song: OwnedSong,
+    tracks: list[CatalogTrack],
+    *,
+    owned: OwnedAlbum,
+    release: CatalogRelease,
+) -> CatalogTrack | None:
+    """The one track of ``tracks`` the owned song is, as ``confirm`` finds an owned song on
+    the release: the same ISRC, else a title naming the same recording and a length within
+    3 s (at the song's position first) - and stricter, since what it finds is taken out of
+    the album: never a track whose ISRC the song's known ones lack, nor one of several
+    that fit alike."""
+    if not editions_agree(owned, release):
+        return None
+    own = version_marker(song.title) or version_marker(owned.title) or _version(owned.clean)
+
+    def code(track: CatalogTrack) -> str:
+        return "".join(ch for ch in track.isrc or "" if ch.isalnum()).upper()
+
+    def compatible(track: CatalogTrack) -> bool:
+        want = (
+            version_marker(track.title)
+            or _version(track.clean or None, track.explicit)
+            or version_marker(release.title)
+            or _version(release.clean or None, release.explicit)
+        )
+        if own and want and own != want:
+            return False
+        return not (code(track) and song.isrcs and code(track) not in song.isrcs)
+
+    fitting = [track for track in tracks if compatible(track)]
+    shared = [track for track in fitting if code(track) and code(track) in song.isrcs]
+    if shared:
+        return shared[0] if len(shared) == 1 else None
+    same = [
+        track
+        for track in fitting
+        if same_title(track.title, song.title)
+        and close_duration(track.duration_ms, song.duration_ms, DURATION_MS)
+    ]
+    at = [track for track in same if (track.disc, track.number) == (song.disc, song.number)]
+    if len(at) == 1:
+        return at[0]
+    return same[0] if len(same) == 1 else None
+
+
 def unfit(
     owned: OwnedAlbum,
     release: CatalogRelease,

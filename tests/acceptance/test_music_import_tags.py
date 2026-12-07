@@ -15,7 +15,14 @@ from pathlib import Path
 import pytest
 
 from shijhon.music_imports import tagmap
-from tests.acceptance.test_music_import_overlap import LIBRARY, album_songs, approve, upload, world
+from tests.acceptance.test_music_import_overlap import (
+    DATED_ALBUMS,
+    LIBRARY,
+    album_songs,
+    approve,
+    upload,
+    world,
+)
 from tests.harness.library import write_album
 from tests.harness.music_import_formats import IMPORT_FORMATS, ImportFormat, import_tone
 
@@ -55,7 +62,7 @@ def _tagged(source: Path, fmt: ImportFormat, n: int) -> Path:
 
 
 async def test_a_copy_in_every_writable_format_joins_the_library_album(navidrome_factory, tmp_path):
-    nd = navidrome_factory()
+    nd = navidrome_factory(DATED_ALBUMS)
     write_album(nd.music, LIBRARY)
     w = await world(nd, tmp_path, ("ben",))
     source = tmp_path / "ben"

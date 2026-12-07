@@ -40,7 +40,7 @@ from tests.harness.delivery import DeliveryWorld, delivery_world
 from tests.harness.fake_addon import FakeTrack
 from tests.harness.library import Album, Track, write_album
 from tests.harness.logs import collected
-from tests.harness.navidrome import ADMIN_PASSWORD, ADMIN_USER, NavidromeInstance
+from tests.harness.navidrome import ADMIN_PASSWORD, ADMIN_USER, NavidromeInstance, wanted_version
 from tests.harness.replay import Replay, fixture
 from tests.harness.reverse_proxy import ReverseProxy
 from tests.harness.running import RunningServer
@@ -184,7 +184,7 @@ def different(
 def test_the_api_answers_under_the_prefix_in_every_login_style_and_format(same: Site) -> None:
     for auth in ("token", "password", "hex"):
         client = same.client(auth=auth)  # type: ignore[arg-type]
-        assert client.ok("ping")["serverVersion"].startswith("0.64.2")
+        assert client.ok("ping")["serverVersion"].startswith(wanted_version())
         assert client.request("ping", fmt="xml").text.startswith("<subsonic-response")
         assert client.request("ping", view_suffix=True).json()["subsonic-response"]["status"] == (
             "ok"

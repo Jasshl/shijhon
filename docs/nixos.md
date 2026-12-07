@@ -35,7 +35,7 @@ Neither of these has been tried yet.
    ```nix
    {
      inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-     inputs.shijhon.url = "github:Jasshl/shijhon/v0.11.0"; # a release tag
+     inputs.shijhon.url = "github:Jasshl/shijhon/v0.12.0"; # a release tag
 
      outputs = { nixpkgs, shijhon, ... }: {
        nixosConfigurations.yourhost = nixpkgs.lib.nixosSystem {
@@ -310,7 +310,10 @@ The reference covers [connecting over a Unix socket and Navidrome's login limits
 ## Upgrades
 
 1. Read the [changelog](../CHANGELOG.md). Options can change between beta versions.
-2. Change the tag in `inputs.shijhon.url`, run `nix flake update shijhon` and switch.
+2. Change the tag in `inputs.shijhon.url`, run `nix flake update shijhon` and switch. When
+   the release names a new Navidrome version, update the Nixpkgs input that carries
+   Navidrome in the same switch (`nix flake update shijhon nixpkgs`), so that both change
+   together. With a Navidrome you run yourself, update it in that switch too.
 
 Shijhon updates its database at the first start, and an older version won't start on the
 updated one. Before it changes the database, that start writes a checked snapshot of it
@@ -338,7 +341,7 @@ older tag, which starts Shijhon again. Work done since the update is lost.
 
 ### The Navidrome version
 
-Shijhon is tested with Navidrome 0.64.2 and takes Navidrome from your Nixpkgs. If your
+Shijhon is tested with Navidrome 0.65.0 and takes Navidrome from your Nixpkgs. If your
 Nixpkgs has another version, which can also happen after you update it, the build stops
 and says so. To try that version anyway, set
 `services.shijhon.navidrome.allowUntestedVersion = true;`. The build and Shijhon's log then

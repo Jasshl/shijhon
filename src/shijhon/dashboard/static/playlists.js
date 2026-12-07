@@ -7,7 +7,9 @@ for (const form of document.querySelectorAll("form")) {
     const control = form.elements.namedItem(name);
     return control?.type === "checkbox" ? (control.checked ? control.value : "") : control?.value;
   };
-  const matches = (name, values) => values.split(" ").includes(value(name));
+  // (Several names: shown when any of them has one of the values.)
+  const matches = (names, values) =>
+    names.split(" ").some((name) => values.split(" ").includes(value(name)));
   const update = () => {
     for (const button of form.querySelectorAll("[data-direct-label]")) {
       button.textContent = value("review_before_publishing") === "true"

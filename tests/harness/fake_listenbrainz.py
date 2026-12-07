@@ -1,5 +1,6 @@
-"""A stand-in for ListenBrainz (its Labs lookups and similarity lists, and the metadata
-lookup that needs a token), with invented names and IDs: what a test says is listened
+"""A stand-in for ListenBrainz (its Labs lookups and similarity lists, the metadata lookup
+that needs a token, recordings' tags, and users' public listens), with invented names and
+IDs: what a test says is listened
 together, in the shapes ListenBrainz answers in. It records every request, and a test can
 make it slow, failing or rate limited. By default (the whole suite's, ``tests/conftest.py``)
 it knows nothing, so no test reaches the real service.
@@ -46,8 +47,15 @@ class FakeListenBrainz:
         self.similar_artists: dict[str, list[str]] = {}  # artist ID -> names
         # What Labs' recording search finds, in its order: (credit, title, recording).
         self.searchable: list[tuple[str, str, str]] = []
+        # recording -> its MusicBrainz tags, and its artists' (name, votes).
+        self.recording_tags: dict[str, list[tuple[str, int]]] = {}
+        self.artist_tags: dict[str, list[tuple[str, int]]] = {}
+        # user -> listens: (listened at, artist, title, album).
+        self.listens: dict[str, list[tuple[int, str, str, str]]] = {}
         self.requests: list[Asked] = []
         self.status = 200
+        self.listens_status = 200  # the listens' alone
+        self.listen_padding = 0  # characters added to each listen (a long one)
         self.delay = 0.0
         self.headers: dict[str, str] = {}
 
@@ -92,6 +100,19 @@ class FakeListenBrainz:
             self.song(name, title)
         self.similar_artists[mbid("artist", name)] = similar
         return mbid("artist", name)
+
+    def tagged(
+        self,
+        artist: str,
+        title: str,
+        tags: list[tuple[str, int]],
+        artist_tags: list[tuple[str, int]] | None = None,
+    ) -> str:
+        """A song ListenBrainz finds exactly, with MusicBrainz's tags (and its artists')."""
+        recording = self.song(artist, title)
+        self.recording_tags[recording] = tags
+        self.artist_tags[recording] = artist_tags or []
+        return recording
 
     def asked(self, path: str) -> list[Asked]:
         return [r for r in self.requests if r.path.startswith(path)]
@@ -169,6 +190,59 @@ class FakeListenBrainz:
                 }
                 for at, name in enumerate(self.similar_artists.get(reference, []))
             ]
+        if asked.host == "api.listenbrainz.org" and asked.path == "/1/metadata/recording/":
+            return {
+                recording: {
+                    "tag": {
+                        "recording": [
+                            {"tag": name, "count": votes, "genre_mbid": mbid("genre", name)}
+                            for name, votes in self.recording_tags.get(recording, [])
+                        ],
+                        "artist": [
+                            {"tag": name, "count": votes, "artist_mbid": mbid("artist", name)}
+                            for name, votes in self.artist_tags.get(recording, [])
+                        ],
+                        "release_group": [],
+                    }
+                }
+                for recording in asked.body["recording_mbids"]
+                if recording in self.credits
+            }
+        if (
+            asked.host == "api.listenbrainz.org"
+            and asked.path.startswith("/1/user/")
+            and asked.path.endswith("/listens")
+        ):
+            user = asked.path.removeprefix("/1/user/").removesuffix("/listens")
+            if self.listens_status != 200:
+                return httpx.Response(self.listens_status, json={"error": "scripted"})
+            if user not in self.listens:
+                return httpx.Response(404, json={"code": 404, "error": "Cannot find user"})
+            before, count = int(asked.params["max_ts"]), int(asked.params["count"])
+            rows = sorted((r for r in self.listens[user] if r[0] < before), key=lambda r: -r[0])
+            return {
+                "payload": {
+                    "count": len(rows[:count]),
+                    "user_id": user,
+                    "listens": [
+                        {
+                            "listened_at": at,
+                            "recording_msid": mbid("msid", artist, title),
+                            "track_metadata": {
+                                "artist_name": artist,
+                                "track_name": title,
+                                "release_name": album,
+                                "additional_info": (
+                                    {"padding": "x" * self.listen_padding}
+                                    if self.listen_padding
+                                    else {}
+                                ),
+                            },
+                        }
+                        for at, artist, title, album in rows[:count]
+                    ],
+                }
+            }
         if asked.host == "api.listenbrainz.org" and asked.path == "/1/metadata/lookup/":
             if asked.headers.get("authorization") != f"Token {TOKEN}":
                 return httpx.Response(401, json={"code": 401, "error": "Unauthorized"})

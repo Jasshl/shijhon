@@ -1,4 +1,4 @@
-"""Native web and XML/JSON client views against disposable Navidrome 0.64.2."""
+"""Native web and XML/JSON client views against disposable Navidrome 0.65.0."""
 
 from __future__ import annotations
 

@@ -98,6 +98,7 @@ from shijhon.music_imports.catalog_route import CatalogRoute
 from shijhon.music_imports.lists import ImportLists
 from shijhon.music_imports.removal import ImportRemovals
 from shijhon.music_imports.upgrade import AfterPlay
+from shijhon.navidrome.album_rule import AlbumGrouping
 from shijhon.navidrome.checks import PlaceholderWrites, StartupChecks
 from shijhon.navidrome.client import NavidromeService, segment
 from shijhon.navidrome.scans import ScanCoordinator
@@ -186,6 +187,7 @@ class Services:
     reasons: Reasons | None = None
     written: Written | None = None
     music_imports: MusicImports | None = None
+    grouping: AlbumGrouping | None = None  # the library's album grouping
     music_import_removals: ImportRemovals | None = None
     music_imports_problem: str = ""
     quality: Minimums | None = None  # each person's minimum audio quality
@@ -363,6 +365,9 @@ class ShijhonApp:
             backing=recordings,
             writes_refused=writes.refused,
         )
+        # Music is added, and owned albums completed, under the library's album grouping.
+        grouping = AlbumGrouping(navidrome, store)
+        engine.grouping = grouping
         # How many releases an account may add in a day: asked where one is written.
 
         async def is_admin(user_id: str) -> bool:
@@ -856,7 +861,8 @@ class ShijhonApp:
                 listed = self.proxy.handlers.get(method, self.proxy.fallback)
                 self.proxy.handlers[method] = albums.wrap_list(method, listed)
             commits.owned = fills
-            catalog_ids.owner = views.owner = fills.owner
+            catalog_ids.owner = fills.opened_by
+            views.owner, views.exact = fills.owner, fills.exact
             views.album_of = navidrome.album
             additions.exposed = fills.exposed
             additions.unsettled = fills.unsettled
@@ -911,6 +917,8 @@ class ShijhonApp:
         )
         cleanup.notices = notices
         self.spawn(cleanup.run)
+        if fills is not None:  # a stand-in of a track the owner now has, by the same checks
+            fills.stand_ins_out = cleanup.take_out_stand_in
         # ... by a use of their old IDs, while views, covers and plain streams of them write
         # nothing.
         old_ids = OldIds(
@@ -955,6 +963,7 @@ class ShijhonApp:
             removed,
         )
         self.services.quality = minimums
+        self.services.grouping = engine.grouping
         self.services.daily_cap = engine.daily_cap
         self.services.artist_pictures = pictures
         self.services.notices = notices
@@ -1094,6 +1103,7 @@ class ShijhonApp:
                 log.warning("music imports unavailable: check the dedicated mount and permissions")
             else:
                 imports.fence = engine.pause
+                imports.grouping = engine.grouping
                 self.services.music_imports = imports
                 self.spawn(imports.run)
                 interceptor.upgrade_after = AfterPlay(
@@ -1135,6 +1145,8 @@ class ShijhonApp:
         for _, paced in others:
             self._opened.append(paced.inner.aclose)
         lists_sources = Sources(store, background, addon_catalogs, others)
+        if fills is not None:
+            lists_sources.planned = fills.planned_release
 
         # New releases of the artists an account follows, for those who turned it on:
         # the daily check asks Navidrome as the account (the sign-in its dashboard saved)
@@ -1189,6 +1201,7 @@ class ShijhonApp:
                 ),
                 placeholder_folder=settings.placeholders.folder,
                 imports=ImportLists(imported, navidrome) if imported is not None else None,
+                engine=engine,
                 enabled=settings.catalog.artist_lists,
                 library=settings.catalog.artist_lists_library,
                 stopping=self._stopping,
@@ -1287,6 +1300,7 @@ class ShijhonApp:
             navidrome,
             writes,
             prepared=library_usable,
+            grouping=engine.grouping,
             problem=lambda: source_refresh.problem,
             settled=lambda: self.forwarding.is_settled,
             optional=self.dashboard.capabilities,

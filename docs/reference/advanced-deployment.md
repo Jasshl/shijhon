@@ -50,7 +50,7 @@ service's build, in `packaging/compose.build.yaml`:
 
 ## Client addresses
 
-Navidrome 0.64.2 limits failed logins: on `/rest`, 5 within 20 seconds per client address
+Navidrome 0.65.0 limits failed logins: on `/rest`, 5 within 20 seconds per client address
 and user (that user is then refused from that address, the right password too, for the 20
 seconds); at `/auth/login`, 5 per 20 seconds per address. Navidrome learns each client's
 address from Shijhon, and Shijhon from the proxy. Where it does not, all clients count as
@@ -69,7 +69,7 @@ one: a device with an old password locks that user's other devices.
   client sent itself (`X-Forwarded-For`, `X-Real-IP`, `True-Client-IP`, `Forwarded`). The
   client's address is the connection's or, from a trusted proxy, the last address in
   `X-Forwarded-For` that is no trusted proxy.
-- Navidrome 0.64.2 lists such players without an address, as behind any trusted proxy.
+- Navidrome 0.65.0 lists such players without an address, as behind any trusted proxy.
 - Credentials an app sends in a POST form are read before Shijhon checks them, a form of
   up to 10 MiB; a request-size limit at the reverse proxy bounds that.
 
@@ -179,10 +179,11 @@ read-only to Navidrome and enables imports in Shijhon.
 Apps can use the library ([health and readiness](../deployment.md#health-and-readiness))
 once Shijhon's service account signs in to Navidrome, the configured library is there and
 Shijhon has read it once. `shijhon check --url` gives Shijhon's address when it isn't the
-configuration's. The body of `/health` holds the states `navidrome`, `library`, `writes`,
-`catalog` and `audio`, and Shijhon looks at Navidrome for it at most every ten seconds,
-however often it is asked. The Compose file's health check asks it at the configuration's
-address with `python -m shijhon.health --config /config/shijhon.toml`.
+configuration's. The body of `/health` holds the states `navidrome`, `library`, `version`,
+`writes`, `grouping`, `catalog` and `audio`. A `version` of `older` makes the answer "not
+ready" even while apps reach the library. Shijhon looks at Navidrome for it at most every
+ten seconds, however often it is asked. The Compose file's health check asks it at the
+configuration's address with `python -m shijhon.health --config /config/shijhon.toml`.
 
 ## Restarting and stopping
 

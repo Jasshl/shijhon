@@ -20,7 +20,7 @@ let
   managed = cfg.navidrome.manage;
   usage = cfg.usageExport.enable;
   # The Navidrome release Shijhon is tested with (docs/deployment.md).
-  testedNavidrome = "0.64.2";
+  testedNavidrome = "0.65.0";
   navidromeVersion = lib.getVersion nd.package;
   # These paths also appear in systemd's whitespace/colon-separated mount directives.
   absolute = types.strMatching "/[A-Za-z0-9_][A-Za-z0-9_./@+-]*";

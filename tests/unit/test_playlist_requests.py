@@ -373,8 +373,11 @@ def test_bearer_isolation_scopes_idempotency_and_revocation(tmp_path: Path) -> N
                     headers=granted,
                     json={"use_history": True, "limit": 1},
                 )
-                assert response.json() == {
-                    "history": [{"artist": "A", "title": "Heard", "listens": 1}]
+                assert response.json() == {  # (Navidrome's plays: the default source)
+                    "history": [{"artist": "A", "title": "Heard", "plays": 1}],
+                    "history_source": "navidrome",
+                    "history_format": "recently_played_songs_with_all_time_play_counts",
+                    "history_complete": True,
                 }
                 service.client.call = AsyncMock(
                     return_value={

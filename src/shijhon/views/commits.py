@@ -31,7 +31,8 @@ takes them all) - so a request adds all its releases or none: one that does not 
 answered with an error, nothing written. A plain ``stream`` commits nothing and so plays as ever.
 
 No work where it would be wasted: removing a star or a rating from something that is not
-in the library changes nothing; jukebox commands go through only when the jukebox is on;
+in the library changes nothing; a rating Navidrome refuses (outside 0-5) commits nothing
+and gets Navidrome's own error; jukebox commands go through only when the jukebox is on;
 album and artist downloads with catalog tracks are refused anyway.
 """
 
@@ -55,7 +56,7 @@ from shijhon.navidrome.client import NavidromeError, NavidromeService
 from shijhon.placeholders.daily_cap import CATEGORY, MESSAGE, adding_for_request, reached
 from shijhon.placeholders.engine import MaterializeError, PlaceholderEngine
 from shijhon.proxy.app import Forward, Handler, HandlerResult, RequestContext
-from shijhon.proxy.params import RestCall
+from shijhon.proxy.params import RestCall, rating
 from shijhon.proxy.responses import callback_refused, subsonic_error, subsonic_ok
 from shijhon.views.ids import CatalogId
 from shijhon.views.virtual import NOT_FOUND, Materialized, rewrite
@@ -135,6 +136,10 @@ class OwnedAlbums(Protocol):
 
     async def owner(self, release_ref: str) -> str | None: ...
 
+    async def exact(self, release_ref: str) -> str | None: ...
+
+    async def exact_song(self, release_ref: str, track: CatalogRef) -> str | None: ...
+
     async def matched_release(self, release: CatalogRelease) -> CatalogRelease | None: ...
 
     async def fill_album(self, album_id: str, trigger: str) -> object: ...
@@ -204,6 +209,8 @@ class Commits:
         async def handle(call: RestCall, ctx: RequestContext) -> HandlerResult:
             if (ctx.head and method != "stream") or callback_refused(call):
                 return await inner(call, ctx) if inner is not None else None
+            if method == "setRating" and rating(call) is None:
+                return None  # a rating Navidrome refuses: its own error, nothing committed
             wanted = {v for k, v in call.params if k in keys and CatalogId.parse(v)}
             if not wanted:
                 # (With catalog items: once their places are taken, ``_commit``.)
@@ -247,7 +254,7 @@ class Commits:
             return await inner(call, ctx) if inner is not None else None
         if method == "download" and any(_kind(v) != "tr" for v in wanted):
             return subsonic_error(call, 0, REFUSED_DOWNLOAD, self.server())
-        if method == "unstar" or (method == "setRating" and (call.get("rating") or "0") == "0"):
+        if method == "unstar" or (method == "setRating" and rating(call) == 0):
             return await self._remove(keys, wanted, call)
         if method == "stream" and len(wanted) == 1:
             played = await self._play(next(iter(wanted)), call, ctx)
@@ -296,7 +303,9 @@ class Commits:
         track: CatalogTrack = await self._fetch(lambda c: c.song(cid.ref.id), cid)
         if track.album is not None and self.owned is not None:
             song = await self.owned.backed(str(track.album), cid.ref)
-            if song is not None:  # owned in another album of the release
+            if song is None:  # an owned album that has every song of the release
+                song = await self.owned.exact_song(str(track.album), cid.ref)
+            if song is not None:  # owned in another album of the release, or that song
                 return Forward(rewrite(call, {"id"}, {text: song}))
         return await self.play(call, ctx, track, tags=self._coming(track, cid))
 
@@ -343,7 +352,7 @@ class Commits:
         first. A failed fill - whatever the error - leaves the album as it is; the action
         goes on (the album keeps its ID)."""
         assert self.owned is not None
-        if method == "setRating" and (call.get("rating") or "0") == "0":
+        if method == "setRating" and not rating(call):
             return
         keys = _ALBUM_ACTIONS[method]
         albums = {v for k, v in call.params if k in keys and "." not in v and v}
@@ -423,12 +432,13 @@ class Commits:
     def would_add(self, method: str, call: RestCall) -> set[str]:
         """The catalog items of a request whose releases it would add to the library: what
         ``_commit`` commits (the queue's current song only; nothing for a star or a rating
-        taken back, a refused download, a jukebox command that places nothing)."""
+        taken back, a rating Navidrome refuses, a refused download, a jukebox command that
+        places nothing)."""
         keys = set(COMMITS.get(method, ()))
         wanted = {v for k, v in call.params if k in keys and CatalogId.parse(v)}
         if method == "stream" or not wanted:
             return set()
-        if method == "unstar" or (method == "setRating" and (call.get("rating") or "0") == "0"):
+        if method == "unstar" or (method == "setRating" and not rating(call)):
             return set()
         if method == "jukeboxControl" and call.get("action") not in ("set", "add"):
             return set()
@@ -442,10 +452,11 @@ class Commits:
     async def counted(self, ref: CatalogRef) -> bool:
         """Whether adding the release counts against the daily cap of the account it is
         added for: not when its songs complete an owned album shown complete with it (owner's
-        decision 2026-11-26; the fill adds them for nobody). One small query."""
+        decision 2026-11-26; the fill adds them for nobody), nor when an owned album has every
+        song of it (nothing is added). One or two small queries."""
         if self.owned is None or self._catalog(ref.catalog, None) is None:
             return True
-        return await self.owned.owner(str(ref)) is None
+        return await self.owned.owner(str(ref)) is None and await self.owned.exact(str(ref)) is None
 
     async def completes_own(self, ref: CatalogRef) -> bool:
         """Whether a release that ``counted`` counts would complete an owned album after all
@@ -581,6 +592,9 @@ class Commits:
                 raise CommitError(NOT_FOUND, "the catalog song has no album")
             await self._album(album, cid, trigger=trigger, catalogs=catalogs)
             found = await self.materialized.song(cid.ref)
+            if found is None and self.owned is not None and self._catalog(album.catalog, None):
+                # An owned album that has every song of the release: its own song.
+                found = await self.owned.exact_song(str(album), cid.ref)
             if found is None:  # e.g. a bonus track a fill left out: add just this one
                 await self._album(album, cid, only=cid.ref, trigger=trigger, catalogs=catalogs)
                 found = await self.materialized.song(cid.ref)
@@ -687,6 +701,8 @@ class Commits:
                     ) from None
                 if claimed is not None:
                     found = await self.materialized.album(ref)
+                    if found is None and await owned.exact(str(ref)) == claimed:
+                        return claimed  # it has every song of the release: nothing added
                     if found is None:
                         raise CommitError(
                             0, "could not add the album's missing songs", category="owned_fill"

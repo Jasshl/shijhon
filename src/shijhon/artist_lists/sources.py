@@ -29,6 +29,23 @@ one-artist veto, still makes it ambiguous); a failure of the configured catalog 
 a song without a linked list a later question. A list of another catalog (one asked for
 artist lists only) waits for every source, like an add-on's.
 
+Bands and credits (owner, 2026-12-04): when only the configured catalog names one artist
+with the whole text ("Kyle Dixon & Michael Stein") and MusicBrainz (``OVERRIDING``, when it
+is one of the catalogs asked for artist lists only; it keeps a real duo such as "Simon &
+Garfunkel" one artist) lists separate artists that are exactly the text, that list counts:
+the configured catalog's veto gives way to it. Another such catalog's list does not, a veto
+of an add-on or of MusicBrainz itself still holds, and an add-on's list alone never
+overrides one. MusicBrainz is then searched as well when its ISRC gave nothing (also when
+an add-on gave a list): a song of the same title, artist and length.
+
+An album's list (``album``) comes from the album's own releases - those Shijhon filled into
+it or matched with it, the plan it is shown complete with included (``album_releases``) -:
+the album artists the catalog lists for them, else the names of their artist items, by the
+same rules (exactly the album's text, the one-artist veto, the override above with
+MusicBrainz's albums of the same title and version whose songs are the album's, in order,
+each the same recording by its title and length). A release that credits other
+artists than the album's text holds the album.
+
 The catalogs of a song are asked at the same time (``AT_ONCE`` at most, each at its own
 pace and limits; the configured catalog and the others are given at the library pass's
 pace, ``app.py``), and their lists are taken in their order (the configured catalog, the
@@ -54,11 +71,13 @@ from typing import Any, Protocol
 
 import anyio
 
-from shijhon.artist_lists.names import listed
+from shijhon.artist_lists.names import listed_in_any_order as listed
+from shijhon.artist_lists.names import one_of
 from shijhon.catalog.base import Catalog, CatalogError
+from shijhon.catalog.base import scope as catalog_scope
 from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack, release_from_data
 from shijhon.delivery.addon import Found, Wanted, mismatches
-from shijhon.matching.normalize import core_title, credit_names, fold
+from shijhon.matching.normalize import close_duration, core_title, credit_names, fold, recording_key
 from shijhon.store import Store
 
 log = logging.getLogger(__name__)
@@ -76,6 +95,13 @@ def other(kind: str) -> str:
     return f"the {kind} catalog"
 
 
+# The one catalog for artist lists whose separate artists may override the configured
+# catalog's one artist (the owner, 2026-12-04): its credits name each artist of a song.
+OVERRIDING = "musicbrainz"
+# How far apart two songs' lengths may be and still be the same recording.
+SAME_LENGTH_MS = 5000
+
+
 @dataclass
 class Skips:
     """The catalogs and add-ons a pass (or a publication batch) asks no more: those that
@@ -84,6 +110,10 @@ class Skips:
     failures: Counter[str] = field(default_factory=Counter)
     skipped: dict[str, str] = field(default_factory=dict)
     addons: set[str] = field(default_factory=set)  # those of ``skipped`` that are add-ons
+    reasons: dict[str, str] = field(default_factory=dict)  # each one's last failure
+    # Releases asked of a catalog in this pass, by ref (None: it has none): both passes
+    # and every album of the pass share them.
+    releases: dict[str, CatalogRelease | None] = field(default_factory=dict)
 
     def skips(self, name: str) -> bool:
         return name in self.skipped
@@ -93,12 +123,32 @@ class Skips:
 
     def failed(self, name: str, reason: str, *, addon: bool = True) -> None:
         self.failures[name] += 1
+        self.reasons[name] = reason
         if self.failures[name] >= SKIP_AFTER and name not in self.skipped:
             self.skipped[name] = reason
             if addon:
                 self.addons.add(name)
             shown = f"add-on {name}" if addon else name
             log.info("artist lists: %s skipped for this pass: %s", shown, reason)
+
+
+@dataclass
+class AlbumEvidence:
+    """An album's own releases (``Sources.album_releases``)."""
+
+    releases: list[CatalogRelease] = field(default_factory=list)
+    refs: list[str] = field(default_factory=list)  # every release it is decided by
+    recorded: list[str] = field(default_factory=list)  # those with a row of their own
+    missing: str = ""  # a release the catalog could not give now: why
+
+
+# The releases the background check matched with an album as filled or complete, or as
+# the plan it is shown complete with.
+_MATCHED = (
+    "SELECT album_id, release_ref, outcome FROM album_matches WHERE scope = ?"
+    " AND release_ref IS NOT NULL AND (outcome IN ('filled', 'complete')"
+    " OR (outcome = 'deferred' AND plan IS NOT NULL)) ORDER BY release_ref"
+)
 
 
 class AddonCatalogList(Protocol):
@@ -139,11 +189,13 @@ class Resolution:
 
 class Unavailable(Exception):
     """A catalog could not be asked, and what the others said does not settle it: asked
-    again later. ``answered``: another source did answer (one add-on down, not all)."""
+    again later. ``answered``: another source did answer (one add-on down, not all);
+    ``failed``: who failed, and how ("<name>: <reason>"), for the record."""
 
-    def __init__(self, reason: str, *, answered: bool = False) -> None:
+    def __init__(self, reason: str, *, answered: bool = False, failed: Sequence[str] = ()) -> None:
         super().__init__(reason)
         self.answered = answered
+        self.failed = tuple(failed)
 
 
 def _named(names: Sequence[str]) -> tuple[str, ...] | None:
@@ -172,6 +224,10 @@ class Sources:
         self.catalog = catalog
         self.addons = addons
         self.others = [Asked(other(kind), built, f"{kind}_") for kind, built in others]
+        self.overriding = [a for a in self.others if a.name == other(OVERRIDING)]
+        # The release an album's validated fill plan saved (``Fills.planned_release``; set
+        # by the application when filling is on).
+        self.planned: Callable[[str], Awaitable[CatalogRelease | None]] | None = None
 
     async def resolve(
         self, subject: Subject, *, link: bool = True, skips: Skips | None = None
@@ -181,9 +237,11 @@ class Sources:
         given)."""
         skips = skips if skips is not None else Skips()
         counted: dict[tuple[str, ...], str] = {}
+        by_other: set[tuple[str, ...]] = set()  # (lists a catalog for artist lists gave)
         main_failed = other_failed = answered = False
         vetoes: list[str] = []
         main_item = Asked(MAIN, self.catalog) if self.catalog is not None else None
+        overriding = {asked.name for asked in self.overriding}
 
         def count(kind: str, lists: Sequence[tuple[Asked | None, tuple[str, ...]]]) -> None:
             for who, names in lists:
@@ -196,12 +254,21 @@ class Sources:
                 if spelled is not None:
                     prefix = who.prefix if who is not None else ""
                     counted.setdefault(tuple(spelled), prefix + kind)
+                    if name in overriding:
+                        by_other.add(tuple(spelled))
+
+        failures: list[str] = []
 
         def heard(failed: Sequence[str], answer: bool) -> None:
             nonlocal main_failed, other_failed, answered
             main_failed = main_failed or MAIN in failed
             other_failed = other_failed or any(name != MAIN for name in failed)
             answered = answered or answer
+            failures.extend(name for name in failed if name not in failures)
+
+        def told() -> list[str]:
+            named = failures or list(skips.skipped)
+            return [f"{name}: {skips.reasons.get(name, '')}" for name in named]
 
         if link:
             try:
@@ -212,6 +279,8 @@ class Sources:
                 log.info("artist lists: the catalog was not asked now: %s", exc.reason)
                 skips.failed(MAIN, exc.reason, addon=False)
                 main_failed = not skips.skips(MAIN)  # (skipped for the pass: absent)
+                if main_failed:
+                    failures.append(MAIN)
         lists, failed, answer = await self.by_isrc(subject, skips)
         count("isrc", lists)
         heard(failed, answer)
@@ -219,7 +288,14 @@ class Sources:
             lists, failed, answer = await self.searched(subject, skips)
             count("search", lists)
             heard(failed, answer)
-        if vetoes:
+        elif vetoes == [MAIN] and self.overriding and not by_other:
+            # (Only the configured catalog names one artist: MusicBrainz may still list
+            # separate ones, by a song of its title, artist and length - also when an
+            # add-on gave a list, which alone never overrides it.)
+            lists, failed, answer = await self.searched(subject, skips, others_only=True)
+            count("search", lists)
+            heard(failed, answer)
+        if vetoes and not (vetoes == [MAIN] and len(counted) == 1 and by_other == set(counted)):
             return Resolution("ambiguous", source="one_artist", vetoed_by=tuple(vetoes))
         if len(counted) > 1:
             return Resolution("ambiguous", source="lists_differ")
@@ -228,11 +304,13 @@ class Sources:
         # configured catalog's own whatever a failed add-on or other catalog would have; an
         # add-on's or another catalog's list waits for every source.
         if source != "link" and (main_failed or (other_failed and source not in _MAIN_SOURCES)):
-            raise Unavailable("a catalog could not be asked", answered=answered)
+            raise Unavailable("a catalog could not be asked", answered=answered, failed=told())
         consulted = bool(subject.isrcs) or (bool(subject.title) and subject.duration_ms > 0)
         if not counted and skips.skipped and consulted:
             # (No list among those that answered, and a skipped one might have one.)
-            raise Unavailable("a catalog is skipped for this pass", answered=answered)
+            raise Unavailable(
+                "a catalog is skipped for this pass", answered=answered, failed=told()
+            )
         if counted:
             names, source = next(iter(counted.items()))
             return Resolution("resolved", names, source)
@@ -308,11 +386,15 @@ class Sources:
         self,
         skips: Skips,
         ask: Callable[[Catalog], Awaitable[list[tuple[str, ...]]]],
+        *,
+        others_only: bool = False,
     ) -> tuple[list[tuple[Asked, tuple[str, ...]]], list[str], bool]:
-        """``ask`` of each catalog (``_catalogs``) not skipped, ``AT_ONCE`` at a time; the
-        lists in that order, each with its catalog. Returns them, the names of those that
-        failed and are not skipped for the pass (module docstring), whether one answered."""
-        catalogs = await self._catalogs()
+        """``ask`` of each catalog (``_catalogs``; ``others_only``: only the one that may
+        override the configured catalog's one artist, ``OVERRIDING``) not skipped,
+        ``AT_ONCE`` at a time; the lists in that order, each with its catalog. Returns
+        them, the names of those that failed and are not skipped for the pass (module
+        docstring), whether one answered."""
+        catalogs = list(self.overriding) if others_only else await self._catalogs()
         answers: list[list[tuple[str, ...]] | None] = [None] * len(catalogs)
         limit = anyio.CapacityLimiter(AT_ONCE)
 
@@ -371,10 +453,10 @@ class Sources:
     # --- 3. a search in the catalogs ----------------------------------------------------
 
     async def searched(
-        self, subject: Subject, skips: Skips | None = None
+        self, subject: Subject, skips: Skips | None = None, *, others_only: bool = False
     ) -> tuple[list[tuple[Asked, tuple[str, ...]]], list[str], bool]:
         """The lists found (with their sources' names), the sources that failed, whether
-        one answered."""
+        one answered (``others_only``: of the one that may override, ``OVERRIDING``)."""
         if not subject.title or subject.duration_ms <= 0:
             return [], [], False
         wanted = Wanted(
@@ -402,7 +484,249 @@ class Sources:
                     raise
             return found
 
-        return await self._each(skips if skips is not None else Skips(), ask)
+        return await self._each(
+            skips if skips is not None else Skips(), ask, others_only=others_only
+        )
+
+    # --- an album's list ------------------------------------------------------------
+
+    async def album_refs(self) -> dict[str, list[str]]:
+        """Every album's releases (``album_releases`` without asking anything): album ID ->
+        sorted refs. Two small queries a pass: an album whose releases changed since it was
+        decided is looked at again at once."""
+        rows = await self.store.fetchall(
+            "SELECT ref, album_id, owned_album_id FROM releases WHERE removing_at IS NULL"
+        )
+        found: dict[str, set[str]] = {}
+        for row in rows:
+            for album_id in {row["album_id"], row["owned_album_id"]} - {None, ""}:
+                found.setdefault(str(album_id), set()).add(str(row["ref"]))
+        if self.catalog is not None:
+            for row in await self.store.fetchall(_MATCHED, [catalog_scope(self.catalog)]):
+                found.setdefault(str(row["album_id"]), set()).add(str(row["release_ref"]))
+        return {album_id: sorted(refs) for album_id, refs in found.items()}
+
+    async def album_releases(self, album_id: str, skips: Skips | None = None) -> AlbumEvidence:
+        """The album's own releases: those Shijhon recorded for it (filled into it, or a
+        catalog album it added), and those the background check matched with it as filled
+        or complete, or as the validated plan it is shown complete with (``planned``), in
+        the configured catalog - asked of it when not recorded, at its background pace, once
+        a pass (``skips``). One the catalog cannot give now (failed, or skipped for the
+        pass) is ``missing``: the album waits, the others go on."""
+        skips = skips if skips is not None else Skips()
+        rows = await self.store.fetchall(
+            "SELECT ref, data FROM releases WHERE (album_id = ? OR owned_album_id = ?)"
+            " AND removing_at IS NULL ORDER BY ref",
+            [album_id, album_id],
+        )
+        found: dict[str, CatalogRelease] = {}
+        evidence = AlbumEvidence()
+        for row in rows:
+            evidence.recorded.append(str(row["ref"]))
+            try:
+                found[str(row["ref"])] = release_from_data(json.loads(row["data"]))
+            except (ValueError, KeyError, TypeError):
+                continue
+        refs = set(evidence.recorded)
+        if self.catalog is not None:
+            matched = await self.store.fetchall(
+                _MATCHED.replace("WHERE", "WHERE album_id = ? AND", 1),
+                [album_id, catalog_scope(self.catalog)],
+            )
+            planned = None
+            for row in matched:
+                ref = str(row["release_ref"])
+                refs.add(ref)
+                catalog, _, ident = ref.partition(":")
+                if ref in found or catalog != self.catalog.key or not ident:
+                    continue
+                if row["outcome"] == "deferred":
+                    # Only a plan that still fits the owned songs (``Fills``'s own check),
+                    # with the release it saved: nothing asked.
+                    if self.planned is not None and planned is None:
+                        planned = await self.planned(album_id)
+                    if planned is not None and str(planned.ref) == ref:
+                        found[ref] = planned
+                    continue
+                release = await self._fetched(ref, ident, skips, evidence)
+                if release is not None:
+                    found[ref] = release
+        evidence.releases = list(found.values())
+        evidence.refs = sorted(refs)
+        return evidence
+
+    async def _fetched(
+        self, ref: str, ident: str, skips: Skips, evidence: AlbumEvidence
+    ) -> CatalogRelease | None:
+        """A matched release asked of the configured catalog, once a pass."""
+        if ref in skips.releases:
+            return skips.releases[ref]
+        if self.catalog is None or skips.skips(MAIN):
+            evidence.missing = f"{MAIN}: {skips.reasons.get(MAIN, 'skipped')}"
+            return None
+        try:
+            release: CatalogRelease | None = await self.catalog.album(ident)
+            skips.answered(MAIN)
+        except CatalogError as exc:
+            if exc.kind != "not_found":
+                skips.failed(MAIN, exc.reason, addon=False)
+                evidence.missing = f"{MAIN}: {exc.reason}"
+                return None
+            release = None
+        skips.releases[ref] = release
+        return release
+
+    async def album(
+        self,
+        artist: str,
+        title: str,
+        releases: Sequence[CatalogRelease],
+        skips: Skips | None = None,
+        tracks: Sequence[tuple[str, int]] = (),
+    ) -> Resolution:
+        """The album's list from its own ``releases`` (module docstring): "resolved" with
+        the album text's own spelling of each name (source "release", or "<kind>_album"
+        when a catalog for artist lists overrode the configured catalog's one artist),
+        "ambiguous" ("one_artist", "lists_differ", "release_partial" when a release names
+        only one of the text's artists and no catalog for artist lists names them all, or
+        "release_differs" when a release credits other artists than the text: never left
+        to the songs' lists) or
+        "unresolved" (none of them lists its artists). ``tracks``: the album's songs in order
+        (title, length in ms), which MusicBrainz's album must have to override a one-artist
+        answer. ``Unavailable``
+        when a catalog that could settle it could not be asked."""
+        skips = skips if skips is not None else Skips()
+        counted: dict[tuple[str, ...], str] = {}
+        vetoed = differs = partial = False
+        for release in releases:
+            try:
+                names = await self._album_names(release, skips)
+            except CatalogError as exc:
+                skips.failed(MAIN, exc.reason, addon=False)
+                raise Unavailable(
+                    "the catalog could not be asked", failed=[f"{MAIN}: {exc.reason}"]
+                ) from None
+            if names is None:
+                continue
+            if _one_artist(artist, names):
+                vetoed = True
+                continue
+            if len(names) == 1 and one_of(artist, names[0]):
+                # Only one of the text's artists named (a catalog that gives the first
+                # artist alone beside its joined credit): as a one-artist answer, settled
+                # by a catalog for artist lists that names them all.
+                partial = True
+                continue
+            spelled = listed(artist, names)
+            if spelled is not None:
+                counted.setdefault(tuple(spelled), "release")
+            else:
+                differs = True
+        if differs:
+            return Resolution("ambiguous", source="release_differs")
+        if (vetoed or partial) and not counted:
+            lists, vetoes, failed = await self._albums_elsewhere(artist, title, tracks, skips)
+            if failed:  # (evidence not complete: asked again later)
+                raise Unavailable(
+                    "a catalog for artist lists could not be asked",
+                    failed=[f"{a.name}: {skips.reasons.get(a.name, '')}" for a in self.overriding
+                            if a.name in skips.reasons],
+                )  # fmt: skip
+            if not vetoes and len(lists) == 1:
+                names, source = next(iter(lists.items()))
+                return Resolution("resolved", names, source)
+            if not vetoed:
+                return Resolution("ambiguous", source="release_partial", vetoed_by=tuple(vetoes))
+            return Resolution("ambiguous", source="one_artist", vetoed_by=(MAIN, *vetoes))
+        if vetoed:
+            return Resolution("ambiguous", source="one_artist", vetoed_by=(MAIN,))
+        if len(counted) > 1:
+            return Resolution("ambiguous", source="lists_differ")
+        if counted:
+            names, source = next(iter(counted.items()))
+            return Resolution("resolved", names, source)
+        return Resolution("unresolved")
+
+    async def _album_names(self, release: CatalogRelease, skips: Skips) -> tuple[str, ...] | None:
+        """The album artists the catalog lists for a release, else its artist items'."""
+        if release.artists:
+            return _named(release.artists)
+        if release.artist_refs:
+            return await self._items(release.artist_refs, skips)
+        return None
+
+    async def _albums_elsewhere(
+        self, artist: str, title: str, tracks: Sequence[tuple[str, int]], skips: Skips
+    ) -> tuple[dict[tuple[str, ...], str], list[str], bool]:
+        """MusicBrainz's lists (``OVERRIDING``) for its albums of the album's title and text
+        (a search) that are this album: the same version of the title (a live album of the
+        same name is not) and the same songs in the same order - each of the same title as
+        a recording (its version kept: "(Live)" is another) and length. Returns the lists
+        that are exactly the text, by source; those that named one artist with the whole
+        text; whether it could not be asked."""
+        first = (credit_names(artist) or [artist])[0]
+        wanted = recording_key(title)
+        term = f"{core_title(title)} {first}".strip()
+        lists: dict[tuple[str, ...], str] = {}
+        vetoes: list[str] = []
+        failed = False
+        for asked in self.overriding:
+            if skips.skips(asked.name):
+                failed = True  # (skipped for the pass after failing: asked again later)
+                continue
+            try:
+                results = await asked.catalog.search(term, limit=10)
+            except CatalogError as exc:
+                skips.failed(asked.name, exc.reason, addon=False)
+                failed = True
+                continue
+            skips.answered(asked.name)
+            for album in results.albums:
+                names = _named(album.artists)
+                if names is None or recording_key(album.title) != wanted:
+                    continue
+                try:
+                    same = bool(tracks) and await self._same_songs(asked, album, tracks, skips)
+                except CatalogError:
+                    failed = True  # (its songs not had: no list or veto from this search)
+                    break
+                if not same:
+                    continue
+                if _one_artist(artist, names):
+                    if asked.name not in vetoes:
+                        vetoes.append(asked.name)
+                    continue
+                spelled = listed(artist, names)
+                if spelled is not None:
+                    lists.setdefault(tuple(spelled), f"{asked.prefix}album")
+        return lists, vetoes, failed
+
+    async def _same_songs(
+        self,
+        asked: Asked,
+        album: CatalogRelease,
+        songs: Sequence[tuple[str, int]],
+        skips: Skips,
+    ) -> bool:
+        """Whether another catalog's album has the album's songs: as many, in the same
+        order, each the same recording by its title (version kept) and length (its tracks
+        asked for when the search gave none)."""
+        tracks = album.tracks
+        if not tracks:
+            try:
+                tracks = (await asked.catalog.album(album.ref.id)).tracks
+            except CatalogError as exc:
+                if exc.kind == "not_found":
+                    return False
+                skips.failed(asked.name, exc.reason, addon=False)
+                raise
+        ordered = sorted(tracks, key=lambda t: (t.disc, t.number))
+        return len(ordered) == len(songs) and all(
+            recording_key(track.title) == recording_key(name)
+            and bool(track.duration_ms and length)
+            and close_duration(track.duration_ms, length, SAME_LENGTH_MS)
+            for track, (name, length) in zip(ordered, songs, strict=True)
+        )
 
 
 def _found(track: CatalogTrack) -> Found:

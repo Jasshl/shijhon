@@ -8,6 +8,7 @@ from shijhon.proxy.params import (
     is_form,
     media_type,
     parse_pairs,
+    rating,
     rewrite_pairs,
     unreadable,
 )
@@ -153,3 +154,20 @@ def test_what_gos_query_parser_refuses() -> None:
     form = b"application/x-www-form-urlencoded"
     assert media_type(form + b'; x="\xff"; x="\xfe"') == ("", False)
     assert media_type(form + b'; x="\xff"; x="\xff"') == (form.decode(), True)
+
+
+def test_a_rating_as_navidrome_takes_it() -> None:
+    def of(query: bytes) -> int | None:
+        return rating(RestCall.build("setRating", "GET", b"/rest/setRating", query, [], None))
+
+    assert [of(b"rating=" + v) for v in (b"0", b"00", b"-0", b"%2B3", b"05", b"5")] == [
+        0, 0, 0, 3, 5, 5,
+    ]  # fmt: skip
+    # Refused by Navidrome 0.65 (its own error): outside 0-5, no whole number, missing.
+    for query in (b"rating=6", b"rating=-1", b"rating=4.5", b"rating=+", b"rating=%203", b""):
+        assert of(query) is None, query
+    assert of(b"rating=2&rating=9") == 2  # (the first, as Navidrome reads it)
+    # Zeros before it are read past, and a number of any length is never converted.
+    assert of(b"rating=" + b"0" * 5000 + b"4") == 4
+    assert of(b"rating=" + b"9" * 5000) is None and of(b"rating=-" + b"1" * 5000) is None
+    assert of(b"rating=-" + b"0" * 5000) == 0

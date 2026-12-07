@@ -70,15 +70,11 @@ import anyio
 import anyio.lowlevel
 
 from shijhon.matching.albums import Album, Keys, Recordings, Song, keys, same_keys, same_name
-from shijhon.matching.grouping import (
-    album_artist,
-    album_key,
-    identity,
-    same_native_album,
-)
+from shijhon.matching.grouping import AlbumRule, album_artist, identity
 from shijhon.matching.normalize import fold
 from shijhon.music_imports.facts import first_track_artist
 from shijhon.music_imports.facts import year as tag_year
+from shijhon.navidrome.album_rule import unfollowed
 from shijhon.quality import LOSSLESS_FORMATS, Minimum, Quality
 
 NEW, COPY, LINKED, CATALOG_SONG = "new", "copy", "linked", "catalog_song"
@@ -287,7 +283,7 @@ class Decision:
     song: LibrarySong | None = None  # the library song linked to
     album: LibraryAlbum | None = None  # the library album a new song or copy joins
     tags_from: str = ""  # "album:<id>" or "item:<id>": whose album-level tags a copy takes
-    # Navidrome's album identity a copy is to have (``matching/grouping.album_key``).
+    # Navidrome's album identity a copy is to have (``matching/grouping.AlbumRule.key``).
     target_key: tuple[str, ...] = ()
     album_item: str = ""  # an incoming item of the album a song joins (no library album)
     of: str = ""  # duplicate: the better item in this selection
@@ -413,12 +409,12 @@ def _match(item: Incoming, album: LibraryAlbum) -> tuple[LibrarySong | None, boo
     return None, True
 
 
-def _groups(items: Iterable[Incoming]) -> list[list[Incoming]]:
-    """Incoming files by the album Navidrome would put them in; a file without an album
-    name stands alone."""
+def _groups(items: Iterable[Incoming], rule: AlbumRule) -> list[list[Incoming]]:
+    """Incoming files by the album Navidrome would put them in under the library's album
+    ``rule`` (a folder it names aside); a file without an album name stands alone."""
     groups: dict[tuple[str, ...], list[Incoming]] = {}
     for item in items:
-        key = album_key(item.tags, item.track_artist) if fold(item.album) else ("", item.id)
+        key = rule.key(item.tags, item.track_artist) if fold(item.album) else ("", item.id)
         groups.setdefault(key, []).append(item)
     return sorted(groups.values(), key=lambda g: (-len(g), min(i.id for i in g)))
 
@@ -429,7 +425,9 @@ class _Prepared:
     albums: dict[str, list[LibraryAlbum]]  # folded album name -> the library's albums
 
 
-def _prepare(incoming: Sequence[Incoming], library: Sequence[LibrarySong]) -> _Prepared:
+def _prepare(
+    incoming: Sequence[Incoming], library: Sequence[LibrarySong], rule: AlbumRule
+) -> _Prepared:
     """The comparisons' costly groundwork, done once and off the event loop: every song's
     recording keys, the incoming albums, the library's albums by name and their indexes."""
     for item in incoming:
@@ -443,7 +441,7 @@ def _prepare(incoming: Sequence[Incoming], library: Sequence[LibrarySong]) -> _P
         album = LibraryAlbum(album_id, tuple(songs))
         _ = album.index, album.year
         albums.setdefault(fold(album.name), []).append(album)
-    return _Prepared(_groups(incoming), albums)
+    return _Prepared(_groups(incoming, rule), albums)
 
 
 def _shares(items: Sequence[Incoming], index: Recordings) -> bool:
@@ -500,8 +498,11 @@ async def classify(
     album_tags: AlbumTags | None = None,
     minimum: Minimum | None = None,
     catalog: CatalogLookup | None = None,
+    rule: AlbumRule,
 ) -> dict[str, Decision]:
-    """``incoming`` item ID -> its decision. ``library``: present songs of albums named
+    """``incoming`` item ID -> its decision. ``rule``: the library's album rule
+    (``navidrome/album_rule.py``); under one Shijhon cannot follow, no file joins an album
+    whose tags it lacks. ``library``: present songs of albums named
     like the incoming ones (more do no harm). ``imported``: content digest -> the present
     song of an earlier import with exactly those bytes. ``minimum``: the importing
     person's minimum quality (None: no gate); ``catalog``: where a low-quality album's
@@ -511,7 +512,7 @@ async def classify(
     groundwork runs in a worker thread, and the rest gives the event loop a turn every
     ``STEP`` songs."""
     imported = imported or {}
-    prepared = await anyio.to_thread.run_sync(_prepare, list(incoming), list(library))
+    prepared = await anyio.to_thread.run_sync(_prepare, list(incoming), list(library), rule)
     decisions: dict[str, Decision] = {}
     tags_cache: dict[str, Tags | None] = {}
     compared = 0
@@ -603,22 +604,22 @@ async def classify(
                         ),
                     )
                 elif close:
-                    decisions[item.id] = await _unsure(item, target, target.name, tags_of)
+                    decisions[item.id] = await _unsure(item, target, target.name, tags_of, rule)
                 else:
-                    decisions[item.id] = await _joining(item, target, tags_of)
+                    decisions[item.id] = await _joining(item, target, tags_of, rule)
             elif item.id in primary:
                 decisions[item.id] = Decision(NEW)
             else:
-                decisions[item.id] = _joining_incoming(item, first)
+                decisions[item.id] = _joining_incoming(item, first, rule)
         # "Not the same song": never linked, but published like any new song - into the
         # album of its name, as a copy when its own tags would make a second one.
         for item in distinct:
             if target is not None:
-                decisions[item.id] = await _joining(item, target, tags_of)
+                decisions[item.id] = await _joining(item, target, tags_of, rule)
             elif item.id in primary:
                 decisions[item.id] = Decision(NEW, reason=_DISTINCT)
             else:
-                decisions[item.id] = _joining_incoming(item, first)
+                decisions[item.id] = _joining_incoming(item, first, rule)
         # One library song for two incoming files (two different tracks the library
         # has once): only one whose position agrees keeps the match.
         for claims in claimed.values():
@@ -629,7 +630,9 @@ async def classify(
             keep = [c for c in claims if _positions_agree(c.song, decision.song.song)]
             for item in claims:
                 if len(keep) != 1 or item is not keep[0]:
-                    decisions[item.id] = await _unsure(item, target, decision.song.album, tags_of)
+                    decisions[item.id] = await _unsure(
+                        item, target, decision.song.album, tags_of, rule
+                    )
         if minimum is not None:
             await _gate(items, decisions, minimum, catalog)
     return decisions
@@ -643,6 +646,7 @@ async def _unsure(
     album: LibraryAlbum,
     name: str,
     tags_of: Callable[[LibraryAlbum], Awaitable[Tags | None]],
+    rule: AlbumRule,
 ) -> Decision:
     """Close to a song of the library's album but not clearly the same: published and
     flagged, into that album like any new song (as a copy when its own tags would make a
@@ -651,7 +655,7 @@ async def _unsure(
         f'Possibly already in the library: it is close to a song of "{name}", but Shijhon'
         " cannot tell for sure."
     )
-    joined = await _joining(item, album, tags_of)
+    joined = await _joining(item, album, tags_of, rule)
     if joined.outcome == NEW:
         return Decision(UNSURE, album=album, reason=unsure)
     if joined.outcome == COPY:
@@ -761,15 +765,21 @@ async def _gate(
 
 
 async def _joining(
-    item: Incoming, album: LibraryAlbum, tags_of: Callable[[LibraryAlbum], Awaitable[Tags | None]]
+    item: Incoming,
+    album: LibraryAlbum,
+    tags_of: Callable[[LibraryAlbum], Awaitable[Tags | None]],
+    rule: AlbumRule,
 ) -> Decision:
     """A song the library's album lacks: published as it is when Navidrome puts it into
-    that album anyway, else as a copy with the album's tags, else held."""
+    that album anyway, else as a copy with the album's tags, else held - also under an
+    album rule Shijhon cannot follow."""
+    if unfollowed(rule):
+        return _unfollowed(album.name, album=album)
     tags = await tags_of(album)
     joined = f'Adds a song to the library\'s album "{album.name}".'
     said = _DISTINCT + " " if item.distinct else ""
     if tags is not None:
-        if same_native_album(item.tags, tags, a_artist=item.track_artist, b_artist=album.artist):
+        if rule.key(item.tags, item.track_artist) == rule.key(tags, album.artist):
             return Decision(NEW, album=album, reason=said + joined)
     elif (
         identity(item.facts.get("album")) == identity(album.name)
@@ -785,7 +795,7 @@ async def _joining(
             COPY,
             album=album,
             tags_from="album:" + album.album_id,
-            target_key=album_key(tags, album.artist),
+            target_key=rule.key(tags, album.artist),
             reason=(
                 f'{said}Added to the library\'s album "{album.name}" as a copy carrying that '
                 "album's details. Your file stays unchanged."
@@ -801,20 +811,35 @@ async def _joining(
     )
 
 
-def _joining_incoming(item: Incoming, primary: Incoming) -> Decision:
+def _unfollowed(name: str, *, album: LibraryAlbum | None = None, album_item: str = "") -> Decision:
+    """Held: under an album rule Shijhon cannot follow, it cannot make a file join an
+    album whose tags the file lacks."""
+    return Decision(
+        HELD,
+        album=album,
+        album_item=album_item,
+        reason=(
+            f"Not added: Navidrome groups this library's albums in a way Shijhon cannot "
+            f'follow, so it cannot add this file to the album "{name}".'
+        ),
+    )
+
+
+def _joining_incoming(item: Incoming, primary: Incoming, rule: AlbumRule) -> Decision:
     """A song of a second copy of an album in this selection: joins the first copy's
     album the same way."""
     said = _DISTINCT + " " if item.distinct else ""
-    if same_native_album(
-        item.tags, primary.tags, a_artist=item.track_artist, b_artist=primary.track_artist
-    ) or not primary.facts.get("album_tags"):
+    same = rule.key(item.tags, item.track_artist) == rule.key(primary.tags, primary.track_artist)
+    if same or not primary.facts.get("album_tags"):
         return Decision(NEW, album_item=primary.id, reason=said.strip())
+    if unfollowed(rule):
+        return _unfollowed(primary.album, album_item=primary.id)
     if item.taggable:
         return Decision(
             COPY,
             album_item=primary.id,
             tags_from="item:" + primary.id,
-            target_key=album_key(primary.tags, primary.track_artist),
+            target_key=rule.key(primary.tags, primary.track_artist),
             reason=(
                 f'{said}Added to the album "{primary.album}" of this import as a copy carrying '
                 "that album's details. Your file stays unchanged."

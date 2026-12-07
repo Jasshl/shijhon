@@ -141,7 +141,8 @@ async def test_forced_split_is_rolled_back(
     navidrome.scan(targets=[album.relative_folder])
     [album_id] = album_id_of(navidrome, album.title)
     async with engine_for(navidrome, tmp_path) as parts:
-        parts.engine.tag_hook = lambda comments: comments.__setitem__("releasedate", ["1901"])
+        # (Another album version: a split under either default album rule.)
+        parts.engine.tag_hook = lambda comments: comments.__setitem__("albumversion", ["Split"])
         owned = await parts.engine.owned_album(album_id)
         release = catalog_release("d-split", album.title, album.artist, 4)
         with pytest.raises(MaterializeError, match="split"):

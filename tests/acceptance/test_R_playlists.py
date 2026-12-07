@@ -41,7 +41,7 @@ from shijhon.playlists.model import (
 from shijhon.playlists.service import Playlists, release_fingerprint
 from tests.conftest import NavidromeFactory
 from tests.harness.agents import consent_page
-from tests.harness.dashboard import PATH, Browser, forms
+from tests.harness.dashboard import FREE_SOURCES, LASTFM_SOURCES, PATH, Browser, forms
 from tests.harness.delivery import DeliveryWorld, delivery_world
 from tests.harness.library import Album, write_album
 from tests.harness.library import Track as OwnedTrack
@@ -140,6 +140,7 @@ def admin(world: DeliveryWorld) -> Iterator[Browser]:
                 "history_user": "invented-history",
                 "history_key": HISTORY_KEY,
                 "history_source": "manual",
+                **LASTFM_SOURCES,
             },
             "playlists/connection",
         )
@@ -688,6 +689,7 @@ def test_recreated_username_cannot_read_previous_owner_history(
                 "history_user": "new-helper-history",
                 "history_key": HISTORY_KEY,
                 "history_source": "manual",
+                **LASTFM_SOURCES,
             },
             "playlists/connection",
         )
@@ -850,7 +852,9 @@ def test_native_history_key_connection(navidrome_factory: NavidromeFactory, tmp_
             assert 'value="navidrome" selected' in page.text
             assert 'name="password"' not in page.text
             response = browser.submit(
-                "playlists", {"history_user": "invented-history"}, "playlists/connection"
+                "playlists",
+                {"history_user": "invented-history", **LASTFM_SOURCES},
+                "playlists/connection",
             )
             assert response.status_code == 303, response.text
             owner = w.server.call(listener)
@@ -902,8 +906,8 @@ def test_native_history_key_connection(navidrome_factory: NavidromeFactory, tmp_
                 answer = browser.submit("playlists", changes, "playlists/connection")
                 assert answer.status_code == 303, answer.text
 
-            # A blank username turns history off; Navidrome's key stays, for radio.
-            save({"history_user": ""})
+            # Another history source and a blank username; Navidrome's key stays.
+            save({"history_user": "", **FREE_SOURCES})
             assert history() == ("navidrome", "", HISTORY_KEY)
             # A switch to an API key, with the username blank and no key entered, carries
             # Navidrome's key over to neither source: no key is kept.
@@ -911,7 +915,9 @@ def test_native_history_key_connection(navidrome_factory: NavidromeFactory, tmp_
             assert history() == ("manual", "", "")
             save({"history_source": "navidrome", "history_user": "invented-history"})
             assert history() == ("navidrome", "invented-history", HISTORY_KEY)
-            save({"history_source": "manual", "history_user": "", "history_key": ""})
+            save(
+                {"history_source": "manual", "history_user": "", "history_key": "", **FREE_SOURCES}
+            )
             assert history() == ("manual", "", "")
             save({"history_source": "navidrome", "history_user": "invented-history"})
             assert all(
@@ -949,7 +955,7 @@ def test_native_history_key_connection(navidrome_factory: NavidromeFactory, tmp_
             assert kept.history_key.get_secret_value() == HISTORY_KEY
             # Turning history off keeps the key saved from Navidrome; a switch to an API key
             # with none entered keeps none, also while Navidrome can't give its key.
-            save({"history_user": ""})
+            save({"history_user": "", **FREE_SOURCES})
             assert history() == ("navidrome", "", HISTORY_KEY)
             save({"history_source": "manual"})
             assert history() == ("manual", "", "")
@@ -1615,6 +1621,7 @@ def test_publication_uses_existing_plan_or_falls_back_after_owned_files_vanish(
                     {
                         "history_user": "invented-history",
                         "history_source": "manual",
+                        **LASTFM_SOURCES,
                         "history_key": HISTORY_KEY,
                     },
                     "playlists/connection",

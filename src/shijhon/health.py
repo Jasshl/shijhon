@@ -33,6 +33,9 @@ BODY_LIMIT = 64 * 1024  # a health answer is far smaller: a longer body is someo
 
 LINE_WIDTH = 88  # the report's lines are wrapped at this width
 REQUIRED = ("navidrome", "library")  # apps can use the library when these are ok
+# ... and states that make the answer "not ready" although apps still reach the library,
+# so that deploy gates and monitors catch them: a Navidrome older than Shijhon needs.
+BLOCKING = {"version": frozenset({"older"})}
 
 
 @dataclass(frozen=True)
@@ -46,7 +49,9 @@ class State:
 NAMES = {
     "navidrome": "Navidrome",
     "library": "Library",
+    "version": "Navidrome version",
     "writes": "Catalog additions",
+    "grouping": "Album grouping",
     "catalog": "Catalog",
     "audio": "Add-on audio",
 }
@@ -181,6 +186,84 @@ STATES: dict[str, dict[str, State]] = {
             " It is asked again.",
         ),
     },
+    "version": {
+        "tested": State("Tested", "ok", "Navidrome runs the version Shijhon is tested with."),
+        "newer": State(
+            "Newer",
+            "ok",
+            "Navidrome is newer than the version Shijhon is tested with.",
+        ),
+        "older": State(
+            "Too old",
+            "problem",
+            "Navidrome is older than the version Shijhon needs, so Shijhon cannot check"
+            " apps' sign-ins: what it adds for apps, such as catalog results and songs,"
+            " fails.",
+            "Update Navidrome to the version Shijhon is tested with (Upgrades in the"
+            " deployment guide).",
+        ),
+        "not told": State("Not told", "ok", "Navidrome did not say its version."),
+        "unreachable": State(
+            "Not known",
+            "wait",
+            "Not known while Navidrome does not answer Shijhon's service account.",
+        ),
+        "unchecked": State(
+            "Not known yet",
+            "wait",
+            "The check did not finish in time; it is asked again.",
+        ),
+    },
+    "grouping": {
+        "following": State(
+            "Followed",
+            "ok",
+            "Shijhon follows the album grouping Navidrome uses for the library.",
+        ),
+        "by folder": State(
+            "By folder",
+            "ok",
+            "The library groups albums by folder. Catalog songs are kept in a folder of"
+            " their own, so Shijhon adds catalog albums but does not complete albums you"
+            " own part of.",
+        ),
+        "not followable": State(
+            "Not followed",
+            "ok",
+            "The library's album grouping in Navidrome uses details catalog songs do not"
+            " carry, so Shijhon adds catalog albums but does not complete albums you own"
+            " part of.",
+        ),
+        "changed": State(
+            "Changed",
+            "problem",
+            "The library's album grouping in Navidrome changed after Shijhon noted it."
+            " Navidrome gives regrouped albums new IDs, which no longer match Shijhon's"
+            " records, so nothing is added to the library.",
+            "Set the library's Album grouping in Navidrome back, or keep the new grouping"
+            " here on Diagnostics once Navidrome has scanned the library again.",
+        ),
+        "not shown": State(
+            "Not known",
+            "problem",
+            "The library has no album grouping of its own in Navidrome, and Navidrome does"
+            " not show its configuration (its DevUIShowConfig is off), so Shijhon cannot tell"
+            " how albums are grouped and adds nothing to the library.",
+            "Turn Navidrome's DevUIShowConfig on, or give the library in Navidrome's library"
+            " settings the Album grouping it uses now (PID.Album in Navidrome's"
+            " configuration).",
+        ),
+        "unreachable": State(
+            "Not known",
+            "wait",
+            "Not known while Navidrome does not answer Shijhon's service account.",
+        ),
+        "unchecked": State(
+            "Not known yet",
+            "wait",
+            "The library's album grouping was not read within the check's time. It is asked again.",
+        ),
+    },
     "catalog": {
         "on": State("On", "ok", "The catalog answers."),
         "unchecked": State(
@@ -255,6 +338,7 @@ class Result:
     key: str
     state: str
     detail: str = ""  # the server's own words beside the reason (Diagnostics only)
+    value: str = ""  # what the state is about, as found with it (Diagnostics' forms only)
 
     @property
     def name(self) -> str:
@@ -281,10 +365,16 @@ class Report:
     results: tuple[Result, ...]
 
     @property
-    def ready(self) -> bool:
+    def usable(self) -> bool:
         """Whether apps can use the library."""
         found = {result.key: result for result in self.results}
         return all(key in found and found[key].ok for key in REQUIRED)
+
+    @property
+    def ready(self) -> bool:
+        """Whether apps can use the library and nothing ``BLOCKING`` stands in the way."""
+        blocked = any(r.state in BLOCKING.get(r.key, ()) for r in self.results)
+        return self.usable and not blocked
 
     def get(self, key: str) -> Result | None:
         return next((result for result in self.results if result.key == key), None)
@@ -301,7 +391,8 @@ class Report:
     def unknown(cls, *, optional: bool = True) -> Report:
         """The report when the check could not finish (it failed, or ran out of time):
         every result not known yet - a recognized "not ready" answer."""
-        keys = ("navidrome", "library", "writes") + (("catalog", "audio") if optional else ())
+        keys: tuple[str, ...] = ("navidrome", "library", "version", "writes", "grouping")
+        keys += ("catalog", "audio") if optional else ()
         return cls(tuple(Result(key, "unchecked") for key in keys))
 
     @classmethod
@@ -316,11 +407,12 @@ class Report:
     def lines(self) -> list[str]:
         """The report in words, for a terminal or a bug report: the verdict, then each
         result with its reason and the next step, wrapped at ``LINE_WIDTH``."""
-        verdict = (
-            "Ready: apps can use the library."
-            if self.ready
-            else "Not ready: apps cannot use the library yet."
-        )
+        if self.ready:
+            verdict = "Ready: apps can use the library."
+        elif self.usable:
+            verdict = "Not ready: apps can use the library, but a problem below needs fixing."
+        else:
+            verdict = "Not ready: apps cannot use the library yet."
         width = max((len(result.name) for result in self.results), default=0) + 2
         lines = [verdict, ""]
         for result in self.results:

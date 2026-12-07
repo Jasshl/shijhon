@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% set title = "Albums with a joined artist name" %}
+{% block main %}
+<div class="page-head">
+  <div class="page-title">
+    <h1>Albums with a joined artist name</h1>
+    <p class="page-summary">These albums name several artists in one text, and no catalog confirmed them as separate artists. Confirm an album to list it under each name below, as Shijhon does when a catalog confirms them.</p>
+  </div>
+  <p><a href="{{ prefix }}/catalog">Back to Catalog</a></p>
+</div>
+{% if flash and flash.words %}
+<div class="notice notice-{{ flash.tone }}" role="{{ 'alert' if flash.tone == 'error' else 'status' }}"><p>{{ flash.words }}</p></div>
+{% endif %}
+{% for job, words, tone in results %}
+<div class="notice notice-{{ tone }}" role="status"><p>{{ words }}</p></div>
+{% endfor %}
+{% if not enabled %}
+<div class="empty">
+  <p class="empty-title">Artist lists are off</p>
+  <p>Turn on “Each artist of a joined credit” on the Catalog page first.</p>
+</div>
+{% elif albums %}
+<section class="group" aria-labelledby="joined-title">
+  <div class="group-head">
+    <h2 id="joined-title">Albums</h2>
+    <p class="group-meta">{{ "{:,}".format(total) }} album{{ "s" if total != 1 }}{% if pages > 1 %}, page {{ page }} of {{ pages }}{% endif %}</p>
+    <p class="group-help">A band whose name joins words with “&amp;” or “and” is split too, so confirm only the albums whose names are really separate artists. The album keeps its title, its songs and the artist text it shows. Turning off “Each artist of a joined credit” takes a confirmed list back.</p>
+  </div>
+  <div class="table-wrap">
+  <table class="table table-stack joined-table">
+    <thead><tr><th scope="col">Album</th><th scope="col">Listed under</th><th scope="col"><span class="visually-hidden">Confirm</span></th></tr></thead>
+    <tbody>
+{% for album in albums %}
+      <tr>
+        <th scope="row">{{ album.title }}<span class="cell-sub">{{ album.artist }}</span></th>
+        <td data-label="Listed under"><ul class="joined-names">{% for name in album.names %}<li>{{ name }}</li>{% endfor %}</ul></td>
+        <td class="cell-action">
+{% if album.writing %}
+          <span class="form-status">Being listed…</span>
+{% else %}
+          <form method="post" action="{{ prefix }}/catalog/joined-artists/confirm">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="album" value="{{ album.id }}">
+            <input type="hidden" name="artist" value="{{ album.artist }}">
+            <input type="hidden" name="title" value="{{ album.title }}">
+            <input type="hidden" name="page" value="{{ page }}">
+            <button class="btn-small">Confirm<span class="visually-hidden"> {{ album.title }}</span></button>
+          </form>
+{% endif %}
+        </td>
+      </tr>
+{% endfor %}
+    </tbody>
+  </table>
+  </div>
+{% if pages > 1 %}
+  <nav class="collection-pagination" aria-label="Pages of albums">{% if previous %}<a href="{{ previous }}">← Previous</a>{% endif %}<span>Page {{ page }} of {{ pages }}</span>{% if following %}<a href="{{ following }}">Next →</a>{% endif %}</nav>
+{% endif %}
+</section>
+{% else %}
+<div class="empty">
+  <p class="empty-title">No albums to confirm</p>
+  <p>Albums appear here when artist lists find a joined name that no catalog confirms as separate artists.</p>
+</div>
+{% endif %}
+{% endblock %}

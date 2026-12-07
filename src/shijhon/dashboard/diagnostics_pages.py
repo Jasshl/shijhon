@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import ipaddress
@@ -12,7 +13,7 @@ from typing import Any
 import anyio
 import httpx
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import RedirectResponse, Response
 
 from shijhon import __version__
 from shijhon.backups.control import read_last
@@ -22,7 +23,7 @@ from shijhon.config import LOOPBACK_HOSTS
 from shijhon.dashboard import status
 from shijhon.dashboard.addon_pages import AddonPages
 from shijhon.dashboard.auth import Session
-from shijhon.dashboard.core import PATH, _secure
+from shijhon.dashboard.core import HEADERS, PATH, _secure, printable
 from shijhon.dashboard.fields import format_number
 from shijhon.dashboard.report import bug_report
 from shijhon.dashboard.saved import effective
@@ -206,6 +207,7 @@ def _readiness_view(report: Report | None) -> dict[str, dict[str, str]]:
             "reason": result.known.reason,
             "step": result.known.step,
             "detail": result.detail,
+            "value": result.value,
         }
         for result in report.results
     }
@@ -256,6 +258,20 @@ class DiagnosticsPages(AddonPages, SettingsPages):
         else:
             audio = "not checked"
         return Result("catalog", catalog_state), Result("audio", audio)
+
+    async def grouping_keep(self, request: Request, session: Session) -> Response:
+        """Keep the library's new album grouping (Navidrome regrouped the library):
+        Shijhon notes it, and music is added again."""
+        grouping = self.services.grouping if self.services is not None else None
+        if grouping is not None:
+            shown = str(request.state.form.get("rule", ""))
+            # (Navidrome does not answer, or the grouping is another than the one shown by
+            # now: nothing noted, and Diagnostics shows it as it is.)
+            with contextlib.suppress(ValueError):
+                await grouping.accept(printable(session.username), shown)
+            if self.host.readiness is not None:
+                await self.host.readiness.check(fresh=True)
+        return RedirectResponse(f"{self.path}/diagnostics", status_code=303, headers=HEADERS)
 
     async def diagnostics_page(self, request: Request, session: Session) -> Response:
         assert self.store is not None and self.saved is not None

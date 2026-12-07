@@ -53,7 +53,8 @@ class CatalogIds:
         self.catalog = catalog
         self.library_artists = library_artists
         self.server = server  # Navidrome's envelope fields
-        # A release matched to an owned album shown complete: that album's ID.
+        # A release matched to an owned album shown complete, or one an owned album has
+        # every song of: that album's ID.
         self.owner: Callable[[str], Awaitable[str | None]] | None = None
 
     async def handle(self, call: RestCall, ctx: RequestContext) -> HandlerResult:

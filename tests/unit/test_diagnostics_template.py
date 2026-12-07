@@ -205,6 +205,7 @@ def ready(**states: str) -> dict[str, dict[str, str]]:
         ({"library": "not visible"}, "Library not visible", "or the account cannot see it"),
         ({"library": "no access"}, "Library no access", "cannot read the configured library"),
         ({"library": "preparing"}, "Preparing the library", "for the first time"),
+        ({"version": "older"}, "Navidrome too old", "older than the version Shijhon needs"),
     ],
 )
 def test_the_navidrome_tile_says_the_real_decision(render, states, words, detail) -> None:
@@ -234,6 +235,22 @@ def test_the_navidrome_section_says_why_additions_are_paused_and_what_to_do(rend
     assert "Allowed: Navidrome&#39;s configuration says it keeps missing files" in allowed
     declared = render(readiness=ready(writes="allowed as declared"))
     assert "declares that it keeps missing files" in declared
+
+
+def test_keep_the_new_grouping_submits_the_rule_the_page_shows(render) -> None:
+    """The rule shown and the one the form keeps come from the same result."""
+    from shijhon.dashboard.diagnostics_pages import _readiness_view
+    from shijhon.health import Report, Result
+
+    changed = Result("grouping", "changed", 'Noted "folder", now "album,albumartistid".',
+                     "album,albumartistid")  # fmt: skip
+    view = _readiness_view(
+        Report((Result("navidrome", "answering"), Result("library", "ready"), changed))
+    )
+    html = render(readiness=view)
+    section = html[html.index('id="navidrome-title"') : html.index('id="addons-title"')]
+    assert "now &#34;album,albumartistid&#34;." in section
+    assert '<input type="hidden" name="rule" value="album,albumartistid">' in section
 
 
 @pytest.mark.parametrize(

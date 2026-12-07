@@ -4,8 +4,9 @@ A file whose one artist text names several artists gets the multi-valued artists
 when the catalogs' names are exactly its text: each person becomes an artist, the song and
 its album keep their IDs (an album without an album artist tag gets the one Navidrome
 showed; a compilation keeps "Various Artists"), an album whose songs all get one list is
-listed under each person - all its files or none. Turned off, the files go back to their
-tags, unless they changed since. Files that cannot take a list are left as they are.
+listed under each person (a file that fails waits for a later pass, the others keep their
+lists). Turned off, the files go back to their tags, unless they changed since. Files that
+cannot take a list are left as they are.
 """
 
 from __future__ import annotations
@@ -33,13 +34,14 @@ from shijhon.music_imports import tagmap
 from shijhon.navidrome.client import NavidromeService
 from shijhon.navidrome.scans import ScanCoordinator
 from shijhon.store import Store
+from tests.harness.artist_lists import NoReleases
 from tests.harness.library import Album, Track, write_album
 from tests.harness.navidrome import ADMIN_PASSWORD, ADMIN_USER, NavidromeInstance
 
 pytestmark = pytest.mark.anyio
 
 
-class Listing:
+class Listing(NoReleases):
     """The catalogs, as far as these tests need them: the names each joined text has."""
 
     def __init__(self, lists: Mapping[str, Sequence[str]]) -> None:
@@ -260,22 +262,26 @@ async def test_an_album_is_listed_under_each_person_only_with_all_its_files(
     assert after["1-02 Split Two.flac"]["albumId"] == before["1-02 Split Two.flac"]["albumId"]
 
 
-async def test_a_write_that_fails_in_an_album_takes_back_the_album_s_others(
-    navidrome: NavidromeInstance, tmp_path: Path
+async def test_a_write_that_fails_in_an_album_leaves_the_others_and_waits(
+    navidrome_factory: Any, tmp_path: Path
 ) -> None:
+    """A file whose write fails leaves the album's others with their lists (its album never
+    splits: the album artist text stays); the next pass finishes it."""
+    navidrome: NavidromeInstance = navidrome_factory()  # (its own: the second write is its)
     album = Album(
         "Vey Holm & Wyn Ash",
-        "All Or None",
-        (Track("None One", 1), Track("None Two", 2)),
+        "Each Its Own",
+        (Track("Own One", 1), Track("Own Two", 2)),
         write_album_artist=False,
-        folder="albums/none",
+        folder="albums/own",
     )
     paths = write_album(navidrome.music, album)
     navidrome.scan(full=True)
     sums = {p.name: file_digest(p) for p in paths}
     tags = {p.name: raw_tags(p) for p in paths}
-    before = songs(navidrome, "albums/none")
-    async with world_for(navidrome, tmp_path, {"Vey Holm & Wyn Ash": ["Vey Holm", "Wyn Ash"]}) as w:
+    before = songs(navidrome, "albums/own")
+    names = ["Vey Holm", "Wyn Ash"]
+    async with world_for(navidrome, tmp_path, {"Vey Holm & Wyn Ash": names}) as w:
         writes = 0
 
         async def second_fails(step: str) -> None:
@@ -287,22 +293,39 @@ async def test_a_write_that_fails_in_an_album_takes_back_the_album_s_others(
 
         w.files.step = second_fails
         summary = await w.lists.once()
+        w.files.step = None
         rows = await w.store.fetchall(
-            "SELECT state, reason FROM artist_lists WHERE path LIKE 'albums/none/%'"
+            "SELECT path, state, reason FROM artist_lists WHERE path LIKE 'albums/own/%'"
         )
-    assert summary.albums == 0 and summary.written["link"] == 0
+        halfway = songs(navidrome, "albums/own")
+        # (Which file is written second follows the songs' order: the one that failed.)
+        [failed] = [p for p in paths for r in rows if r["state"] == "failed" and
+                    r["path"].endswith(p.name)]  # fmt: skip
+        [given] = [p for p in paths if p != failed]
+        assert file_digest(failed) == sums[failed.name]  # (never replaced)
+        await w.store.execute("UPDATE artist_lists SET retry_at = 0")
+        await w.store.execute("UPDATE album_artist_lists SET retry_at = 0")
+        await w.lists.once()
+        after = songs(navidrome, "albums/own")
+        w.lists.enabled = False
+        await w.lists.once()
+    assert summary.albums == 0 and summary.written["link"] == 1
     assert sorted((r["state"], r["reason"]) for r in rows) == [
-        ("failed", "album"),
         ("failed", "not_confirmed"),
+        ("written", ""),
     ]
-    after = songs(navidrome, "albums/none")
+    assert people(halfway[given.name]) == names
+    assert people(halfway[failed.name]) == ["Vey Holm & Wyn Ash"]
+    assert len({s["albumId"] for s in halfway.values()}) == 1
     for path in paths:
-        assert raw_tags(path) == tags[path.name]  # (its tags as they were)
-        assert people(after[path.name]) == ["Vey Holm & Wyn Ash"]
-        assert after[path.name]["id"] == before[path.name]["id"]
-        assert after[path.name]["albumId"] == before[path.name]["albumId"]
-    assert file_digest(paths[1]) == sums[paths[1].name]  # never replaced
-    assert leftovers(paths[0].parent) == []
+        song = after[path.name]
+        assert people(song) == names and people(song, "albumartist") == names, path.name
+        assert (song["id"], song["albumId"]) == (
+            before[path.name]["id"],
+            before[path.name]["albumId"],
+        )
+        assert raw_tags(path) == tags[path.name]  # (turned off: as they were)
+        assert leftovers(path.parent) == []
 
 
 async def test_turned_off_the_files_go_back_unless_they_changed(

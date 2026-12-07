@@ -56,8 +56,8 @@ def report(**changes: object) -> str:
     )  # fmt: skip
     given: dict = dict(
         version="1.2.3",
-        navidrome_version="0.64.2",
-        tested_with="0.64.2",
+        navidrome_version="0.65.0",
+        tested_with="0.65.0",
         schema=47,
         bundled=47,
         started=NOW - 3 * 3600,
@@ -84,7 +84,7 @@ def test_the_report_holds_what_a_bug_report_needs(monkeypatch: pytest.MonkeyPatc
     assert lines[0] == "Shijhon diagnostics report"
     for expected in (
         "Shijhon: 1.2.3",
-        "Navidrome: 0.64.2",
+        "Navidrome: 0.65.0",
         "Database schema: 47",
         "Installed as: Docker image",
         "Running for: 3 hours",
@@ -119,7 +119,7 @@ def test_the_versions_and_installation_when_they_differ_or_are_unknown(
 ) -> None:
     monkeypatch.delenv(INSTALL_VARIABLE, raising=False)
     text = report(navidrome_version="0.70.0", schema=46, readiness=None, errors=[])
-    assert "Navidrome: 0.70.0 (Shijhon is tested with 0.64.2)" in text
+    assert "Navidrome: 0.70.0 (Shijhon is tested with 0.65.0)" in text
     assert "Database schema: 46 (this Shijhon expects 47)" in text
     assert "Installed as: not known" in text
     assert "Readiness: not known yet" in text

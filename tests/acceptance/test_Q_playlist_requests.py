@@ -48,7 +48,13 @@ def world(
         browser = Browser(w.server.base_url)
         assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
         for fields in (
-            {"password": ADMIN_PASSWORD, "history_user": "", "backend": "none"},
+            # (No tags either: this world is about the curation's own notes.)
+            {
+                "password": ADMIN_PASSWORD,
+                "history_user": "",
+                "backend": "none",
+                "tags_source": "none",
+            },
             {"backend": "api", "endpoint": "https://model.invalid/v1", "model": "synthetic"},
         ):
             response = browser.submit("playlists", fields, "playlists/connection")
@@ -164,8 +170,8 @@ def test_chosen_reference_is_sent_and_the_result_page_shows_the_curation(
     assert '<span class="tag tag-meets">Fits</span>' in page.text
     assert '<span class="tag tag-partly">Partly fits</span>' in page.text
     assert page.text.count('<span class="tag">Your files</span>') == 2
-    # No sound analysis or Last.fm here: nothing about them is shown.
-    assert "sound facts" not in text and "Last.fm tags" not in text
+    # No sound analysis or tags here: nothing about them is shown.
+    assert "sound facts" not in text and "have tags" not in text
     assert "energy-bar" not in page.text
 
     # Unchecking the box sends only its hidden "false".

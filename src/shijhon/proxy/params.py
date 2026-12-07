@@ -15,7 +15,7 @@ from urllib.parse import quote_plus, unquote_to_bytes
 
 FORM_TYPE = "application/x-www-form-urlencoded"
 FORM_METHODS = ("POST", "PUT", "PATCH")
-# The longest body Navidrome 0.64.2 reads (its form middleware's limit): it answers a longer
+# The longest body Navidrome 0.65.0 reads (its form middleware's limit): it answers a longer
 # form with an error whatever the Subsonic method, before it looks at any parameter.
 BODY_LIMIT = 10 << 20
 # RFC 2045's "tspecials", and what else ends a token of a media type (Go's ``mime``).
@@ -118,7 +118,7 @@ def is_form(http_method: str, headers: list[tuple[bytes, bytes]]) -> bool:
     return body_kind(http_method, headers) == "form"
 
 
-# The most parameters Navidrome 0.64.2 reads from a form or a query (Go's limit on
+# The most parameters Navidrome 0.65.0 reads from a form or a query (Go's limit on
 # ``url.ParseQuery``): with more it answers an error before it looks at any of them.
 MAX_PARAMS = 10_000
 _WINDOW = 32 * 1024  # bytes of a value decoded at a time
@@ -282,7 +282,7 @@ class RestCall:
         return rewritten
 
 
-# The methods whose musicFolderId Navidrome 0.64.2 reads (selectedMusicFolderIds: its
+# The methods whose musicFolderId Navidrome 0.65.0 reads (selectedMusicFolderIds: its
 # album lists, shuffle, genre songs, favorites, artist indexes and searches) - as base-10
 # numbers, leaving out a value that is none - and an inaccessible one is an error. Every
 # other method ignores it (audio, songs, album, artist and folder pages, covers...).
@@ -321,6 +321,26 @@ def folders_read(call: RestCall) -> list[str]:
         if -(2**63) <= parsed < 2**63:
             found.append(str(parsed))
     return list(dict.fromkeys(found))
+
+
+_WHOLE = re.compile(r"[+-]?[0-9]+")
+MAX_RATING = 5
+
+
+def rating(call: RestCall) -> int | None:
+    """``setRating``'s rating as Navidrome takes it: a whole number from 0 (a rating taken
+    back) to 5, read as Go's ``ParseInt`` reads it ("+3", "03", "-0"). None: one it refuses
+    (missing, no number, outside 0-5), which it answers with its own error."""
+    value = call.get("rating") or ""
+    if not _WHOLE.fullmatch(value):
+        return None
+    digits = value.lstrip("+-").lstrip("0") or "0"
+    if len(digits) > 1:  # (more is outside 0-5 whatever its length: never converted)
+        return None
+    number = int(digits)
+    if value.startswith("-") and number:
+        return None
+    return number if number <= MAX_RATING else None
 
 
 def header(headers: list[tuple[bytes, bytes]], name: bytes) -> str:

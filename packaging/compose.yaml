@@ -23,7 +23,7 @@ services:
   # then ends. It changes nothing else.
   data-owner:
     # Navidrome's image, for its shell and tools.
-    image: &navidrome-image docker.io/deluan/navidrome:0.64.2@sha256:38dc2727bfcfd5ede290f8ada114fc90368146f265ae4701ddddbcbe2a44ee52
+    image: &navidrome-image docker.io/navidrome/navidrome:0.65.0@sha256:9e53a54af883627d7c4ca54a7a11c804e4b89844544eb715656fa93badce0ce4
     user: "0:0"
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_READ_SEARCH]
@@ -75,7 +75,7 @@ services:
     <<: *hardening
     # The image of this release (the version in pyproject.toml); compose.build.yaml builds
     # one from the checkout in its place.
-    image: &shijhon-image ghcr.io/jasshl/shijhon:0.11.0
+    image: &shijhon-image ghcr.io/jasshl/shijhon:0.12.0
     user: "${PUID:-1000}:${PGID:-1000}"
     read_only: true
     tmpfs: [/tmp]

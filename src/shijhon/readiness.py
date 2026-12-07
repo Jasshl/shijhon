@@ -5,8 +5,9 @@ setup.sh's last step) and the Diagnostics page. Its states and their words are
 
 Apps can use the library when Shijhon's service account signs in to Navidrome, the
 configured library is there and its index can be read (the required results). Beside them:
-whether catalog albums can be added (the library write gate, ``PlaceholderWrites``), and the
-optional capabilities, a catalog and add-ons' audio.
+whether Navidrome is a version Shijhon works with (from the same answer), whether catalog
+albums can be added (the library write gate, ``PlaceholderWrites``) and the library's album
+grouping pauses that, and the optional capabilities, a catalog and add-ons' audio.
 """
 
 from __future__ import annotations
@@ -20,7 +21,8 @@ import anyio
 
 from shijhon.collection.reader import SERVICE_ADMIN, SERVICE_LIBRARY, SERVICE_SIGN_IN
 from shijhon.health import Report, Result
-from shijhon.navidrome.checks import PlaceholderWrites, WriteDecision
+from shijhon.navidrome.album_rule import AlbumGrouping, GroupingDecision
+from shijhon.navidrome.checks import TESTED_VERSION, PlaceholderWrites, WriteDecision, version_state
 from shijhon.navidrome.client import NavidromeError, NavidromeService
 
 DEADLINE = 5.0  # seconds the whole check may take (Compose's probe waits 8 s, the CLI 10)
@@ -79,6 +81,7 @@ class Readiness:
         writes: PlaceholderWrites,
         *,
         prepared: Callable[[], Awaitable[bool]],
+        grouping: AlbumGrouping | None = None,
         problem: Callable[[], str] = lambda: "",
         settled: Callable[[], bool] = lambda: True,
         optional: Optional | None = None,
@@ -93,6 +96,7 @@ class Readiness:
         in the check itself, cut off at its limit where it awaits."""
         self.navidrome = navidrome
         self.writes = writes
+        self.grouping = grouping
         self.prepared = prepared
         self.problem = problem
         self.settled = settled
@@ -104,6 +108,7 @@ class Readiness:
         self._looking: _Look | None = None
         self._others: dict[str, Result] = {}  # the other results, as last worked out
         self._jobs: dict[str, _Job] = {}  # work under way, by name: one each
+        self._told: object = None  # Navidrome's version, as this look's answer gave it
 
     async def check(self, *, fresh: bool = False) -> Report:
         """The report; ``fresh``: looked at now (Diagnostics), the write gate too - or the
@@ -177,6 +182,7 @@ class Readiness:
 
     async def _look(self, fresh: bool) -> Report:
         deadline = self.clock() + DEADLINE
+        self._told = None
         navidrome, library = await self._library()
         answering = navidrome == "answering"
 
@@ -186,6 +192,13 @@ class Readiness:
                 self._others.pop("writes", None)
             else:
                 self._others["writes"] = self._writes(job.value)
+
+        def keep_grouping(job: _Job) -> None:
+            if job.failed:
+                log.debug("readiness: the album grouping's decision failed: %s", job.failed)
+                self._others.pop("grouping", None)
+            else:
+                self._others["grouping"] = self._grouping(job.value)
 
         def keep_optional(job: _Job) -> None:
             if job.failed:
@@ -205,15 +218,35 @@ class Readiness:
                     deadline - self.clock(),
                     keep_writes,
                 )
+            if answering and self.grouping is not None:
+                grouping = self.grouping
+                group.start_soon(
+                    self._job,
+                    "grouping",
+                    lambda: grouping.decide(fresh=fresh),
+                    deadline - self.clock(),
+                    keep_grouping,
+                )
             if self.optional is not None:
                 group.start_soon(
                     self._job, "optional", self.optional, deadline - self.clock(), keep_optional
                 )
         results = [Result("navidrome", navidrome), Result("library", library)]
+        if self._told is None:  # (Navidrome did not answer)
+            results.append(Result("version", "unreachable"))
+        else:
+            told = str(self._told).split(" ")[0]
+            detail = f"Navidrome {told}, Shijhon is tested with {TESTED_VERSION}." if told else ""
+            results.append(Result("version", version_state(self._told), detail))
         writes = self._others.get("writes", Result("writes", "unchecked"))
         if not answering:  # (no sign-in tried for it: one more failure in Navidrome's log)
             writes = Result("writes", "unreachable")
         results.append(writes)
+        if self.grouping is not None:
+            grouping_result = self._others.get("grouping", Result("grouping", "unchecked"))
+            if not answering:
+                grouping_result = Result("grouping", "unreachable")
+            results.append(grouping_result)
         if self.optional is not None:
             results += [
                 self._others.get(key, Result(key, "unchecked")) for key in ("catalog", "audio")
@@ -231,6 +264,17 @@ class Readiness:
         detail = f'Scanner.PurgeMissing is "{decision.value}".' if decision.value else ""
         return Result("writes", state, detail)
 
+    @staticmethod
+    def _grouping(decision: GroupingDecision) -> Result:
+        """The album grouping's decision as a result; the rules only in the detail, and the
+        rule in effect as its value (the one "Keep the new grouping" keeps)."""
+        rule = decision.rule.spec if decision.rule is not None else ""
+        if decision.state == "changed":
+            detail = f'Noted "{decision.recorded}", now "{rule}".'
+        else:
+            detail = f'"{rule}"' if rule else ""
+        return Result("grouping", decision.state, detail, rule)
+
     async def _library(self) -> tuple[str, str]:
         """The states of Navidrome and of the library."""
         try:
@@ -242,6 +286,7 @@ class Readiness:
             return "not answering", "unknown"
         except (TimeoutError, OSError):
             return "not answering", "unknown"
+        self._told = answer.get("serverVersion", "") if isinstance(answer, dict) else ""
         if not self.settled():
             return "starting", "unknown"
         problem = self.problem()

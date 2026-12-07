@@ -190,6 +190,40 @@ async def test_a_published_file_is_given_its_list_and_back_with_valid_records(ha
     assert await h.store.fetchall("SELECT * FROM artist_lists") == []
 
 
+class Grouping:
+    """The library's album grouping, paused or not (``navidrome/album_rule.py``)."""
+
+    def __init__(self) -> None:
+        self.why: str | None = None
+
+    async def adding_refused(self) -> str | None:
+        return self.why
+
+
+async def test_no_list_is_written_while_the_album_grouping_pauses_additions(harness, tmp_path):
+    """A list can change an album's identity: none is written while additions are paused,
+    and one written before can still be taken back."""
+    h = harness
+    lists = listing(h)
+    data = tagged(tmp_path)
+    before = await published(h, data)
+    file = h.root / "_imports" / before["final_name"]
+    grouping = h.service.grouping = Grouping()
+    request = {"values": {"artists": NAMES}, "pin": True, "artist": JOINED}
+    grouping.why = "the library's album grouping changed"
+    with pytest.raises(ListError) as refused:
+        await lists.write(before["song_id"], request, shows(NAMES), {"artist": JOINED})
+    assert refused.value.reason == "grouping_paused"
+    assert file.read_bytes() == data
+    assert await h.store.fetchall("SELECT * FROM artist_lists") == []
+    grouping.why = None
+    await lists.write(before["song_id"], request, shows(NAMES), {"artist": JOINED})
+    row = dict(await h.store.fetchone("SELECT * FROM artist_lists"))
+    grouping.why = "the library's album grouping changed"
+    assert await lists.undo(row, shows([JOINED])) == ""
+    assert file.read_bytes() == data
+
+
 async def test_an_undo_leaves_a_file_that_changed_since(harness, tmp_path):
     h = harness
     lists = listing(h)

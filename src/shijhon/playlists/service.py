@@ -44,6 +44,7 @@ from shijhon.playlists.model import (
     fingerprint,
     music_key,
 )
+from shijhon.playlists.navidrome import is_complete
 from shijhon.playlists.prompt import Unresolved
 from shijhon.playlists.prompt import generate as generate_prompt
 from shijhon.playlists.references import entries
@@ -198,6 +199,7 @@ class Playlists:
         self.fence: Pause | None = None
         self.client = OwnerClient(native)
         self.history = History(store, settings)
+        self.history.client = self.client
         self.tags = Tags(store, self.history)
         self.curator = Curator(settings, authorize=self.ai_connection)
         # The catalogs of the add-ons: imports ask them for what the catalog lacks.
@@ -751,12 +753,14 @@ class Playlists:
                 continue
             if edits is not None and edits.leaves_out(key):
                 continue
-            try:
-                detailed = await self.history.info(connection, wanted)
-            except PlaylistError:
-                if wanted.get("lastfm", True):
-                    raise
-                detailed = wanted  # only ListenBrainz listed it: Last.fm may not know it
+            detailed = wanted
+            if self.history.lastfm_key(connection) is not None:
+                try:
+                    detailed = await self.history.info(connection, wanted)
+                except PlaylistError:
+                    if wanted.get("lastfm", True):
+                        raise
+                    # (Listed by another source: Last.fm may not know it.)
             found = await self.resolver.resolve(connection, detailed)
             if found is not None:
                 found = await self.matched_edition(found)
@@ -780,9 +784,11 @@ class Playlists:
             baseline,
             original_name,
             history_from=first,
-            history_count=len(listens),
+            history_count=len(listens),  # listens, or songs for Navidrome's plays
             skipped=skipped,
         )
+        data["history_source"] = connection.listens_source
+        data["history_complete"] = is_complete(listens)
         if edits is not None:
             data["edits"] = edits.summary()
         return data

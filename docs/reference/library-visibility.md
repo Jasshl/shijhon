@@ -1,7 +1,7 @@
 # Library visibility in apps and the native website
 
 The active personal library controls OpenSubsonic library browsing, synchronization
-and shuffle, and the Navidrome 0.64.2 website's native music lists. Each account has three
+and shuffle, and the Navidrome 0.65.0 website's native music lists. Each account has three
 built-in libraries (`collection/policy.py`), each whole albums - their indexed songs,
 placeholders included - by its rule, then the account's hand additions and removals in
 that library, which win:
@@ -211,7 +211,7 @@ Native album-list entries retain complete album metadata while selection control
 which albums appear. This keeps Navidrome's shared album cache consistent with the
 album page, including when a list finishes loading after the detail response.
 
-Navidrome 0.64.2's genre-song ordering has ties that can change with the requested
+Navidrome 0.65.0's genre-song ordering has ties that can change with the requested
 page size. Partial selected genre lists retain the complete indexed upstream order
 before paging. When every candidate is selected, Shijhon returns the exact native
 request's body after checking its actual song IDs in the same policy snapshot.

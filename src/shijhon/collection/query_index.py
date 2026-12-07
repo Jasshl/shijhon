@@ -256,7 +256,7 @@ def annotation_filtered(query: object) -> bool:
 
 
 def native_tag_id(name: str, value: str) -> str:
-    """Pinned 0.64.2 model/id.NewTagID; identity only, never a security digest."""
+    """Pinned 0.65.0 model/id.NewTagID; identity only, never a security digest."""
     number = int.from_bytes(
         hashlib.md5(
             (name.lower() + "\u200b" + value.lower() + "\u200b").encode(), usedforsecurity=False

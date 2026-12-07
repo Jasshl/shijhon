@@ -82,7 +82,7 @@ def subsonic_ok(
     return _answer(call, *encoded(call, "ok", payload, server))
 
 
-# Navidrome 0.64.2's answer to an endpoint it does not implement - jukeboxControl while its
+# Navidrome 0.65.0's answer to an endpoint it does not implement - jukeboxControl while its
 # jukebox is off - headers and body as it sends them (captured in suite K).
 NOT_IMPLEMENTED = b"This endpoint is not implemented, but may be in future releases"
 _NOT_IMPLEMENTED_HEADERS = [
@@ -96,7 +96,7 @@ _NOT_IMPLEMENTED_HEADERS = [
 ]
 
 
-# What Navidrome 0.64.2 adds to its answer to a browser's request across origins (a request
+# What Navidrome 0.65.0 adds to its answer to a browser's request across origins (a request
 # with an ``Origin`` header, by one of the methods its CORS settings name; any origin is allowed).
 _CORS_METHODS = ("HEAD", "GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 _CORS_HEADERS = [
@@ -160,8 +160,10 @@ def image(call: RestCall, data: bytes, content_type: str) -> Reply:
             (b"content-type", content_type.encode()),
             (b"cache-control", b"public, max-age=86400"),
             # The bytes come from a catalog's image server: shown as the image they are
-            # named, never read as another type (Navidrome's answers carry it too).
+            # named, never read as another type or run as a page (Navidrome's answers
+            # carry both too).
             (b"x-content-type-options", b"nosniff"),
+            (b"content-security-policy", b"sandbox; default-src 'none'"),
         ]
         await send_bytes(send, 200, data, headers, head=call.http_method == "HEAD")
 

@@ -14,7 +14,7 @@ from pydantic import SecretStr
 
 from shijhon.catalog.model import CatalogRef, CatalogTrack
 from shijhon.playlists import similar
-from shijhon.playlists.history import ENDPOINT, History
+from shijhon.playlists.history import ENDPOINT, History, RefusedKeys
 from shijhon.playlists.similar import Similarity, SimilarUnavailable
 from shijhon.views.radio import (
     _distinct,
@@ -35,6 +35,7 @@ class Discovery:
     def __init__(self, lastfm: FakeLastFm, pace: AsyncLimiter | None = None) -> None:
         self.http = httpx.AsyncClient(transport=lastfm.transport())
         self.pace = pace or AsyncLimiter(100, 1)
+        self.refusals = RefusedKeys()
         self.listenbrainz = None  # (Last.fm alone here: tests/unit/test_listenbrainz.py)
 
 

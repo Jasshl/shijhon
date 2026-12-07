@@ -1,4 +1,4 @@
-"""Tags of every audio format Mutagen can write and Navidrome 0.64.2 reads, for music
+"""Tags of every audio format Mutagen can write and Navidrome 0.65.0 reads, for music
 imports: reading them as Navidrome does, replacing a file's album-level tags (a copy that
 joins an album, ``retag.py``) and carrying a file's whole metadata into other audio (an
 upgraded file, ``upgrade.py``).
@@ -365,7 +365,7 @@ def _text(value: Any) -> list[str]:
 
 
 def raw(audio: Any, tags: Any = None) -> Tags:
-    """The file's tags as lower-case keys, as Navidrome 0.64.2 gets them from TagLib
+    """The file's tags as lower-case keys, as Navidrome 0.65.0 gets them from TagLib
     (``placeholders/tags.raw_tags_of`` for the families it reads; here every family)."""
     tags = tags if tags is not None else getattr(audio, "tags", None)
     if isinstance(tags, ID3):
@@ -870,7 +870,7 @@ def matroska_place(name: str) -> str:
     return _MATROSKA_PLACES.get(name, tagging.VORBIS_KEY.get(name, name).upper())
 
 
-# Tags of several values Navidrome 0.64.2 splits again from one Matroska value (its genre
+# Tags of several values Navidrome 0.65.0 splits again from one Matroska value (its genre
 # separators include ";"); ffmpeg writes one value of a name only (a repeated -metadata, or
 # an FFMETADATA file's, keeps the last), and Navidrome splits no artists. Measured with the
 # pinned release (``tests/acceptance/test_placeholder_engine.py``).
@@ -944,7 +944,7 @@ def matroska_copy(source_fd: int, target_fd: int, wanted: Mapping[str, Sequence[
 # --- artist lists: these names alone, everything else as it is ------------------------
 
 # The names Shijhon gives a file that names several artists in one text
-# (``artist_lists``), and every name Navidrome 0.64.2 reads each of them under, as raw keys.
+# (``artist_lists``), and every name Navidrome 0.65.0 reads each of them under, as raw keys.
 LISTED: dict[str, frozenset[str]] = {
     "artists": frozenset({*tagging.ARTISTS_ALIASES, "txxx:artists"}),
     "albumartists": frozenset(
@@ -995,7 +995,7 @@ def set_listed(tags: Any, kind: str, values: Mapping[str, Sequence[str] | None])
 
 def save_as_found(audio: Any, tags: Any, fileobj: Any) -> None:
     """``save``, keeping an ID3 tag's version (2.3 stays 2.3: several values of a frame
-    are then separated as 2.4 separates them, which Navidrome 0.64.2 reads); an ID3v2.2
+    are then separated as 2.4 separates them, which Navidrome 0.65.0 reads); an ID3v2.2
     tag, which Mutagen cannot write as it is, is refused (``ValueError``)."""
     fileobj.seek(0)
     if isinstance(tags, ID3):

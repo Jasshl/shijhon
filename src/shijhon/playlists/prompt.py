@@ -28,6 +28,7 @@ from shijhon.playlists.model import (
     Track,
     is_text,
 )
+from shijhon.playlists.navidrome import is_complete
 from shijhon.playlists.resolve import UNANSWERED, Explanation, native_track, same_recording
 from shijhon.views.ids import CatalogId
 
@@ -213,12 +214,25 @@ async def context(
         await check()
         listens, _ = await service.history.sync(connection, authorize=authorize)
         await check()
-        # Aggregated music names, with no timeline, account name or credentials.
+        # Aggregated music names, with no timeline, account name or credentials. Navidrome
+        # gives songs last played lately with their plays over all time, not each listen.
+        plays = connection.listens_source == "navidrome"
         since = time.time() - history_days * 86400 if history_days is not None else 0
-        counts = Counter((s["artist"], s["title"]) for s in listens if s.get("at", 0) >= since)
+        counts: Counter[tuple[str, str]] = Counter()
+        for s in listens:
+            if s.get("at", 0) >= since:
+                counts[s["artist"], s["title"]] += s.get("plays", 1)
+        named = "plays" if plays else "listens"
         result["history"] = [
-            {"artist": a, "title": t, "listens": n} for (a, t), n in counts.most_common(limit)
+            {"artist": a, "title": t, named: n} for (a, t), n in counts.most_common(limit)
         ]
+        result["history_source"] = connection.listens_source
+        result["history_format"] = (
+            "recently_played_songs_with_all_time_play_counts"
+            if plays
+            else "recording_listen_counts"
+        )
+        result["history_complete"] = is_complete(listens)
     if library:
         await check()
         if service.library_context:

@@ -10,6 +10,7 @@ place (``CreditRepair``), their song IDs kept.
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -20,9 +21,11 @@ import pytest
 from shijhon.artist_lists.names import listed
 from shijhon.artist_lists.sources import Resolution, Subject
 from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack, release_data
+from shijhon.placeholders import tags as tagging
 from shijhon.placeholders.credits import CreditRepair
 from shijhon.placeholders.engine import MaterializeResult, ReplaceError
 from tests.harness.engine import catalog_release, engine_for
+from tests.harness.library import frequency_for, tone
 from tests.harness.navidrome import NavidromeInstance
 
 pytestmark = pytest.mark.anyio
@@ -234,6 +237,56 @@ async def test_an_albums_artists_a_failed_retag_left_out_are_listed_by_the_next_
     assert {s["id"] for s in album["song"]} == set(songs)  # one album, the same IDs
     assert [a["name"] for a in album.get("artists", [])] == ["Tove Lark", "Pell Ardent"]
     assert artist_names(navidrome, "Pell") == {"Pell Ardent"}
+
+
+@pytest.mark.parametrize("played", [False, True])
+async def test_delivered_audio_is_retagged_with_each_artist_unless_just_played(
+    navidrome: NavidromeInstance, tmp_path: Path, played: bool
+) -> None:
+    """Delivered audio is tagged anew too (owner, 2026-12-04): the same song ID in the
+    same album, its marker kept; audio played within the hour waits for a later pass."""
+    credit = "Corin Dale & Ysa Morrow"
+    title = "Lantern Field" + (" (Played)" if played else "")  # (two albums)
+    release = catalog_release(f"cr-delivered-{played}", title, credit, 2)
+    async with engine_for(navidrome, tmp_path) as parts:
+        made = await parts.engine.materialize(release)
+        silent, delivered = (made.created[t.ref] for t in release.tracks)
+        audio = tmp_path / "delivered.flac"
+        shutil.copyfile(tone(frequency_for("credits-delivered", "flac"), 3, "flac"), audio)  # type: ignore[arg-type]
+        await parts.engine.replace_with_delivered(delivered, audio)
+        album_id = navidrome.client().ok("getSong", {"id": delivered})["song"]["albumId"]
+        when = parts.engine.clock() - (60 if played else 7200)
+        await parts.store.execute(
+            "UPDATE placeholders SET last_used_at = ? WHERE song_id = ?", [when, delivered]
+        )
+        refs = (CatalogRef("test", "corin"), CatalogRef("test", "ysa"))
+        data = release_data(replace(release, artist_refs=refs))
+        await parts.store.execute(
+            "UPDATE releases SET data = ? WHERE ref = ?", [json.dumps(data), str(release.ref)]
+        )
+        before = (await parts.engine.placeholder_row(delivered))["path"]
+        repair = CreditRepair(parts.engine, parts.store, catalog="test", delay_seconds=0)
+        await repair.repair()  # (the artist lists off, or only reporting: left as it is)
+        assert "albumartists" not in json.loads(
+            (await parts.engine.placeholder_row(delivered))["tags"]
+        )
+        repair.lookups = lambda: True  # (the artist lists write)
+        await repair.repair()
+        row = await parts.engine.placeholder_row(delivered)
+    assert row["state"] == "delivered" and row["path"] == before
+    marker = tagging.marker_of(parts.engine.layout.contained(row["path"]))
+    assert marker is not None and not marker.silence  # (still Shijhon's delivered audio)
+    song = navidrome.client().ok("getSong", {"id": delivered})["song"]
+    assert song["albumId"] == album_id
+    listed_by = json.loads(row["tags"]).get("albumartists")
+    shown = [a["name"] for a in song.get("albumArtists", [])]
+    if played:
+        assert listed_by is None and shown == [credit]  # (left for a later pass)
+    else:
+        assert listed_by == ["Corin Dale", "Ysa Morrow"]
+        assert shown == ["Corin Dale", "Ysa Morrow"]
+    album = navidrome.client().ok("getAlbum", {"id": album_id})["album"]
+    assert {s["id"] for s in album["song"]} == {silent, delivered}  # one album
 
 
 async def test_a_featured_artist_in_the_title_keeps_the_credit_whole(

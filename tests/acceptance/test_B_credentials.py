@@ -250,15 +250,61 @@ def test_a_caller_known_from_moments_ago_without_asking(nd: NavidromeInstance) -
     anyio.run(main)
 
 
-def test_an_api_key_alone_names_no_one(nd: NavidromeInstance) -> None:
-    """Navidrome 0.64.2 knows no ``apiKey``: such a request lacks ``u`` for it (error 10),
-    and is no caller named ""."""
+@pytest.fixture(scope="module")
+def api_key(nd: NavidromeInstance) -> str:
+    """An API key of the listener's (Navidrome 0.65)."""
+    key, _ = nd.create_api_key("listener", "listener-password", "Key Player")
+    return key
+
+
+def test_an_api_key_names_its_owner(nd: NavidromeInstance, api_key: str) -> None:
+    """``apiKey`` alone, or the key given as the password (also hex-encoded) beside
+    ``u``: Navidrome names the key's owner, and so does the check."""
+    assert named(nd, f"apiKey={api_key}&v=1.16.1&c=t") == ("listener", 1)
+    assert named(nd, f"u=listener&p={api_key}&v=1.16.1&c=t") == ("listener", 1)
+    assert named(nd, f"u=listener&p=enc:{api_key.encode().hex()}&v=1.16.1&c=t&f=json") == (
+        "listener",
+        1,
+    )
+
+
+@pytest.mark.parametrize(
+    ("query", "code"),
+    [
+        ("apiKey=nds_{key}&v=1.16.1&c=t", 44),  # a key Navidrome does not know (or revoked)
+        ("apiKey={key}&u=listener&v=1.16.1&c=t", 43),  # a key with other credentials
+        ("u=listener&p=nds_{key}&v=1.16.1&c=t", 40),  # another key as the password
+    ],
+)
+def test_a_refused_api_key_is_navidromes_refusal(
+    nd: NavidromeInstance, api_key: str, query: str, code: int
+) -> None:
     checker = make_checker(nd)
-    call = RestCall.build("getAlbum", "GET", b"/rest/getAlbum", b"apiKey=k&v=1.16.1&c=t", [], None)
+    unknown = "nds_" + "Z" * 22 if "nds_{key}" in query else api_key
+    built = query.replace("nds_{key}", unknown).replace("{key}", api_key)
+    call = RestCall.build("getAlbum", "GET", b"/rest/getAlbum", built.encode(), [], None)
 
     async def main() -> None:
         refusal = await checker.check(call)
-        assert isinstance(refusal, Refusal) and b'<error code="10"' in refusal.body
+        assert isinstance(refusal, Refusal) and f'<error code="{code}"'.encode() in refusal.body
+        await checker.upstream.aclose()
+
+    anyio.run(main)
+
+
+def test_a_revoked_api_key_is_refused_at_once(nd: NavidromeInstance) -> None:
+    """Accepted, then revoked in Navidrome: a fresh check is refused (error 44); a cached
+    acceptance lasts its moment, as a changed password's does."""
+    key, player = nd.create_api_key("listener", "listener-password", "Revoked Player")
+    checker = make_checker(nd)
+    query = f"apiKey={key}&v=1.16.1&c=t".encode()
+    call = RestCall.build("getAlbum", "GET", b"/rest/getAlbum", query, [], None)
+
+    async def main() -> None:
+        assert await checker.check(call) == Caller("listener")
+        nd.revoke_api_key("listener", "listener-password", player)
+        refusal = await checker.check(call, fresh=True)
+        assert isinstance(refusal, Refusal) and b'<error code="44"' in refusal.body
         await checker.upstream.aclose()
 
     anyio.run(main)
@@ -269,4 +315,4 @@ def test_a_user_header_navidrome_does_not_read_names_no_one(nd: NavidromeInstanc
     take it from Shijhon: the caller is the user of the credentials Navidrome did read."""
     header = [(b"Remote-User", b"listener")]
     query = f"u={ADMIN_USER}&p={ADMIN_PASSWORD}&v=1.16.1&c=t"
-    assert named(nd, query, headers=header) == (ADMIN_USER, 2)  # asked for each name
+    assert named(nd, query, headers=header) == (ADMIN_USER, 1)

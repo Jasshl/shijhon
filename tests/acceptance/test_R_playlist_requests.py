@@ -634,7 +634,9 @@ def test_references_are_read_from_native_playlists_and_shown_with_facts(
         ("Still Water (Live)", "meets"),
         (SONGS[0].title, "partly"),
     ]
-    assert status["coverage"]["sound"] == "off" and status["coverage"]["tags"] == "off"
+    # MusicBrainz's tags, the default, are asked (the stand-in for ListenBrainz knows none).
+    assert status["coverage"]["sound"] == "off" and status["coverage"]["tags"] == "used"
+    assert status["coverage"]["with_tags"] == 0
 
     named = ident
 

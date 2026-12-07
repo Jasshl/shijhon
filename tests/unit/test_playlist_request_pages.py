@@ -326,7 +326,7 @@ def test_the_request_page_shows_references_goal_fit_facts_and_energy(tmp_path: P
             assert "The AI was asked not to repeat songs of playlists found by name" in text
             assert "Goal: Brighter than the evenings &lt;script&gt;" in text
             assert "Revised once" in text
-            assert "2 of 3 songs have sound facts · 1 of 3 songs has Last.fm tags" in text
+            assert "2 of 3 songs have sound facts · 1 of 3 songs has tags" in text
             assert "Sound analysis suggested 3 library songs as candidates" in text
             # Fit and source in words, each song's own facts, energy beside its reference.
             assert '<span class="tag tag-meets">Fits</span>' in html

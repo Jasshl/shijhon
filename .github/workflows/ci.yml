@@ -33,7 +33,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/shijhon
-          key: shijhon-test-cache-${{ runner.os }}-navidrome-0.64.2-${{ hashFiles('tests/harness/**') }}
+          key: shijhon-test-cache-${{ runner.os }}-navidrome-0.65.0-${{ hashFiles('tests/harness/**') }}
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .

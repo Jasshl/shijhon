@@ -20,6 +20,7 @@ from shijhon.app import create_app
 from shijhon.catalog import plugin
 from shijhon.config import load_settings
 from shijhon.playlists import client as owner_client
+from shijhon.playlists.history import History
 from shijhon.playlists.listenbrainz import ListenBrainz
 from tests.harness.fake_listenbrainz import FakeListenBrainz
 from tests.harness.navidrome import (
@@ -146,3 +147,25 @@ def listenbrainz_offline() -> Iterator[None]:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ListenBrainz, "transport", FakeListenBrainz().transport())
         yield
+
+
+@pytest.fixture(autouse=True)
+def lastfm_key_check_offline(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Saving a Last.fm key on the dashboard asks Last.fm once whether it accepts it
+    (``History.check_key``): in the tests that is no request, unless a test uses
+    ``real_key_check`` and brings its own stand-in for Last.fm."""
+    if "real_key_check" in request.fixturenames:
+        yield
+        return
+
+    async def unknown(self: History, key: object) -> None:
+        return None
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(History, "check_key", unknown)
+        yield
+
+
+@pytest.fixture
+def real_key_check() -> None:
+    """The test asks ``History.check_key`` for real (against its own stand-in)."""

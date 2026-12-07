@@ -1,4 +1,4 @@
-"""Navidrome 0.64.2 native/web library visibility, as the actual caller.
+"""Navidrome 0.65.0 native/web library visibility, as the actual caller.
 
 Generic resources accept only flat filters; they cannot join a personal collection.
 Enumerations therefore use complete, bounded background query generations. Direct

@@ -9,16 +9,18 @@ or B). The release's recorded catalog data names the tracks and the album's arti
 the tracks' items it lacks are asked for in batches (``PlaceholderEngine.credits``).
 
 A catalog-only album credited to several artists gets ``albumartists``
-(``PlaceholderEngine.list_album_artists``: the album stays the album) and all its silent
+(``PlaceholderEngine.list_album_artists``: the album stays the album) and all its
 placeholders are rewritten; otherwise only those whose own credit gains its artists. A
-placeholder of such an album that a failed retag or a stop left without them is rewritten
-at a later pass (its own tags lack the album's ``albumartists``). Each is
+placeholder of an album whose album tags list its artists (a catalog-only album, or an owned
+album the artist lists' album pass listed) that a failed retag or a stop left without them
+is rewritten at a later pass (its own tags lack the album's ``albumartists``). Each is
 rewritten by ``PlaceholderEngine.recredit`` (its song ID, its album and the owner's recording
 playing for it kept): only its credits, on the song as its row has it when it is written -
 the tracks here are read before the catalog is asked, and a song corrected meanwhile (its
 length, by the library pass's reading of its track list) keeps that; one whose credit is
-another by then is left for a later pass. Delivered audio keeps its tags until it is a
-placeholder again. A
+another by then is left for a later pass. Delivered audio is retagged too (owner,
+2026-12-04) while the artist lists write (``lookups``: not while they are off or only
+report), unless it was played within the last hour: then at a later pass. A
 credit the catalog gives no items for, or not as many as it names, stays as it was, and is
 asked about again after the next start. A new placeholder is written with what the catalog's answer
 names (a write makes no extra catalog requests), and listed here afterwards.
@@ -117,10 +119,11 @@ class CreditRepair:
             await anyio.sleep(REPEAT_SECONDS)
 
     async def candidates(self) -> list[_Release]:
-        """The releases with silent placeholders to rewrite: a catalog-only album credited
-        to several artists without ``albumartists`` (all its silent placeholders), one with
-        them whose placeholders lack them (a pass cut short), or placeholders without an
-        ``artists`` tag whose credit may name several artists.
+        """The releases with placeholders to rewrite (silent, or delivered while
+        ``lookups()``): a catalog-only
+        album credited to several artists without ``albumartists`` (all its placeholders),
+        one with them whose placeholders lack them (a pass cut short), or placeholders
+        without an ``artists`` tag whose credit may name several artists.
 
         Read through a snapshot (no store lock), each release's recorded data once and a
         few releases at a time."""
@@ -131,8 +134,11 @@ class CreditRepair:
                 " json_extract(p.tags, '$.artists') IS NOT NULL AS listed,"
                 " json_extract(p.tags, '$.albumartists') IS NOT NULL AS album_listed"
                 " FROM placeholders p JOIN releases r ON r.ref = p.release_ref"
-                " WHERE p.state = 'placeholder' AND r.removing_at IS NULL"
-                " ORDER BY p.release_ref"
+                " WHERE (p.state = 'placeholder' OR (p.state = 'delivered' AND ?))"
+                " AND r.removing_at IS NULL ORDER BY p.release_ref",
+                # (Delivered audio only while the artist lists write: not while they are off
+                # or only report.)
+                [self.lookups()],
             ) as cursor:
                 rows = await cursor.fetchall()
             songs: dict[str, list[tuple[str, str, bool, bool]]] = {}
@@ -323,12 +329,11 @@ def _release(row: Any, songs: Sequence[tuple[str, str, bool, bool]]) -> _Release
     except (ValueError, KeyError, TypeError):
         return None
     album = None
-    listed_album = False
-    if not row["owned_album_id"]:
-        if "albumartists" in album_tags:
-            listed_album = True
-        else:
-            album = tagging.listed_artists(release.artists, release.artist_refs, release.artist)
+    # (An owned album's album tags are its files': listed only by the artist lists' album
+    # pass, which writes all of its songs; a placeholder a stop left without them follows.)
+    listed_album = "albumartists" in album_tags
+    if not row["owned_album_id"] and not listed_album:
+        album = tagging.listed_artists(release.artists, release.artist_refs, release.artist)
     entry = _Release(str(row["ref"]), release, album)
     tracks = {str(t.ref): t for t in release.tracks}
     for song_id, track_ref, listed, album_listed in songs:

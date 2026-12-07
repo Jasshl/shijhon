@@ -105,7 +105,7 @@ def test_search_terms_come_to_the_count_asked_for_in_a_small_library() -> None:
 
 # --- the run folder: nothing outside it is written or removed ---------------------------
 
-FINGERPRINT = {"count": 10, "seed": 1, "cover_kb": 0, "navidrome": "0.64.2"}
+FINGERPRINT = {"count": 10, "seed": 1, "cover_kb": 0, "navidrome": "0.65.0"}
 
 
 def test_a_new_run_folder_is_made_and_an_existing_one_only_resumed(tmp_path: Path) -> None:

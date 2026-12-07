@@ -22,7 +22,7 @@ body:
     attributes:
       label: Navidrome version
       description: The Diagnostics page shows it under Navidrome.
-      placeholder: "0.64.2"
+      placeholder: "0.65.0"
     validations:
       required: true
   - type: dropdown

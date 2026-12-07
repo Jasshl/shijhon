@@ -41,7 +41,7 @@ import anyio
 from shijhon.artist_lists.files import ListError, Made, make_copy, updated
 from shijhon.artist_lists.names import listed
 from shijhon.artist_lists.sources import Skips
-from shijhon.matching.grouping import album_artist, album_key
+from shijhon.matching.grouping import album_artist
 from shijhon.music_imports.facts import first_track_artist
 from shijhon.music_imports.model import ImportError
 from shijhon.music_imports.upgrade import _REMOVING, CARRY, SWAP, _unlink_ours
@@ -337,6 +337,7 @@ class ImportLists:
             " AND state IN ('eligible','placing','placed','complete')",
             [job_id],
         )
+        rule = await self.imports.album_rule()
         groups: dict[tuple[str, ...], list[tuple[str, dict[str, Any], dict[str, Any]]]] = {}
         for row in rows:
             try:
@@ -349,7 +350,7 @@ class ImportLists:
             found_tags = facts.get("album_tags")
             tags: dict[str, Any] = found_tags if isinstance(found_tags, dict) else {}
             first = first_track_artist(facts)
-            key = album_key(tags, first)
+            key = rule.key(tags, first)
             groups.setdefault(key, []).append(
                 (str(row["id"]), facts, match if isinstance(match, dict) else {})
             )
@@ -514,10 +515,11 @@ class ImportLists:
     ) -> dict[str, Made | ListError]:
         """Give published import files their lists (module docstring): each entry is a
         song ID, the subprocess request, ``settled(song, size)`` and the row's other
-        columns (``source``, ``artists``, ``album_artists``, ``album_id``, ``artist``). The
-        files are swapped before one scan; one Navidrome does not show as it should is
-        rolled back alone. Returns each song's ``Made``, or its ``ListError`` (nothing
-        changed for it)."""
+        columns (``source``, ``artists``, ``album_artists``, ``album_id``, ``artist``; and
+        ``part``, ``_record``). The files are swapped before one scan; one Navidrome does
+        not show as it should is rolled back alone. Returns each song's ``Made``, or its
+        ``ListError`` (nothing changed for it; "grouping_paused" for all while the album
+        grouping pauses additions)."""
         imports = self.imports
         outcomes: dict[str, Made | ListError] = {}
         async with imports._worker:
@@ -532,6 +534,10 @@ class ImportLists:
                 for job_id in sorted({str(i["job_id"]) for i in items.values()}):
                     await held.enter_async_context(imports._locks.hold(job_id))
                 await imports.upgrades.recover()
+                if items and await imports.adding_paused():
+                    # (A list can change an album's identity: none is written while the
+                    # library's album grouping pauses additions. Undoing stays possible.)
+                    return outcomes | {s: ListError("grouping_paused") for s in items}
                 swapped: list[_Swap] = []
                 try:
                     for song_id, request, settled, record in entries:
@@ -703,7 +709,7 @@ class ImportLists:
             )  # fmt: skip
             if cursor.rowcount != 1:
                 raise ListError("import_busy")
-            await _record(
+            replaced = await _record(
                 conn,
                 import_key(str(item["id"])),
                 str(item["song_id"]),
@@ -713,6 +719,42 @@ class ImportLists:
                 made,
                 self.clock(),
             )
+        if replaced:
+            await self._discard(import_key(str(item["id"])))
+
+    async def _discard(self, key: str) -> None:
+        """The copies earlier writes made that a later write's copy replaced (the row's
+        ``discard``, written with that write): each deleted, then its reservation released
+        and its name taken off the row - one that cannot be deleted now stays for the next
+        recovery, reserved."""
+        store = self.imports.store
+        row = await store.fetchone("SELECT item_id, discard FROM artist_lists WHERE key = ?", [key])
+        if row is None or not row["discard"]:
+            return
+        pending: list[dict[str, Any]] = json.loads(row["discard"])
+        while pending:
+            entry = pending[0]
+            item = await self._item(str(row["item_id"]))
+            if item is None or item["staging_name"] != entry["name"]:  # (never the live one)
+                try:
+                    await anyio.to_thread.run_sync(
+                        self.imports.storage.discard_unpublished, str(entry["name"])
+                    )
+                except (ImportError, OSError) as exc:
+                    log.warning("artist lists: an imported file's earlier copy is not deleted"
+                                " yet (%s)", getattr(exc, "code", type(exc).__name__))  # fmt: skip
+                    return
+            pending = pending[1:]
+            async with store.transaction() as conn:
+                await conn.execute(
+                    "UPDATE music_import_items SET reserved_size = max(0, reserved_size - ?)"
+                    " WHERE id = ?",
+                    [int(entry["size"] or 0), row["item_id"]],
+                )
+                await conn.execute(
+                    "UPDATE artist_lists SET discard = ? WHERE key = ?",
+                    [json.dumps(pending) if pending else None, key],
+                )
 
     async def _swap_back(self, one: _Swap) -> None:
         """An uncommitted swap rolled back as an interrupted upgrade is (the file it was
@@ -897,16 +939,19 @@ class ImportLists:
         async with self.imports.store.transaction() as conn:
             cursor = await conn.execute(
                 "UPDATE music_import_items SET staging_name=?,expected_size=?,"
-                "digest=?,reserved_size=max(0,reserved_size-?) WHERE id=?"
-                " AND staging_name=?",
+                "digest=? WHERE id=? AND staging_name=?",
                 [row["staging_before"], row["size_before"], row["sha_before"],
-                 row["size_after"], item["id"], row["staging_after"]],
+                 item["id"], row["staging_after"]],
             )  # fmt: skip
             if cursor.rowcount != 1:
                 raise ListError("import_busy")
+            # (The copy it was goes with the row's other replaced copies, ``_discard``: its
+            # reservation only once it is deleted.)
             await conn.execute(
-                "UPDATE artist_lists SET state = 'undone', phase = 'drop' WHERE key = ?",
-                [row["key"]],
+                "UPDATE artist_lists SET state = 'undone', album_state = '', phase = 'drop',"
+                " discard = json_insert(COALESCE(discard, '[]'), '$[#]',"
+                " json_object('name', ?, 'size', ?)) WHERE key = ?",
+                [row["staging_after"], row["size_after"], row["key"]],
             )
 
     async def _item(self, item_id: str) -> dict[str, Any] | None:
@@ -954,21 +999,13 @@ class ImportLists:
         )
 
     async def _drop(self, row: Mapping[str, Any]) -> None:
-        """After an undo's commit: the copy goes, then the row."""
-        storage = self.imports.storage
+        """After an undo's commit: the copies go (``discard``, each with its reservation),
+        then the row - kept, with what is left to delete, while one cannot be deleted."""
         with anyio.CancelScope(shield=True):
-            item = await self._item(str(row["item_id"]))
-            if item is None or item["staging_name"] != row["staging_after"]:
-                try:
-                    await anyio.to_thread.run_sync(
-                        storage.discard_unpublished, row["staging_after"]
-                    )
-                except (ImportError, OSError) as exc:
-                    log.warning("artist lists: an imported file's copy is not deleted (%s)",
-                                getattr(exc, "code", type(exc).__name__))  # fmt: skip
-                    return
+            await self._discard(str(row["key"]))
             await self.imports.store.execute(
-                "DELETE FROM artist_lists WHERE key = ? AND state = 'undone'", [row["key"]]
+                "DELETE FROM artist_lists WHERE key = ? AND state = 'undone' AND discard IS NULL",
+                [row["key"]],
             )
             await self.imports.store.execute(
                 "UPDATE artist_lists SET phase = '', work = NULL WHERE key = ?", [row["key"]]
@@ -982,8 +1019,11 @@ class ImportLists:
         rows = await store.fetchall(
             "SELECT * FROM artist_lists WHERE kind = 'import' AND phase <> ''"
         )
+        replaced = await store.fetchall("SELECT key FROM artist_lists WHERE discard IS NOT NULL")
         done = 0
         async with self.imports._worker:
+            for row in replaced:
+                await self._discard(str(row["key"]))
             for row in rows:
                 item = await self._item(str(row["item_id"]))
                 if row["phase"] == "drop":
@@ -1018,49 +1058,108 @@ async def _record(
     record: Mapping[str, Any],
     made: Made,
     now: float,
-) -> None:
+) -> bool:
+    """The row of an imported file's write, in the transaction that names its copy. One
+    row a file holds everything Shijhon added to it: a write to a file that has a write
+    already (its own list, then its album's, or the other way round) keeps the received
+    file's facts for an undo and adds what it wrote; the copy the earlier write made is
+    noted in ``discard`` for the caller to delete (returns True then). ``record["part"]``:
+    "list" (the song's own list, and the album's with it; the default), "album" (the
+    album pass's ``album_artists`` alone) or "album_back" (those taken back again:
+    ``album_artists`` is what the row had before, ``unpinned`` whether the album artist
+    that write pinned goes too)."""
     # (Its earlier outcomes, by song, give way to this record by import item.)
-    await conn.execute(
-        "DELETE FROM artist_lists WHERE key = ? AND kind = 'import' AND phase = ''", [song_id]
+    gone = await conn.execute(
+        "DELETE FROM artist_lists WHERE key = ? AND kind = 'import' AND phase = '' RETURNING state",
+        [song_id],
     )
-    previous = {"artists": None}
-    if record.get("album_artists"):
-        previous["albumartists"] = None
-    if made.pinned:
-        previous["albumartist"] = None
+    by_song = await gone.fetchone()
+    cursor = await conn.execute("SELECT * FROM artist_lists WHERE key = ?", [key])
+    existing = await cursor.fetchone()
+    had = existing is not None and (
+        existing["state"] == "written" or existing["album_state"] == "written"
+    )
+    part = str(record.get("part") or "list")
+    previous: dict[str, None] = json.loads(existing["previous"] or "{}") if had else {}
+    if part == "album_back":
+        previous.pop("albumartists", None)
+        if record.get("unpinned"):
+            previous.pop("albumartist", None)
+    else:
+        if part == "list":
+            previous["artists"] = None
+        if record.get("album_artists"):
+            previous["albumartists"] = None
+        if made.pinned:
+            previous["albumartist"] = None
+    artists: str | None
+    if part == "list":
+        state = "written"
+        album_state = str(existing["album_state"]) if had else ""
+        artists = json.dumps(list(record.get("artists") or []))
+    else:
+        own = existing if had else None
+        state = str(own["state"]) if own else str(by_song["state"]) if by_song else "unresolved"
+        album_state = "written" if part == "album" else ""
+        artists = own["artists"] if own else None
+    album_artists = record.get("album_artists")
+    album_list: str | None = None
+    if album_artists:
+        album_list = json.dumps(list(album_artists))
+    elif had and part == "list":
+        album_list = existing["album_artists"]
+    size_before, sha_before, raw_before, staging_before = (
+        (existing["size_before"], existing["sha_before"], existing["raw_before"],
+         existing["staging_before"])
+        if had
+        else (item["expected_size"], item["digest"], made.raw_before, item["staging_name"])
+    )  # fmt: skip
     await conn.execute(
         "INSERT INTO artist_lists (key, song_id, kind, path, item_id, artist, state, reason,"
         " source, artists, album_artists, previous, album_id, size_before, sha_before,"
         " raw_before, size_after, sha_after, staging_before, staging_after, phase, work,"
-        " updated_at, retry_at) VALUES (?, ?, 'import', ?, ?, ?, 'written', '', ?, ?, ?, ?,"
-        " ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, NULL) ON CONFLICT (key) DO UPDATE SET"
+        " updated_at, retry_at, album_state) VALUES (?, ?, 'import', ?, ?, ?, ?, '', ?, ?,"
+        " ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, NULL, ?) ON CONFLICT (key) DO UPDATE SET"
         " song_id = excluded.song_id, path = excluded.path, item_id = excluded.item_id,"
-        " artist = excluded.artist, state = 'written', reason = '', source = excluded.source,"
-        " artists = excluded.artists, album_artists = excluded.album_artists,"
-        " previous = excluded.previous, album_id = excluded.album_id,"
-        " size_before = excluded.size_before, sha_before = excluded.sha_before,"
-        " raw_before = excluded.raw_before, size_after = excluded.size_after,"
-        " sha_after = excluded.sha_after, staging_before = excluded.staging_before,"
-        " staging_after = excluded.staging_after, phase = '', work = NULL,"
-        " updated_at = excluded.updated_at, retry_at = NULL",
+        " artist = excluded.artist, state = excluded.state, reason = '',"
+        " source = excluded.source, artists = excluded.artists,"
+        " album_artists = excluded.album_artists, previous = excluded.previous,"
+        " album_id = excluded.album_id, size_before = excluded.size_before,"
+        " sha_before = excluded.sha_before, raw_before = excluded.raw_before,"
+        " size_after = excluded.size_after, sha_after = excluded.sha_after,"
+        " staging_before = excluded.staging_before, staging_after = excluded.staging_after,"
+        " phase = '', work = NULL, updated_at = excluded.updated_at, retry_at = NULL,"
+        " album_state = excluded.album_state",
         [
             key,
             song_id,
             relative,
             item["id"],
-            record.get("artist") or "",
-            record.get("source") or "",
-            json.dumps(list(record.get("artists") or [])),
-            json.dumps(list(record["album_artists"])) if record.get("album_artists") else None,
+            record.get("artist") or (existing["artist"] if existing is not None else ""),
+            state,
+            record.get("source") or (existing["source"] if had else ""),
+            artists,
+            album_list,
             json.dumps(previous),
             record.get("album_id"),
-            item["expected_size"],
-            item["digest"],
-            made.raw_before,
+            size_before,
+            sha_before,
+            raw_before,
             made.size,
             made.sha256,
-            item["staging_name"],
+            staging_before,
             _staging_name(str(item["id"]), str(item["digest"])),
             now,
+            album_state,
         ],
     )
+    if not had:
+        return False
+    # The copy the earlier write made: deleted after this transaction, its reservation
+    # released only then (``ImportLists._discard``; a stop leaves it to the recovery).
+    pending = json.loads(existing["discard"] or "[]")
+    pending.append({"name": existing["staging_after"], "size": existing["size_after"]})
+    await conn.execute(
+        "UPDATE artist_lists SET discard = ? WHERE key = ?", [json.dumps(pending), key]
+    )
+    return True

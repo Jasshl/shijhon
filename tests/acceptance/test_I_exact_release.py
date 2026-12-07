@@ -19,6 +19,7 @@ from pydantic import SecretStr
 from shijhon.catalog.base import CatalogError, SearchResults
 from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack, ReleaseKind
 from shijhon.fill.fills import JOINED, ChoiceRefused, Decision, Fills
+from shijhon.matching.grouping import PREVIOUS_RULE
 from shijhon.matching.matcher import confirm, owned_fingerprint
 from shijhon.placeholders.daily_cap import MESSAGE
 from shijhon.placeholders.engine import MaterializeError
@@ -87,6 +88,10 @@ def picture(path: Path, source: str) -> bytes:
 
 # Another album of the name with a cover (and, but for "samecover", another one in the catalog).
 COVERED = ("collisioncover", "samecover", "spelledother")
+# The band's other album of the release's title: under 0.64's album rule (kept by libraries
+# scanned before 0.65) its date keeps it apart; under 0.65's default it would take the
+# release's songs.
+SELF_TITLED = ("selftitled", "selftitlednew")
 
 
 @pytest.fixture
@@ -97,7 +102,7 @@ def setup(
 ) -> Iterator[tuple[DeliveryWorld, CatalogRelease, str, list[Path]]]:
     case = getattr(request, "param", "default")
     release = release_for(case)
-    if case == "selftitled":  # the band's later album of the same name
+    if case in SELF_TITLED:  # the band's later album of the same name
         release = replace(
             release,
             title=release.artist,
@@ -161,7 +166,7 @@ def setup(
             tracks=(OwnedTrack("Earlier Song", 1), OwnedTrack("Earlier Hymn", 2)),
             release_date=release.release_date,
         )
-    if case == "selftitled":  # the band's first album: other songs, the same title
+    if case in SELF_TITLED:  # the band's first album: other songs, the same title
         album = replace(
             album,
             tracks=(OwnedTrack("Earlier Song", 1, seconds=3), OwnedTrack("Earlier Hymn", 2)),
@@ -185,7 +190,7 @@ def setup(
         album = replace(album, title="Unrelated Collection")
     if case in ("crowdedfits", "twocompat"):  # its title written without a space
         album = replace(album, title=album.title.replace("Night Letters", "NightLetters"))
-    nd = navidrome_factory()
+    nd = navidrome_factory({"ND_PID_ALBUM": PREVIOUS_RULE} if case == "selftitled" else None)
     paths = write_album(nd.music, album)
     if case in COVERED:  # the owned album's cover: a test pattern beside its songs
         mine = picture(paths[0].parent / "cover.jpg", "testsrc=size=320x320")
@@ -549,6 +554,7 @@ def test_frozen_full_playlist_uses_exact_release_without_a_plan(
         "collisioncover",
         "keptjoin",
         "twocompat",
+        "selftitlednew",
     ],
     indirect=True,
 )
@@ -561,8 +567,9 @@ def test_unsafe_exact_release_never_falls_back_or_changes_owned_decisions(
     (also an edition titled "NightLetters" among more albums than the old lookup read);
     and when no owned album fits or is the release's album but Navidrome could put the
     release's songs into one (the same album artist, album tag in any letter case and
-    release date tag - another album of the name, its cover clearly another), nothing is
-    written."""
+    release date tag - another album of the name, its cover clearly another; under 0.65's
+    default album rule also the band's other album of the name with another date),
+    nothing is written."""
     world, release, album_id, paths = setup
     original_files = hashes(paths)
     before = world.nd.client().ok("getAlbum", {"id": album_id})["album"]
@@ -585,7 +592,7 @@ def test_unsafe_exact_release_never_falls_back_or_changes_owned_decisions(
         assert any(t.title in message for t in selected(release))
         assert "generate" in message.lower() or "administrator can look" in message
         assert "Library" not in message  # (nobody is sent to a page they may not open)
-        if release.ref.id == "exactcollisioncover":
+        if release.ref.id in ("exactcollisioncover", "exactselftitlednew"):
             assert "conflicts with an album already in the library" in message
         if release.ref.id in ("exactambiguous", "exacttwocompat"):
             assert "linked to one owned album" in message
@@ -607,7 +614,8 @@ def test_a_release_no_owned_album_fits_is_added_as_its_own_album(
     setup: tuple[DeliveryWorld, CatalogRelease, str, list[Path]],
 ) -> None:
     """An owned album of the release's title that is not the release's album (the band's
-    other album of the same name - no song in common, another year -, an owned deluxe
+    other album of the same name - no song in common, another year, under 0.64's album
+    rule -, an owned deluxe
     edition with a bonus song - also one carrying the standard release's date, a separate
     album to Navidrome by its album tag), and an artist with more albums than one lookup
     reads (a compilation artist, a name that is a common word), do not stop the release:

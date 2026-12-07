@@ -14,6 +14,11 @@ class ImportError(ValueError):
         self.code = code
 
 
+class AddingPaused(Exception):
+    """The library's album grouping pauses additions (``navidrome/album_rule.py``): the
+    import waits, approved, and goes on once additions may go on."""
+
+
 @dataclass(frozen=True)
 class ManifestEntry:
     client_key: str

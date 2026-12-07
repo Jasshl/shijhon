@@ -1,11 +1,16 @@
 """Songs and artists listened together, as ListenBrainz knows them from its users' listening
-sessions: the second source of similarity next to Last.fm's (``similar.py``), for radio from
-catalog items, discovery mixes' candidates and the agents' ``find_listened_together``.
+sessions: a source of similar songs beside Last.fm's (``similar.py``) and Navidrome's own,
+for radio from catalog items, discovery mixes' candidates and the agents'
+``find_listened_together``. Also, for accounts that choose them, a person's public
+ListenBrainz listens as their listening history (``listens``, by the username they enter)
+and MusicBrainz's community tags of songs (``tags``, the tags of the recordings the lookup
+finds).
 
-On unless ``[listenbrainz] enabled`` is off, for everyone, without an account. A request
-names an artist and a song, or the MusicBrainz IDs ListenBrainz gave for them, and nothing
-else: no account, no listening history. The answers are names; what they are in the library
-or the catalog is found elsewhere.
+On unless ``[listenbrainz] enabled`` is off, for everyone, without an account. A similarity
+or tag request names an artist and a song, or the MusicBrainz IDs ListenBrainz gave for
+them, and nothing else: no account, no listening history. A listens request names only the
+username. The answers are names; what they are in the library or the catalog is found
+elsewhere.
 
 - Names to a recording. Only a song's canonical MusicBrainz recording has similar
   recordings, so a song is tried in up to three steps, each one request, until a recording
@@ -47,6 +52,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
+from urllib.parse import quote
 
 import anyio
 import httpx
@@ -76,6 +82,10 @@ LOOKUP_ROWS = 50  # names in one Labs lookup at most
 SEARCH_ROWS = 10  # results of a recording search that are looked at
 NAME_LENGTH = 300
 TITLES = 5  # an artist's song titles looked up to tell its MusicBrainz ID
+# A user's listens in one request: an answer within BODY_LIMIT even with long listens
+# (about 5 kB each); a page still too large is asked for again at half its size.
+LISTENS_PAGE = 400
+FEWEST_LISTENS = 25
 MBID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # Words of a title that mark another version of a song, and of a credit that mark another
 # artist's rendition of it: a search result with one the song's own names lack is not it.
@@ -92,6 +102,7 @@ RENDITION_WORDS = re.compile(
 
 type Names = tuple[tuple[str, str], ...]  # (artist, title) of a song, or of its variants
 type Similar = tuple[tuple[str, str, float], ...]  # (artist, title, score: the first's 1.0)
+type Tagged = list[tuple[str, int]]  # MusicBrainz tags and genres: (name, votes)
 
 
 class ListeningUnavailable(Exception):
@@ -100,6 +111,18 @@ class ListeningUnavailable(Exception):
 
 class _Refused(Exception):
     """The token was refused (the metadata lookup only)."""
+
+
+class _Missing(Exception):
+    """ListenBrainz knows no user of that name (its listens only)."""
+
+
+class _TooLarge(ListeningUnavailable):
+    """An answer larger than ``BODY_LIMIT``."""
+
+
+class ListensRefused(Exception):
+    """ListenBrainz knows no user of the name whose listens were asked for."""
 
 
 @dataclass(frozen=True)
@@ -171,6 +194,23 @@ def _recording(row: Any) -> Recording | None:
     return Recording(mbid, artists, clean(row.get("artist_credit_name")))
 
 
+def _tagged(rows: Any) -> Tagged:
+    """MusicBrainz tags as ListenBrainz's metadata lists them: (name, votes), most first."""
+    found: dict[str, int] = {}
+    for row in rows if isinstance(rows, list) else ():
+        name = row.get("tag") if isinstance(row, dict) else None
+        votes = row.get("count") if isinstance(row, dict) else None
+        if (
+            isinstance(name, str)
+            and isinstance(votes, int)
+            and not isinstance(votes, bool)
+            and votes > 0
+            and (name := clean(name))
+        ):
+            found[name] = max(votes, found.get(name, 0))
+    return sorted(found.items(), key=lambda pair: -pair[1])
+
+
 def _score(row: dict[str, Any]) -> float:
     try:
         score = float(row.get("score") or 0)
@@ -204,6 +244,7 @@ class ListenBrainz:
         )
         self.pace = AsyncLimiter(1, 1)  # one request a second, as ListenBrainz asks
         self.resting_until = 0.0
+        self.listens_page = LISTENS_PAGE  # (smaller after a page too large)
         self.requests = 0  # observable in tests
         self._refused = ""  # the fingerprint of the token last refused (said once)
         self._token = self._fingerprint()  # ... of the token the answers below were found with
@@ -291,6 +332,70 @@ class ListenBrainz:
         found = await self._similar_artists(artist) if artist else ()
         self._artists.put(fold(name), found)
         return list(found)[:limit]
+
+    async def listens(self, user: str, before: int) -> tuple[list[tuple[int, str, str, str]], bool]:
+        """A page of a ListenBrainz user's public listens before ``before`` (Unix time),
+        the newest first: (listened at, artist, title, album), and whether more may follow
+        (the page is full). :class:`ListensRefused` for a user ListenBrainz does not know.
+        A failure here is this history's alone: it never rests ListenBrainz for radio,
+        discovery mixes, agents or tags (a rate limit still does)."""
+        count = self.listens_page
+        while True:
+            try:
+                data = await self._request(
+                    "GET",
+                    f"{API}/1/user/{quote(user, safe='')}/listens",
+                    params={"max_ts": str(before), "count": str(count)},
+                    missing_user=True,
+                    rests=False,
+                )
+                break
+            except _Missing:
+                raise ListensRefused from None
+            except _TooLarge:
+                if count <= FEWEST_LISTENS:
+                    raise
+                count = self.listens_page = max(FEWEST_LISTENS, count // 2)
+        payload = data.get("payload") if isinstance(data, dict) else None
+        rows = payload.get("listens") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            raise ListeningUnavailable
+        found: list[tuple[int, str, str, str]] = []
+        for row in rows:
+            meta = row.get("track_metadata") if isinstance(row, dict) else None
+            at = row.get("listened_at") if isinstance(row, dict) else None
+            if not isinstance(meta, dict) or not isinstance(at, int) or isinstance(at, bool):
+                continue
+            artist, title = clean(meta.get("artist_name")), clean(meta.get("track_name"))
+            if artist and title:
+                found.append((at, artist, title, clean(meta.get("release_name"))))
+        return found, len(rows) >= count
+
+    async def tags(self, songs: Sequence[tuple[str, str]]) -> dict[int, tuple[Tagged, Tagged]]:
+        """MusicBrainz's community tags and genres of each song, by its position: (its
+        recording's, its artists'), each as (name, votes). A song whose recording the exact
+        lookup does not find has none. Two requests for up to ``LOOKUP_ROWS`` songs: Labs'
+        lookup, then ListenBrainz's metadata of the recordings found."""
+        found: dict[int, tuple[Tagged, Tagged]] = {}
+        for start in range(0, len(songs), LOOKUP_ROWS):
+            part = tuple(songs[start : start + LOOKUP_ROWS])
+            recordings = await self._lookup(part)
+            ids = sorted({r.mbid for r in recordings if r is not None})
+            data: Any = {}
+            if ids:
+                data = await self._request(
+                    "POST",
+                    f"{API}/1/metadata/recording/",
+                    body={"recording_mbids": ids, "inc": "tag"},
+                )
+            if not isinstance(data, dict):
+                raise self._failed("an unreadable answer")
+            for at, recording in enumerate(recordings):
+                entry = data.get(recording.mbid) if recording is not None else None
+                block = entry.get("tag") if isinstance(entry, dict) else None
+                block = block if isinstance(block, dict) else {}
+                found[start + at] = (_tagged(block.get("recording")), _tagged(block.get("artist")))
+        return found
 
     # --- a song's recording -----------------------------------------------------------------
 
@@ -503,7 +608,17 @@ class ListenBrainz:
         params: dict[str, str] | None = None,
         body: Any = None,
         token: str = "",
+        missing_user: bool = False,
+        rests: bool = True,
     ) -> Any:
+        """The answer's JSON. ``rests``: whether a failure rests ListenBrainz for every
+        request (False for one person's history)."""
+
+        def failed(why: str, kind: type[ListeningUnavailable] = ListeningUnavailable) -> Exception:
+            if rests:
+                self._rest(REST_SECONDS, why)
+            return kind()
+
         if not self.available:
             raise ListeningUnavailable
         deadline = anyio.current_time() + self.settings.timeout_seconds
@@ -525,22 +640,24 @@ class ListenBrainz:
                     self._limits(response)
                     if token and response.status_code in (401, 403):
                         raise _Refused
+                    if missing_user and response.status_code == 404:
+                        raise _Missing
                     if response.status_code != 200:
-                        raise self._failed(f"HTTP {response.status_code}")
+                        raise failed(f"HTTP {response.status_code}")
                     content = bytearray()
                     async for part in response.aiter_bytes():
                         content.extend(part)
                         if len(content) > BODY_LIMIT:
-                            raise self._failed("an answer too large")
+                            raise failed("an answer too large", _TooLarge)
             return json.loads(content)
-        except (_Refused, ListeningUnavailable):
+        except (_Refused, _Missing, ListeningUnavailable):
             raise
         except TimeoutError:
-            raise self._failed("no answer in time") from None
+            raise failed("no answer in time") from None
         except httpx.HTTPError as exc:
-            raise self._failed(type(exc).__name__) from None
+            raise failed(type(exc).__name__) from None
         except ValueError:
-            raise self._failed("an unreadable answer") from None
+            raise failed("an unreadable answer") from None
 
     def _limits(self, response: httpx.Response) -> None:
         """A rate limit rests ListenBrainz for as long as it says (``X-RateLimit-Reset-In``),

@@ -170,6 +170,37 @@ def test_what_is_missing_is_said(world: DeliveryWorld, admin: Browser) -> None:
     assert 'data-outcome="catalog"' in other and not addon.requests("audio")
 
 
+def _fold(page: str) -> str:
+    """The test song's opening tag: a folded section."""
+    found = re.search(r'<details class="[^"]*" id="test-song"[^>]*>', page)
+    assert found, "the test song is not a folded section"
+    return found.group(0)
+
+
+def test_the_test_song_is_folded_below_add_add_on(world: DeliveryWorld, admin: Browser) -> None:
+    # Folded at first, at the page's end, after the form that adds an add-on.
+    world.add_source(world.addon("Answering"))
+    page = admin.get("addons").text
+    assert " open" not in _fold(page)
+    assert page.index('id="add-title"') < page.index('id="test-song"')
+    assert '<summary><span class="more-title" id="test-title">Play a test song</span>' in page
+    assert f'src="{PATH}/static/addon_test_song.js"' in page
+    # A test's answer opens it, so the result is not hidden behind a click.
+    answered = run_test(admin, q=TERM)
+    assert _fold(answered).endswith(" open>") and 'class="test-result"' in answered
+    assert answered.index('id="add-title"') < answered.index('id="test-song"')
+    # So does the words that a test needs something typed.
+    blank = run_test(admin, q="   ")
+    assert 'class="test-result"' not in blank and _fold(blank).endswith(" open>")
+    # Another visit, with nothing remembered of a test, finds it folded again.
+    fresh = Browser(world.server.base_url)
+    try:
+        assert fresh.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
+        assert " open" not in _fold(fresh.get("addons").text)
+    finally:
+        fresh.close()
+
+
 def test_only_an_administrator_tests(world: DeliveryWorld, admin: Browser) -> None:
     listener = Browser(world.server.base_url)
     try:

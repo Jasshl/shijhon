@@ -42,6 +42,7 @@ import pytest
 from shijhon.cleanup import Swept
 from shijhon.cli import main
 from shijhon.delivery.expiry import DeliveredAudio
+from shijhon.matching.grouping import DEFAULT_RULE
 from shijhon.navidrome.checks import PlaceholderWrites, StartupChecks
 from shijhon.navidrome.client import NavidromeError
 from shijhon.navidrome.usage import NOT_PRESENT, UsageSource, open_read_only
@@ -56,6 +57,7 @@ from tests.harness.engine import catalog_release
 from tests.harness.fake_addon import FakeTrack
 from tests.harness.library import Album, Track, cover_image, write_album
 from tests.harness.logs import collected
+from tests.harness.navidrome import NavidromeInstance
 from tests.harness.replay import Replay
 from tests.harness.subsonic import SubsonicClient
 
@@ -1593,6 +1595,9 @@ def test_placeholders_are_written_only_while_navidrome_keeps_missing_files(
         gate: PlaceholderWrites = writes.__self__  # type: ignore[attr-defined]
         gate.stated = "never"
         assert call(world, lambda: gate.refused(fresh=True)) is None
+        with pytest.raises(MaterializeError, match="grouping its albums follow is not known"):
+            world.materialize(release)
+        own_grouping(hidden)  # (the album grouping, which the configuration would tell)
         assert world.materialize(release).created
 
 
@@ -1652,9 +1657,17 @@ def gated(
     """Navidrome hiding its configuration: the stated setting is what the gate reads, so a
     test can change it as a restart of Navidrome with another setting would."""
     nd = navidrome_factory({"ND_DEVUISHOWCONFIG": "false"})
+    own_grouping(nd)
     with delivery_world(nd, tmp_path_factory.mktemp("gated"), warm_ahead_depth=0) as world:
         gate(world).stated = "never"
         yield world
+
+
+def own_grouping(nd: NavidromeInstance) -> None:
+    """The library given its own album grouping (Navidrome's default): with the
+    configuration hidden, the global one cannot be read."""
+    library = nd.native("GET", "library/1").json()
+    nd.native("PUT", "library/1", json={**library, "pidAlbum": DEFAULT_RULE})
 
 
 def gate(world: DeliveryWorld) -> PlaceholderWrites:

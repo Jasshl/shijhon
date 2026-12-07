@@ -65,6 +65,8 @@
 {% set signin = readiness.navidrome|default(none) %}
 {% set library = readiness.library|default(none) %}
 {% set writes = readiness.writes|default(none) %}
+{% set grouping = readiness.grouping|default(none) %}
+{% set version = readiness.version|default(none) %}
 {# The shared readiness result decides (the same words and steps as shijhon check); the
    page's own ping only adds the time and the version. #}
 {% set down = signin.state == "not answering" if signin else not nd.answering %}
@@ -81,9 +83,15 @@
 {% elif library and library.level != "ok" %}
 {{ light("", "Preparing the library") }}
 <p class="health-detail">{{ library.reason }}</p>
+{% elif version and version.level == "problem" %}
+{{ light("error", "Navidrome too old") }}
+<p class="health-detail">{{ version.reason }} <a class="health-link" href="#navidrome-title">What to do</a></p>
 {% elif writes and writes.level != "ok" %}
 {{ light("error" if writes.level == "problem" else "", "Catalog additions paused") }}
 <p class="health-detail">{{ writes.reason }} <a class="health-link" href="#navidrome-title">What to do</a></p>
+{% elif grouping and grouping.level == "problem" %}
+{{ light("error", "Additions paused") }}
+<p class="health-detail">{{ grouping.reason }} <a class="health-link" href="#navidrome-title">What to do</a></p>
 {% else %}
 {{ light("ok", "Answering") }}
 <p class="health-detail">{{ nd.took_ms|round|int }} ms{% if nd.version %} · version <code>{{ nd.version }}</code>{% endif %}</p>
@@ -209,7 +217,7 @@
 {% endif %}
       </dd></div>
       <div><dt>Address</dt><dd><code>{{ nd_url }}</code></dd></div>
-      <div><dt>Version</dt><dd>{% if nd.version %}<code>{{ nd.version }}</code>{% if nd.version == pinned %}, the version Shijhon is tested with{% else %}; Shijhon is tested with <code>{{ pinned }}</code>{% endif %}{% else %}<span class="muted">Unknown while it isn't answering</span>{% endif %}</dd></div>
+      <div><dt>Version</dt><dd>{% if version and version.level == "problem" %}<span class="status status-error"><span class="led led-error" aria-hidden="true"></span><span>{% if nd.version %}<code>{{ nd.version }}</code>: {% endif %}{{ version.reason }}</span></span><span class="readout-note">{{ version.step }} Shijhon is tested with <code>{{ pinned }}</code>.</span>{% elif nd.version %}<code>{{ nd.version }}</code>{% if nd.version == pinned %}, the version Shijhon is tested with{% else %}; Shijhon is tested with <code>{{ pinned }}</code>{% endif %}{% else %}<span class="muted">Unknown while it isn't answering</span>{% endif %}</dd></div>
 {% if nd.songs is not none %}
       <div><dt>Library</dt><dd>{% if nd.albums is not none %}{{ nd.albums|count }} albums, {% endif %}{{ nd.songs|count }} songs{% if nd.last_scan %}; last scan {{ nd.last_scan|when }}{% endif %}</dd></div>
 {% endif %}
@@ -221,6 +229,14 @@
 {% endif %}
 {% if writes %}
       <div><dt>Catalog additions</dt><dd>{% if writes.level == "ok" %}{{ writes.words }}: {{ writes.reason }}{% else %}<span class="status{% if writes.level == 'problem' %} status-error{% endif %}"><span class="led{% if writes.level == 'problem' %} led-error{% endif %}" aria-hidden="true"></span><span>{{ writes.words }}: {{ writes.reason }}</span></span>{% endif %}{% if writes.detail %}<span class="readout-note">{{ writes.detail }}</span>{% endif %}{% if writes.step and writes.level != "ok" %}<span class="readout-note">{{ writes.step }}</span>{% endif %}</dd></div>
+{% endif %}
+{% if grouping %}
+      <div><dt>Album grouping</dt><dd>{% if grouping.level == "ok" %}{{ grouping.words }}: {{ grouping.reason }}{% else %}<span class="status{% if grouping.level == 'problem' %} status-error{% endif %}"><span class="led{% if grouping.level == 'problem' %} led-error{% endif %}" aria-hidden="true"></span><span>{{ grouping.words }}: {{ grouping.reason }}</span></span>{% endif %}{% if grouping.detail %}<span class="readout-note">{{ grouping.detail }}</span>{% endif %}{% if grouping.step and grouping.level != "ok" %}<span class="readout-note">{{ grouping.step }}</span>{% endif %}{% if grouping.state == "changed" %}
+        <form method="post" action="{{ prefix }}/grouping/keep">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="rule" value="{{ grouping.value }}">
+          <button class="btn-small">Keep the new grouping</button>
+        </form>{% endif %}</dd></div>
 {% endif %}
     </dl>
   </div>

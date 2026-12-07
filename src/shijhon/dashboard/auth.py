@@ -226,14 +226,14 @@ async def navidrome_login(
 
 def token_epoch(native: object, user_id: str) -> int | None:
     """The account's token epoch in the session token Navidrome's ``/auth/login`` answered
-    with: Navidrome 0.64.2 raises it with every password change (the change of its own and
+    with: Navidrome 0.65.0 raises it with every password change (the change of its own and
     an administrator's reset alike) and puts it in the token's ``ep`` claim, a whole
     number, which it leaves out while it is 0. None when there is no readable token.
 
     The token comes in Navidrome's own answer to a sign-in it has just checked, server to
     server. It is not verified here (Shijhon has no key to), and only this number is read
     from it: who signed in stays the answer's own ``id``, which the token's ``uid`` claim
-    must name (Navidrome 0.64.2 always puts it in). A token without it, or for another ID,
+    must name (Navidrome 0.65.0 always puts it in). A token without it, or for another ID,
     or unreadable in any way, gives no epoch.
     """
     if not isinstance(native, str) or not native or len(native) > 16_384:

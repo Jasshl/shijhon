@@ -33,7 +33,6 @@ from mutagen.mp4 import MP4, MP4FreeForm
 from mutagen.oggvorbis import OggVorbis
 from mutagen.wavpack import WavPack
 
-from shijhon.matching.grouping import album_key
 from shijhon.music_imports import retag, tagmap
 from tests.harness.music_import_formats import IMPORT_FORMATS, import_tone
 
@@ -72,7 +71,7 @@ def test_a_copy_in_every_writable_format_takes_the_albums_tags(tmp_path: Path, f
     audio, tags = _parsed(target, fmt.suffix)
     assert tagmap.family(audio)
     mine = tagmap.album_tags(audio, tags)
-    assert album_key(mine, "") == album_key(ALBUM, "Tide Paper")
+    assert retag.READ_BACK.key(mine, "") == retag.READ_BACK.key(ALBUM, "Tide Paper")
     assert mine["album"] == ["Night Letters"]
     # MP4's ©day also aliases the release date, after the explicit RELEASEDATE.
     assert mine["releasedate"] == (

@@ -1,6 +1,6 @@
 """Suite C — interception (placeholder audio; the commit half follows with catalog IDs).
 
-Placeholder audio is intercepted on every Navidrome 0.64.2 route that serves audio:
+Placeholder audio is intercepted on every Navidrome 0.65.0 route that serves audio:
 ``stream`` and ``download`` (GET, POST, HEAD, ``.view``), ``getTranscodeDecision`` /
 ``getTranscodeStream``, share links and jukebox. Requests where Shijhon does no work are
 forwarded without a credential check. With wrong credentials a placeholder request
@@ -205,7 +205,7 @@ def test_a_method_in_small_letters_is_the_method_navidrome_gets(
 def test_a_form_is_read_as_far_as_navidrome_reads_it(
     world: DeliveryWorld, addon: FakeAddon, method: str
 ) -> None:
-    """Navidrome 0.64.2 reads a form of up to 10 MiB and answers a longer one with an error
+    """Navidrome 0.65.0 reads a form of up to 10 MiB and answers a longer one with an error
     before it looks at a parameter: up to that length Shijhon intercepts, a longer one gets
     Navidrome's own answer - never the placeholder's silence."""
     limit = 10 << 20

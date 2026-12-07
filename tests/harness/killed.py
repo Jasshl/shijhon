@@ -12,13 +12,20 @@ to fill, its songs linked by track number>, "only": [track numbers]}``,
 another edition, ``tests.harness.engine.edition_with``, through the cleanup's own removal),
 ``{"action": "finish", "album": ..., "title": ..., "from": [key, songs], "to": [key,
 songs]}`` (Shijhon finishing a replacement an earlier version left unfinished),
+``{"action": "stand_in", "album": <a filled album>, "title": ..., "key": ..., "count": ...,
+"navidrome_db": ...}`` (the stand-ins of the album's tracks the owner has in it now taken
+out, the album filled from ``tests.harness.engine.edition``),
 ``{"action": "replace", "song": ..., "delivered": <path>}``,
-``{"action": "revert", "song": ...}``, ``{"action": "recover", "song": ...}`` (the
-startup's repair of a swap a stop interrupted), ``{"action": "retag", "song": ..., "key": ...,
+``{"action": "revert", "song": ...}``, ``{"action": "list_album", "song": ..., "names":
+[...]}`` (its album's list given to a placeholder or delivered audio), ``{"action":
+"recover", "song": ...}`` (the startup's repair of a swap a stop interrupted),
+``{"action": "retag", "song": ..., "key": ...,
 "count": ..., "title": <the new title>}``, ``{"action": "track_lists", "key": ..., "count":
 ...}`` (the library pass reading the release's track list again, as ``listed_later`` lists
 it) or ``{"action": "artist_list", "lists": {text:
-[names]}}`` (an artist lists pass over the library's files; its steps are "write <step>").
+[names]}}`` (an artist lists pass over the library's files; its steps are "write <step>",
+and "album releases tagged"), or ``{"action": "artist_confirm", "album": ..., "artist":
+...}`` (an administrator's confirmed split of a held album, the same steps).
 The step "between renames" kills a swap after its first rename (the old file is in its
 backup, the new one not yet in place). Exits with 3 when the step was never reached.
 """
@@ -46,6 +53,7 @@ from shijhon.store import Store
 from tests.harness.engine import (
     PLACEHOLDER_FOLDER,
     catalog_release,
+    edition,
     edition_with,
     fills_for,
     listed_later,
@@ -75,8 +83,8 @@ async def run(spec: dict[str, Any]) -> None:
             os.kill(os.getpid(), signal.SIGKILL)
 
     engine.step = step
-    if spec["action"] == "artist_list":
-        await _artist_list(spec, service, store, step)
+    if spec["action"] in ("artist_list", "artist_confirm"):
+        await _artist_list(spec, service, store, step, engine)
         return
     if spec["kill_at"] == "between renames":
         rename = os.replace
@@ -121,6 +129,13 @@ async def run(spec: dict[str, Any]) -> None:
         usage = UsageSource(Path(spec["navidrome_db"]), export=False)
         cleanup = Cleanup(engine, database=Path(spec["database"]), usage=usage, filler=fills)
         await fills.change_edition(spec["album"], str(editions[1].ref), cleanup.take_out_now)
+    elif action == "stand_in":
+        release = edition(spec["key"], spec["count"], spec["title"])
+        fills = fills_for(engine, store, service, release)
+        usage = UsageSource(Path(spec["navidrome_db"]), export=False)
+        cleanup = Cleanup(engine, database=Path(spec["database"]), usage=usage, filler=fills)
+        fills.stand_ins_out = cleanup.take_out_stand_in
+        await fills.owned_stand_ins(spec["album"])
     elif action == "finish":
         editions = [
             edition_with(key, spec["title"], {int(n): at for n, at in songs.items()})
@@ -137,6 +152,8 @@ async def run(spec: dict[str, Any]) -> None:
         await engine.redeliver(spec["song"], Path(spec["delivered"]), unused_since=float("inf"))
     elif action == "recover":
         await engine.recover_swap(spec["song"])
+    elif action == "list_album":
+        await engine.list_album_artists_of(spec["song"], spec["names"])
     elif action == "retag":
         track = dataclasses.replace(release.tracks[0], title=spec["title"])
         await engine.retag(spec["song"], track, release)
@@ -147,15 +164,19 @@ async def run(spec: dict[str, Any]) -> None:
         raise ValueError(action)
 
 
-async def _artist_list(spec: dict[str, Any], service: Any, store: Any, step: Any) -> None:
+async def _artist_list(
+    spec: dict[str, Any], service: Any, store: Any, step: Any, engine: Any
+) -> None:
     from shijhon.artist_lists.files import LibraryFiles
     from shijhon.artist_lists.names import listed
     from shijhon.artist_lists.repair import ArtistLists
-    from shijhon.artist_lists.sources import Resolution, Subject
+    from shijhon.artist_lists.sources import Resolution, Sources, Subject
 
-    lists = spec["lists"]
+    lists = spec.get("lists") or {}
 
-    class Listing:
+    class Listing(Sources):
+        """The songs' lists as given; an album's from its recorded releases."""
+
         async def resolve(
             self, subject: Subject, *, link: bool = True, skips: Any = None
         ) -> Resolution:
@@ -169,10 +190,14 @@ async def _artist_list(spec: dict[str, Any], service: Any, store: Any, step: Any
     files = LibraryFiles(Path(spec["music"]), store, service, ScanCoordinator(service))
     files.step = step
     worker = ArtistLists(
-        service, store, Listing(), files, placeholder_folder=PLACEHOLDER_FOLDER, report=False,  # type: ignore[arg-type]
-        library=True, pause=0,
+        service, store, Listing(store, None, None), files, placeholder_folder=PLACEHOLDER_FOLDER,  # type: ignore[arg-type]
+        engine=engine, report=False, library=True, pause=0,
     )  # fmt: skip
-    await worker.once()
+    worker.step = step
+    if spec["action"] == "artist_confirm":
+        await worker.confirm(spec["album"], spec["artist"])
+    else:
+        await worker.once()
 
 
 def import_login(url: str) -> Any:

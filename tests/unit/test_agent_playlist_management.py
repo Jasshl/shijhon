@@ -486,7 +486,7 @@ def test_playlists_of_other_agents_are_visible_with_their_library_details_gated(
     anyio.run(run)
 
 
-def test_discovery_mixes_need_history_permission_and_last_fm(tmp_path: Path) -> None:
+def test_discovery_mixes_need_history_permission_and_a_history_source(tmp_path: Path) -> None:
     async def run() -> None:
         async with app_at(tmp_path / "db") as (app, http):
             service = app.service
@@ -496,6 +496,10 @@ def test_discovery_mixes_need_history_permission_and_last_fm(tmp_path: Path) -> 
             denied = await call(http, token, "create_discovery_mix", args)
             assert denied["error"]["missing_permissions"] == ["history"]
             token = await connect(http, "create status history")
+            # Navidrome's own plays need nothing; ListenBrainz needs a username.
+            caps = await call(http, token, "get_capabilities")
+            assert caps["features"]["discovery_mix"]["configured"]
+            await service.repo.connect(connected(listens_source="listenbrainz"))
             caps = await call(http, token, "get_capabilities")
             assert not caps["features"]["discovery_mix"]["configured"]
             missing = await call(http, token, "create_discovery_mix", args)

@@ -1,6 +1,6 @@
 """Suite K (continued) - no conversion when none is needed.
 
-Navidrome 0.64.2 serves a file as it is when a request's format is the file's own and its
+Navidrome 0.65.0 serves a file as it is when a request's format is the file's own and its
 bitrate at most the requested one (or none is requested), when a bitrate alone is at least
 the file's, and whatever an offset alone says (it applies only to a conversion): checked
 here against the test Navidrome with an owned file. A placeholder whose delivered audio

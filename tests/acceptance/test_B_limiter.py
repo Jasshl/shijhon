@@ -1,6 +1,6 @@
 """Suite B — Navidrome's own login limit behind Shijhon.
 
-Navidrome 0.64.2 refuses a user's logins from a client address after 5 failed ones within
+Navidrome 0.65.0 refuses a user's logins from a client address after 5 failed ones within
 20 seconds, the right password included, and allows 5 logins in 20 seconds per address at
 ``/auth/login``. The other suites run with that limit out of the way; this one runs with
 Navidrome's default, and with Shijhon's address among Navidrome's trusted sources, as

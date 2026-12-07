@@ -69,6 +69,7 @@ from shijhon.playlists.resolve import native_track
 from shijhon.playlists.similar import (
     LASTFM,
     LISTENBRAINZ,
+    NAVIDROME,
     Similarity,
     SimilarUnavailable,
     song_key,
@@ -91,17 +92,23 @@ LOOKUPS = 8
 SOUND_SECONDS = 10
 FACTS_SECONDS = 5
 STATUS_SECONDS = 3
-TAG_SECONDS = 5  # the longest one call waits for Last.fm tags
+TAG_SECONDS = 5  # the longest one call waits for new tags
 TAG_MARGIN = 3  # what the call keeps for the rest of its work
-TAG_LEAST = 1.0  # a shorter wait asks Last.fm for nothing
-TAG_REQUESTS = 40  # Last.fm requests in one call; tags already known cost none
+TAG_LEAST = 1.0  # a shorter wait asks the source of tags for nothing
+TAG_REQUESTS = 40  # requests for tags in one call; tags already known cost none
 SOUND_TOOLS = ["find_similar_songs", "search_by_sound", "find_sound_path"]
 LISTENING_SEEDS = 5  # seeds of one find_listened_together call
 LISTENING_SONGS = 50  # similar songs asked of each source for one seed
 LISTENING_SECONDS = 12  # the longest one call waits for the sources
-LISTENING_SETUP = (
-    "A Navidrome administrator turns ListenBrainz on on the ListenBrainz page of Shijhon's"
-    " settings, or the user connects a Last.fm key on the Playlists page."
+LISTENING_RESERVE = 4  # of those, kept for Navidrome's own after ListenBrainz's turn
+LASTFM_REFUSED = (
+    "Last.fm refuses the saved key: it answers only keys whose account has Last.fm Pro. The"
+    " user can choose a free source on the Playlists page."
+)
+LISTENBRAINZ_OFF = (
+    "ListenBrainz is turned off on this server. A Navidrome administrator can turn it on on"
+    " the ListenBrainz page of Shijhon's settings, or the user chooses another source on the"
+    " Playlists page."
 )
 SOUND_SETUP = (
     "A Navidrome administrator can connect AudioMuse-AI on the Sound analysis page of Shijhon's"
@@ -244,6 +251,75 @@ class Tools:
             _meta=meta,
         )
 
+    def sources(self, connection: Connection) -> dict[str, dict[str, Any]]:
+        """The account's sources of listening history, similar songs and tags: the one it
+        chose, the one in use (``none`` when it cannot answer; for similar songs, a key
+        Last.fm refuses or ListenBrainz turned off gives way to ListenBrainz or Navidrome's
+        own, as for radio) and what is missing for the choice."""
+        history = self.service.history
+        key = connection.lastfm_key
+        refused = key is not None and history.refusals.refused(key)
+        listening = Similarity(history).listening is not None
+
+        def lastfm(needs_user: bool) -> list[str]:
+            if key is None or (needs_user and not connection.history_user):
+                return ["Connect a Last.fm username and API key on the Playlists page."]
+            return [LASTFM_REFUSED] if refused else []
+
+        listens = connection.listens_source
+        listens_missing = {
+            "navidrome": [],
+            "lastfm": lastfm(True),
+            "listenbrainz": [LISTENBRAINZ_OFF]
+            if not listening
+            else []
+            if connection.listenbrainz_user
+            else ["Enter a ListenBrainz username on the Playlists page."],
+        }[listens]
+        similar = connection.similar_source
+        similar_missing = {
+            "navidrome": [],
+            "lastfm": lastfm(False),
+            "listenbrainz": [] if listening else [LISTENBRAINZ_OFF],
+        }[similar]
+        in_use: str = similar
+        asked: list[str]
+        if similar == "lastfm" and not similar_missing:
+            asked = [LASTFM, LISTENBRAINZ] if listening else [LASTFM]
+        elif similar == "navidrome" or not listening:
+            in_use, asked = NAVIDROME, [NAVIDROME]
+        else:
+            in_use, asked = LISTENBRAINZ, [LISTENBRAINZ, NAVIDROME]
+        if in_use != similar:
+            # Answered by another source meanwhile, as radio and discovery mixes are; the
+            # reason is said by ``refused`` or the ListenBrainz outcome ``off``.
+            similar_missing = []
+        tags = connection.tags_source
+        tags_missing = {
+            "none": [],
+            "lastfm": lastfm(False),
+            "musicbrainz": [] if listening else [LISTENBRAINZ_OFF],
+        }[tags]
+        return {
+            "listening_history": {
+                "chosen": listens,
+                "in_use": "none" if listens_missing else listens,
+                "missing": listens_missing,
+            },
+            "similar_songs": {
+                "chosen": similar,
+                "in_use": in_use,
+                "missing": similar_missing,
+                "asked": asked,
+                "refused": refused,
+            },
+            "tags": {
+                "chosen": tags,
+                "in_use": "none" if tags_missing else tags,
+                "missing": tags_missing,
+            },
+        }
+
     async def capabilities(self) -> dict[str, Any]:
         token = await self.auth()
         connection = await self.service.connection(str(token.subject))
@@ -253,11 +329,8 @@ class Tools:
             await self.service.ai_connection(connection, wait=False)
         except PlaylistError as exc:
             ai_missing = [str(exc)]
-        history_missing = (
-            []
-            if connection.history_user and connection.history_key.get_secret_value()
-            else ["Connect a Last.fm profile and application key."]
-        )
+        sources = self.sources(connection)
+        history_missing = sources["listening_history"]["missing"]
         audio_missing = [] if self.preparation else ["Audio services are starting."]
         adding = await self.service.daily_standing(connection.user_id)
         if self.preparation:
@@ -290,7 +363,6 @@ class Tools:
             }
 
         sound_feature = feature(("library",), sound_missing)
-        listening_on = Similarity(self.service.history).listening is not None
         sound_feature["ready"] = sound_feature["ready"] and sound_reachable
         releases = self.releases
         releases_on = (
@@ -339,7 +411,8 @@ class Tools:
                 "song_facts": {
                     **feature(("library",), []),
                     "tools": ["get_song_facts", "get_playlist_profile"],
-                    "tags": bool(connection.history_key.get_secret_value()),
+                    "tags": not sources["tags"]["missing"] and connection.tags_source != "none",
+                    "tags_source": connection.tags_source,
                 },
                 "sound_analysis": {
                     **sound_feature,
@@ -349,16 +422,11 @@ class Tools:
                     "setup_url": self.sound_url,
                 },
                 "listening_similarity": {
-                    **feature(
-                        ("library",),
-                        []
-                        if listening_on or connection.history_key.get_secret_value()
-                        else [LISTENING_SETUP],
-                    ),
+                    **feature(("library",), sources["similar_songs"]["missing"]),
                     "tools": ["find_listened_together"],
                     "sources": {
-                        "listenbrainz": listening_on,
-                        "lastfm": bool(connection.history_key.get_secret_value()),
+                        name: name in sources["similar_songs"]["asked"]
+                        for name in (LASTFM, LISTENBRAINZ, NAVIDROME)
                     },
                 },
                 "listening_history": feature(("history",), history_missing),
@@ -412,6 +480,20 @@ class Tools:
                     ("status",), [] if self.preparation else ["Audio services are starting."]
                 ),
             },
+            # Where this account's listening history, similar songs and tags come from (its
+            # choices on the Playlists page) and whether each answers.
+            "sources": {
+                name: {
+                    "chosen": state["chosen"],
+                    "in_use": state["in_use"],
+                    "missing_configuration": state["missing"],
+                }
+                for name, state in sources.items()
+            }
+            | {
+                "lastfm_key_refused": sources["similar_songs"]["refused"],
+                "setup_url": self.setup_url,
+            },
             "server_ai": {
                 "configured": not ai_missing,
                 "health": "not_checked",
@@ -435,7 +517,7 @@ class Tools:
                 "browser_required": [
                     "Following your artists for new releases (New releases page)",
                     "AI connection credentials and endpoint",
-                    "Last.fm account and history application key",
+                    "Sources of listening history, similar songs and tags, and a Last.fm key",
                     "AudioMuse-AI connection (Navidrome administrators, Sound analysis page)",
                 ],
                 "installation_required": [
@@ -470,7 +552,7 @@ class Tools:
                 "managed too. Telling library songs apart in them needs library permission.",
                 "Read permissions do not imply consent to use personal context for every task.",
                 "Library membership is not listening evidence. Entries can include placeholders.",
-                "Song facts, Last.fm tags and sound analysis are approximate hints and many "
+                "Song facts, tags and sound analysis are approximate hints and many "
                 "songs have none. Your own musical knowledge comes first; a missing fact is "
                 "never a reason to drop a song.",
                 "Explicit tracks publish what resolves; the request's tracks report each "
@@ -623,8 +705,8 @@ class Tools:
 
     @staticmethod
     def tag_wait() -> float:
-        """Seconds a call can still give Last.fm: its own limit, less what the call's deadline
-        needs for the rest of its work."""
+        """Seconds a call can still give the source of tags: its own limit, less what the
+        call's deadline needs for the rest of its work."""
         left = anyio.current_effective_deadline() - anyio.current_time()
         return max(0.0, min(TAG_SECONDS, left - TAG_MARGIN))
 
@@ -636,19 +718,19 @@ class Tools:
         *,
         fetch: bool,
     ) -> str:
-        """Put each entry's Last.fm tags on it and say how that went: ``not_configured`` (no
-        Last.fm key), ``cached_only`` (nothing was asked for), ``ok``, ``partial`` (time or
-        the request limit ran out first: ask again for more) or ``unavailable``. Tags known
-        from earlier are used first; a missing, slow or failing Last.fm never fails the call."""
-        if facts.tag_status == "off":
-            return "not_configured"
+        """Put each entry's tags on it and say how that went: ``not_configured`` (no source
+        of tags can be asked: none chosen, no Last.fm key, ListenBrainz off), ``cached_only``
+        (nothing was asked for), ``ok``, ``partial`` (time or the request limit ran out
+        first: ask again for more) or ``unavailable``. Tags known from earlier are used
+        first; a missing, slow or failing source never fails the call."""
+        off = facts.tag_status == "off"  # (the tags already cached are still put on)
         tracks = []
         for raw in songs:
             try:
                 tracks.append(native_track(dict(raw)))
             except (ValueError, TypeError, KeyError):
                 continue  # no artist or title to look up
-        wait = self.tag_wait() if fetch else 0.0
+        wait = self.tag_wait() if fetch and not off else 0.0
         facts.requests = TAG_REQUESTS
         try:
             await facts.lookup_tags(tracks, cached_only=wait < TAG_LEAST, budget=wait)
@@ -658,6 +740,8 @@ class Tools:
         for item in entries:
             if tags := facts.song_tags.get(str(item.get("id"))):
                 item["tags"] = tags
+        if off:
+            return "not_configured"
         if facts.tag_status != "used":
             return "unavailable"
         if not fetch:
@@ -671,8 +755,9 @@ class Tools:
         songs: Iterable[Mapping[str, Any]],
         entries: list[dict[str, Any]],
     ) -> dict[str, str]:
-        """Tags already known, on list entries: nothing is asked of Last.fm, so lists stay
-        fast. ``{"tags": "cached_only"}`` when a Last.fm key makes that worth saying."""
+        """Tags already known, on list entries: nothing is asked of the source, so lists stay
+        fast. ``{"tags": "cached_only"}`` when a source that can be asked makes that worth
+        saying."""
         state = await self.add_tags(Facts(self.service, connection), songs, entries, fetch=False)
         return {} if state == "not_configured" else {"tags": state}
 
@@ -787,11 +872,19 @@ class Tools:
             history_days=self.service.settings.history_days,
             authorize=check,
         )
+        source = data.pop("history_source", connection.listens_source)
         return {
-            **data,
-            "source": "connected_lastfm_history",
+            **{k: v for k, v in data.items() if k not in ("history_format", "history_complete")},
+            # Navidrome's plays: songs last played within the window, each with its plays over
+            # all time; the others: the listens within the window, one by one.
+            "source": {
+                "navidrome": "navidrome_plays",
+                "listenbrainz": "listenbrainz_listens",
+                "lastfm": "lastfm_listens",
+            }[source],
             "window_days": self.service.settings.history_days,
-            "format": "recording_listen_counts",
+            "format": data.get("history_format", "recording_listen_counts"),
+            "complete": data.get("history_complete", True),
         }
 
     async def new_releases(self, limit: int) -> dict[str, Any]:
@@ -930,7 +1023,7 @@ class Tools:
             if item.get("id") in sounds:
                 item["sound"] = sound_facts(sounds[item["id"]])
         # The listed songs get their tags looked up; the rest of the summary uses the ones
-        # already known, so a long playlist does not wait for Last.fm.
+        # already known, so a long playlist does not wait for the source of tags.
         facts = Facts(self.service, connection)
         tags = await self.add_tags(facts, everything[: len(listed)], listed, fetch=True)
         await self.add_tags(
@@ -1055,10 +1148,11 @@ class Tools:
     async def listened_together(
         self, seed_ids: list[str], seed_tracks: list[SeedTrack], count: int
     ) -> dict[str, Any]:
-        """Songs people listen to together with the seeds, by ListenBrainz (for everyone,
-        unless it is off) and Last.fm (with the user's key): each source's lists, the
-        songs on several lists and high on them first. Names only: whether the library or
-        the catalog has a song is not looked up."""
+        """Songs people listen to together with the seeds, from the account's source of
+        similar songs: Last.fm (with the user's key) and ListenBrainz, ListenBrainz (with
+        Navidrome's own for the seeds it knows none for), or Navidrome's own. Each source's
+        lists, the songs on several lists and high on them first. Names only: whether the
+        library or the catalog has a song is not looked up."""
         token = await self.auth("library")
         ids = self.song_ids(seed_ids, LISTENING_SEEDS, "seed_song_ids")
         if not 1 <= count <= MAX_RESULTS:
@@ -1068,32 +1162,23 @@ class Tools:
         if len(ids) + len(seed_tracks) > LISTENING_SEEDS:
             raise RequestError(f"Use up to {LISTENING_SEEDS} seeds in all.")
         connection = await self.service.connection(str(token.subject))
-        key = connection.history_key if connection.history_key.get_secret_value() else None
+        state = self.sources(connection)["similar_songs"]
+        asked: list[str] = state["asked"]
+        key = connection.lastfm_key if LASTFM in asked else None
         similarity = Similarity(self.service.history)
-        listening = similarity.listening is not None
-        if key is None and not listening:
-            raise SetupRequired(
-                "listening_similarity",
-                f"No source of listening similarity is set up. {LISTENING_SETUP} Meanwhile "
-                "choose songs from your own musical knowledge.",
-            )
         readable, unreadable = await self.read_songs(connection, ids)
-        seeds = list(
-            dict.fromkeys(
-                [
-                    *(
-                        (str(s.get("artist") or ""), str(s.get("title") or ""))
-                        for s in readable.values()
-                    ),
-                    *((t.artist.strip(), t.title.strip()) for t in seed_tracks),
-                ]
-            )
-        )
-        seeds = [(artist, title) for artist, title in seeds if artist and title]
+        named: dict[tuple[str, str], str] = {}  # (artist, title) -> library ID, when known
+        for ident, read in readable.items():
+            named.setdefault((str(read.get("artist") or ""), str(read.get("title") or "")), ident)
+        for track in seed_tracks:
+            named.setdefault((track.artist.strip(), track.title.strip()), "")
+        seeds = [(artist, title) for artist, title in named if artist and title]
         if not seeds:
             raise RequestError("None of the seed songs could be read.", 404)
-        heard: dict[str, dict[int, list[tuple[str, str]]]] = {LASTFM: {}, LISTENBRAINZ: {}}
-        failed: dict[str, int] = {LASTFM: 0, LISTENBRAINZ: 0}
+        sources = (LASTFM, LISTENBRAINZ, NAVIDROME)
+        heard: dict[str, dict[int, list[tuple[str, str]]]] = {name: {} for name in sources}
+        failed: dict[str, int] = dict.fromkeys(sources, 0)
+        listened = anyio.Event()
 
         async def ask(source: str, at: int) -> None:
             """One source's songs for one seed, kept as soon as they are there."""
@@ -1105,27 +1190,59 @@ class Tools:
                 if source == LASTFM:
                     assert key is not None
                     heard[source][at] = await similarity.lastfm_tracks(key, names, LISTENING_SONGS)
-                else:
+                elif source == LISTENBRAINZ:
                     assert similarity.listening is not None
                     found = await similarity.listening.similar_songs(names, LISTENING_SONGS)
-                    heard[source][at] = [(a, t) for a, t, _ in found]
-            except (SimilarUnavailable, ListeningUnavailable):
+                    if found:
+                        heard[source][at] = [(a, t) for a, t, _ in found]
+                else:
+                    theirs = await self.service.history.own().similar(
+                        connection, artist, title, LISTENING_SONGS, named[seeds[at]]
+                    )
+                    heard[source][at] = [(s["artist"], s["title"]) for s in theirs]
+            except (SimilarUnavailable, ListeningUnavailable, PlaylistError):
                 failed[source] += 1
             except Exception as exc:  # one source never fails the other's answer
                 log.warning("agent listening similarity failed: %s", type(exc).__name__)
                 failed[source] += 1
 
-        asked = [s for s, on in ((LASTFM, key is not None), (LISTENBRAINZ, listening)) if on]
+        cut: set[str] = set()  # sources stopped before every seed was answered
+
+        async def from_listenbrainz() -> None:
+            # A slow ListenBrainz leaves Navidrome's own a turn for the seeds it lacks.
+            share = LISTENING_SECONDS - (LISTENING_RESERVE if NAVIDROME in asked else 0)
+            try:
+                with anyio.move_on_after(share) as turn:
+                    async with anyio.create_task_group() as group:
+                        for at in range(len(seeds)):
+                            group.start_soon(ask, LISTENBRAINZ, at)
+                if turn.cancel_called:
+                    cut.add(LISTENBRAINZ)
+            finally:
+                listened.set()
+
+        async def from_navidrome() -> None:
+            if LISTENBRAINZ in asked:  # (only for the seeds ListenBrainz knows none for)
+                await listened.wait()
+            async with anyio.create_task_group() as group:
+                for at in range(len(seeds)):
+                    if at not in heard[LISTENBRAINZ]:
+                        group.start_soon(ask, NAVIDROME, at)
+
         with anyio.move_on_after(LISTENING_SECONDS) as waiting:
             async with anyio.create_task_group() as group:
-                for source in asked:
+                if LASTFM in asked:
                     for at in range(len(seeds)):
-                        group.start_soon(ask, source, at)
+                        group.start_soon(ask, LASTFM, at)
+                if LISTENBRAINZ in asked:
+                    group.start_soon(from_listenbrainz)
+                if NAVIDROME in asked:
+                    group.start_soon(from_navidrome)
         scores: dict[tuple[str, str], float] = {}
         shown: dict[tuple[str, str], tuple[str, str]] = {}
-        sources: dict[tuple[str, str], set[str]] = {}
+        found_in: dict[tuple[str, str], set[str]] = {}
         own = {song_key(seed) for seed in seeds}
-        for source in (LASTFM, LISTENBRAINZ):
+        for source in sources:
             for at in sorted(heard[source]):
                 listed = heard[source][at]
                 for rank, song in enumerate(listed):
@@ -1133,22 +1250,30 @@ class Tools:
                         continue
                     scores[song_id] = scores.get(song_id, 0.0) + 1 - rank / len(listed)
                     shown.setdefault(song_id, song)
-                    sources.setdefault(song_id, set()).add(source)
+                    found_in.setdefault(song_id, set()).add(source)
         ranked = sorted(scores, key=lambda k: -scores[k])[:count]
 
-        def state(source: str, on: bool, off: str) -> str:
+        def outcome(source: str, off: str) -> str:
             """``ok``, ``partial`` (some seeds failed or ran out of time), ``unavailable``
-            (none answered) or ``off``/``not_configured``."""
-            if not on:
+            (none answered), ``not_needed`` (Navidrome's own, when ListenBrainz knew every
+            seed), or ``off``/``not_configured``/``refused``/``not_chosen``."""
+            if source not in asked:
                 return off
             answered = len(heard[source])
-            if answered == len(seeds):
+            if source == NAVIDROME and LISTENBRAINZ in asked:
+                wanted = len(seeds) - len(heard[LISTENBRAINZ])
+                if not wanted:
+                    return "not_needed"  # (ListenBrainz knew every seed)
+            else:
+                wanted = len(seeds)
+            if answered >= wanted:
                 return "ok"
-            gave_up = failed[source] > 0 or waiting.cancel_called
+            gave_up = failed[source] > 0 or waiting.cancel_called or source in cut
             if not gave_up:
                 return "ok"
             return "partial" if answered else "unavailable"
 
+        listening_off = "off" if similarity.listening is None else "not_chosen"
         await self.auth("library")
         return {
             "seeds": [{"artist": a, "title": t} for a, t in seeds],
@@ -1157,13 +1282,21 @@ class Tools:
                 {
                     "artist": shown[k][0],
                     "title": shown[k][1],
-                    "sources": sorted(sources[k]),
+                    "sources": sorted(found_in[k]),
                 }
                 for k in ranked
             ],
             "sources": {
-                LISTENBRAINZ: state(LISTENBRAINZ, listening, "off"),
-                LASTFM: state(LASTFM, key is not None, "not_configured"),
+                LISTENBRAINZ: outcome(LISTENBRAINZ, listening_off),
+                LASTFM: outcome(
+                    LASTFM,
+                    "refused"
+                    if state["refused"] and connection.similar_source == LASTFM
+                    else "not_configured"
+                    if connection.similar_source == LASTFM
+                    else "not_chosen",
+                ),
+                NAVIDROME: outcome(NAVIDROME, "not_chosen"),
             },
         }
 
@@ -1295,6 +1428,8 @@ class Tools:
         async with self.service.changing():
             await self.auth("settings")
             await self.service.choose_ai_model(str(token.subject), choices.model)
+        # As a save on the dashboard: Last.fm is asked whether it accepts the key in use.
+        await self.service.history.recheck(await self.service.connection(str(token.subject)))
         return {"updated": ["model"], "capabilities": await self.capabilities()}
 
 
@@ -1326,7 +1461,7 @@ def register_tools(
         """Search or browse this user's library. Use only when the user requests library
         data/context. Library entries may include placeholders; membership is not
         listening evidence. Entries show year, genres and, when the files have them, bpm
-        and moods, and Last.fm tags the server already knows (none are looked up here; use
+        and moods, and community tags the server already knows (none are looked up here; use
         get_song_facts for that). include_sound adds approximate sound-analysis hints (tempo,
         key, energy and feature percentiles within this library, labels) to the songs that
         have them; many songs have none, and that says nothing against a song.
@@ -1356,7 +1491,7 @@ def register_tools(
         playlist_id: str = "", offset: int = 0, limit: int = 30, include_sound: bool = False
     ) -> CallToolResult:
         """List the user's native playlists, or read one owned playlist's ordered tracks with
-        year, genres and (when the files have them) bpm and moods, plus Last.fm tags the
+        year, genres and (when the files have them) bpm and moods, plus community tags the
         server already knows. include_sound adds approximate sound-analysis hints to the
         songs that have them. No server AI is
         needed. To relate a new request to a playlist, pass its ID as a reference to
@@ -1369,8 +1504,8 @@ def register_tools(
     @mcp.tool(annotations=read)
     async def get_song_facts(song_ids: list[str]) -> CallToolResult:
         """Facts about up to 100 library songs by Navidrome song ID (from search_library or
-        get_native_playlists): year, genres, bpm and moods when present, up to five Last.fm
-        tags (when the user connected a Last.fm key; looked up for these songs within a few
+        get_native_playlists): year, genres, bpm and moods when present, up to five community
+        tags (from the user's chosen source, MusicBrainz or Last.fm; looked up within a few
         seconds, so a long list may be partly tagged and a second call adds more), and
         approximate sound-analysis hints (tempo, key, energy and feature percentiles within
         this library, labels) for the songs that have them. Songs without sound facts are
@@ -1385,7 +1520,7 @@ def register_tools(
         """Describe one owned native playlist: its first songs (1 to 100, default 30) with facts,
         and a summary over up to 500 songs: year range, top genres, medians and spreads of
         energy, tempo and feature percentiles (percentiles compare songs within this library),
-        top sound labels and Last.fm tags, and how many songs have sound facts or tags. Use
+        top sound labels and community tags, and how many songs have sound facts or tags. Use
         it to see what an existing
         playlist is like, for example before building something more energetic. Hints only;
         works without sound analysis, with less in the summary.
@@ -1401,7 +1536,7 @@ def register_tools(
     ) -> CallToolResult:
         """Find library songs that sound like seed songs (up to 20 Navidrome song IDs) and/or an
         owned playlist, and unlike up to 20 songs to avoid. Returns up to 100 songs, best
-        first, each with artist, title, album, sound facts and Last.fm tags when known; seeds
+        first, each with artist, title, album, sound facts and community tags when known; seeds
         and the playlist's own songs are left out. Needs sound analysis; says so when it is
         not set up or not reachable. Suggestions are hints: judge them with your own
         knowledge of the music and submit exact artist/title tracks to create_playlist.
@@ -1443,10 +1578,11 @@ def register_tools(
         count: int = 30,
     ) -> CallToolResult:
         """Find songs that people listen to together with up to 5 seed songs: library songs
-        by Navidrome song ID and/or any songs by artist and title. Uses ListenBrainz's
-        listening sessions (for everyone, unless an administrator turned it off) and
-        Last.fm's similar songs (when the user connected a Last.fm key); sources says how
-        each answered. Returns up to 100 songs, those on several lists and high on them
+        by Navidrome song ID and/or any songs by artist and title. Uses the user's chosen
+        source of similar songs: ListenBrainz's listening sessions (with Navidrome's own
+        similar songs for seeds it does not know), Last.fm's similar songs with
+        ListenBrainz's, or Navidrome's own (library songs only); sources says how each
+        answered. Returns up to 100 songs, those on several lists and high on them
         first, each with artist, title and the sources that list it; the seeds are left out.
         Names only: the songs may or may not be in the library or the catalog - find them
         with search_library or search_catalog, or submit them as exact artist/title tracks
@@ -1595,7 +1731,7 @@ def register_tools(
         song_ids: list[str] | None = None,
     ) -> CallToolResult:
         """Shijhon's own refreshes of a described playlist (saved instructions, server AI)
-        or a discovery mix (history permission, Last.fm), only when requested: pause/resume
+        or a discovery mix (history permission), only when requested: pause/resume
         daily or weekly refreshes, or refresh once (`preview` waits for review). They run
         while you are offline. Refresh an agent-curated playlist with
         replace_playlist_tracks instead. `forget_edits` makes refreshes and replacements
@@ -1619,8 +1755,9 @@ def register_tools(
         """Save this user's choice among administrator-approved server AI models only when the
         user requests it, with settings permission. Blank uses the administrator's default.
         Shijhon uses it for description-based and recurring
-        playlists; this does not change the external agent's model. Last.fm account changes,
-        credentials and endpoints use the signed-in setup page; runner installation/authentication
+        playlists; this does not change the external agent's model. Sources of listening
+        history, similar songs and tags, Last.fm keys, credentials and endpoints use the
+        signed-in setup page; runner installation/authentication
         belongs on the server. Never ask for credentials in chat.
         """
         return await tools.guarded(lambda: tools.configure(choices))

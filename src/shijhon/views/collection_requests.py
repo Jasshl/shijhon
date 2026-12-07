@@ -254,7 +254,7 @@ class CollectionRequests:
             "1",
             "t",
         )
-        # Navidrome 0.64.2 increments only on stopped, above its duration threshold,
+        # Navidrome 0.65.0 increments only on stopped, above its duration threshold,
         # with scrobbling enabled. Confirm the count rather than guessing that threshold.
         stopped = (
             call.name == "reportPlayback"

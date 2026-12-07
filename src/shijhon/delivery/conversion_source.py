@@ -1,5 +1,5 @@
 """The source of a streamed conversion, read from its first bytes as Navidrome will read
-the song's library file (TagLib 2.0.2, which Navidrome 0.64.2 uses).
+the song's library file (TagLib 2.0.2, which Navidrome 0.65.0 uses).
 
 A conversion streamed as the add-on's answer arrives must make Navidrome's own decision
 (``delivery/converting.py``): whether it converts at all, and at which bitrate, sample

@@ -584,6 +584,12 @@ def test_commits_that_would_change_nothing_do_no_work(
     track = f"sh.tr.demo.{tracks('album-feat-standard')[0]['ref']['id']}"
     client.ok("unstar", {"albumId": album})  # nothing in the library to unstar
     client.ok("setRating", {"id": track, "rating": "0"})
+    # A rating Navidrome refuses (0.65: outside 0-5) gets its own error, nothing added.
+    for ident, given in ((track, "6"), (album, "-1"), (album, "")):
+        params = {"id": ident, "rating": given}
+        through = client.request("setRating", params).json()["subsonic-response"]
+        direct = world.nd.client().request("setRating", params).json()["subsonic-response"]
+        assert through["status"] == "failed" and through["error"] == direct["error"], given
     # Album downloads with catalog tracks are refused before anything is added.
     refused = client.request("download", {"id": album}).json()["subsonic-response"]
     assert refused["status"] == "failed" and "not supported" in refused["error"]["message"]

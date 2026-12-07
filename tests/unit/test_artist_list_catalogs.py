@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,9 @@ from pydantic import BaseModel
 
 from shijhon.artist_lists.sources import Skips, Sources, Subject, Unavailable
 from shijhon.catalog import plugin
-from shijhon.catalog.base import CatalogError
+from shijhon.catalog.base import CatalogError, SearchResults
+from shijhon.catalog.base import scope as catalog_scope
+from shijhon.catalog.model import CatalogRef, CatalogRelease, ReleaseKind
 from shijhon.catalog.paced import PacedCatalog
 from shijhon.catalog.plugin import Adapter, Problem
 from shijhon.catalog.setup import artist_list_catalogs
@@ -32,6 +35,7 @@ pytestmark = pytest.mark.anyio
 KIND = "tallybook"  # an invented adapter
 OTHER = "the tallybook catalog"
 BOTH = ("Ash Vane", "Bell Orrin")
+MB, MB_NAME = "musicbrainz", "the musicbrainz catalog"  # (the one that may override)
 
 
 class ShelfSettings(BaseModel):
@@ -261,6 +265,237 @@ async def test_a_failure_of_its_search_is_a_failure_not_an_empty_answer(store: S
         await Sources(store, None, Addons(), [(KIND, Searching())]).resolve(SUBJECT)
 
 
+# --- the configured catalog's one artist (owner, 2026-12-04) ---------------------------
+
+
+async def test_its_separate_artists_override_the_configured_catalog_s_one_artist(
+    store: Store,
+) -> None:
+    band = Catalog(isrc=[track("c1", artists=(JOINED,))])
+    split = Catalog(search=[track("x1", artists=BOTH)])
+    found = await Sources(store, band, Addons(), [(MB, split)]).resolve(SUBJECT)
+    assert (found.state, found.names, found.source) == ("resolved", BOTH, "musicbrainz_search")
+    assert band.asked == ["isrc"]  # (the configured catalog is not searched again)
+    # Only MusicBrainz overrides it (the owner's decision), not another catalog adapter.
+    found = await Sources(store, band, Addons(), [(KIND, split)]).resolve(SUBJECT)
+    assert (found.state, found.source) == ("ambiguous", "one_artist")
+    # Its own one artist keeps the text joined.
+    agrees = Catalog(isrc=[track("x2", artists=(JOINED,))])
+    found = await Sources(store, band, Addons(), [(MB, agrees)]).resolve(SUBJECT)
+    assert (found.state, found.vetoed_by) == ("ambiguous", ("the catalog", MB_NAME))
+    # Not an add-on's list: only a catalog for artist lists overrides it.
+    addon = Catalog(isrc=[track("i1", artists=BOTH)])
+    found = await Sources(store, band, Addons(addon)).resolve(SUBJECT)
+    assert (found.state, found.source) == ("ambiguous", "one_artist")
+    # Nor while an add-on names one artist too.
+    vetoing = Catalog(isrc=[track("i2", artists=(JOINED,))])
+    found = await Sources(store, band, Addons(vetoing), [(MB, split)]).resolve(SUBJECT)
+    assert (found.state, found.source) == ("ambiguous", "one_artist")
+
+
+def release(ident: str, artists: tuple[str, ...], title: str = "Night") -> CatalogRelease:
+    return CatalogRelease(
+        ref=CatalogRef("cat", ident),
+        title=title,
+        artist=JOINED,
+        kind=ReleaseKind.ALBUM,
+        release_date="2020",
+        artists=artists,
+    )
+
+
+class Albums(Catalog):
+    """A catalog whose search finds albums (without their tracks: asked for by ID)."""
+
+    def __init__(self, *albums: CatalogRelease, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.albums = albums
+
+    async def search(self, term: str, limit: int = 20) -> SearchResults:
+        self.asked.append("search:" + term)
+        if self.fail == "all":
+            raise CatalogError("unavailable", "down")
+        return SearchResults(albums=tuple(replace(a, tracks=()) for a in self.albums))
+
+    async def album(self, ident: str) -> CatalogRelease:
+        self.asked.append("album:" + ident)
+        if self.fail == "album":
+            raise CatalogError("unavailable", "down")
+        return next(a for a in self.albums if a.ref.id == ident)
+
+
+SONGS = ("Night Song", "Day Song")
+TRACKS = [(title, 200_000) for title in SONGS]  # (the album's songs in order, with lengths)
+
+
+def with_songs(album: CatalogRelease, *titles: str, length: int = 200_000) -> CatalogRelease:
+    return replace(album, tracks=tuple(track(f"{album.ref.id}-{n}", title=t, number=n + 1,
+                                             duration_ms=length)
+                                       for n, t in enumerate(titles)))  # fmt: skip
+
+
+async def test_an_album_s_list_comes_from_its_release(store: Store) -> None:
+    sources = Sources(store, Catalog(), Addons(), [(KIND, Albums())])
+    found = await sources.album(JOINED, "Night", [release("al1", BOTH)])
+    assert (found.state, found.names, found.source) == ("resolved", BOTH, "release")
+    found = await sources.album(JOINED, "Night", [release("al1", BOTH), release("al2", ())])
+    assert found.state == "resolved"  # (one that lists none says nothing)
+    # The same artists in another order: listed, in the text's order.
+    found = await sources.album(JOINED, "Night", [release("al1", tuple(reversed(BOTH)))])
+    assert (found.state, found.names, found.source) == ("resolved", BOTH, "release")
+    text = "Ash Vane, Bell, Orrin"
+    one, two = ("Ash Vane, Bell", "Orrin"), ("Ash Vane", "Bell, Orrin")
+    found = await sources.album(text, "Night", [release("al1", one), release("al3", two)])
+    assert (found.state, found.source) == ("ambiguous", "lists_differ")
+    found = await sources.album(JOINED, "Night", [release("al1", ())])
+    assert found.state == "unresolved"
+    # A release that credits other artists than the text holds it (never the songs' lists).
+    found = await sources.album(JOINED, "Night", [release("al4", ("Cole Wren",))])
+    assert (found.state, found.source) == ("ambiguous", "release_differs")
+
+
+async def test_an_album_the_configured_catalog_names_one_artist_is_split_by_another_catalog(
+    store: Store,
+) -> None:
+    band = [release("al1", (JOINED,))]
+    split = Albums(
+        with_songs(release("x1", BOTH, "Night (Deluxe)"), *SONGS),  # (an edition marker)
+        with_songs(release("x2", BOTH, "Morning"), *SONGS),
+    )
+    sources = Sources(store, Catalog(), Addons(), [(MB, split)])
+    found = await sources.album(JOINED, "Night", band, tracks=TRACKS)
+    assert (found.state, found.names, found.source) == ("resolved", BOTH, "musicbrainz_album")
+    assert split.asked == ["search:Night Ash Vane", "album:x1"]  # (its songs asked for)
+    # Another catalog adapter's album does not override it: only MusicBrainz.
+    found = await Sources(store, Catalog(), Addons(), [(KIND, split)]).album(
+        JOINED, "Night", band, tracks=TRACKS
+    )
+    assert (found.state, found.vetoed_by) == ("ambiguous", ("the catalog",))
+    # Not the same album: other songs, the same songs in another order, of other lengths,
+    # or another version of the title with the same song titles (a live album).
+    for other in (
+        with_songs(release("x5", BOTH, "Night"), "Night Song (Live)", "Intro"),
+        with_songs(release("x6", BOTH, "Night"), *reversed(SONGS)),
+        with_songs(release("x7", BOTH, "Night"), *SONGS, length=260_000),
+        with_songs(release("x8", BOTH, "Night (Live)"), *SONGS),
+        with_songs(release("x9", BOTH, "Night"), *SONGS, length=0),  # (lengths not known)
+    ):
+        found = await Sources(store, Catalog(), Addons(), [(MB, Albums(other))]).album(
+            JOINED, "Night", band, tracks=TRACKS
+        )
+        assert (found.state, found.source) == ("ambiguous", "one_artist"), other.ref.id
+    # Without the album's songs nothing corroborates it either.
+    found = await sources.album(JOINED, "Night", band)
+    assert (found.state, found.source) == ("ambiguous", "one_artist")
+    # It names one artist too, or none of its albums is this one: left joined.
+    agrees = Albums(with_songs(release("x3", (JOINED,)), *SONGS))
+    found = await Sources(store, Catalog(), Addons(), [(MB, agrees)]).album(
+        JOINED, "Night", band, tracks=TRACKS
+    )
+    assert (found.state, found.vetoed_by) == ("ambiguous", ("the catalog", MB_NAME))
+    elsewhere = Albums(with_songs(release("x4", BOTH, "Morning"), *SONGS))
+    found = await Sources(store, Catalog(), Addons(), [(MB, elsewhere)]).album(
+        JOINED, "Night", band, tracks=TRACKS
+    )
+    assert (found.state, found.source) == ("ambiguous", "one_artist")
+    # Without a catalog for artist lists, the one artist stands.
+    found = await Sources(store, Catalog(), Addons(Albums(*split.albums))).album(
+        JOINED, "Night", band, tracks=TRACKS
+    )
+    assert (found.state, found.vetoed_by) == ("ambiguous", ("the catalog",))
+    # One that cannot be asked: a later question.
+    with pytest.raises(Unavailable):
+        await Sources(store, Catalog(), Addons(), [(MB, Albums(fail="all"))]).album(
+            JOINED, "Night", band, tracks=TRACKS
+        )
+    # Nor one whose album's songs cannot be had now, even with another album to go on.
+    unread = Albums(*split.albums, fail="album")
+    with pytest.raises(Unavailable):
+        await Sources(store, Catalog(), Addons(), [(MB, unread)]).album(
+            JOINED, "Night", band, tracks=TRACKS
+        )
+
+
+async def test_an_add_on_s_list_does_not_keep_the_other_catalogs_from_being_searched(
+    store: Store,
+) -> None:
+    """Only the configured catalog names one artist and an add-on lists two: a catalog for
+    artist lists is searched all the same, and its list overrides the one artist."""
+    band = Catalog(isrc=[track("c1", artists=(JOINED,))])
+    addon = Catalog(isrc=[track("i1", artists=BOTH)])
+    split = Catalog(search=[track("x1", artists=BOTH)])
+    found = await Sources(store, band, Addons(addon), [(MB, split)]).resolve(SUBJECT)
+    assert found.state == "resolved" and found.names == BOTH
+    assert any(a.startswith("search:") for a in split.asked)
+    # Its search giving nothing: the add-on's list alone does not override it.
+    empty = Catalog()
+    found = await Sources(store, band, Addons(addon), [(MB, empty)]).resolve(SUBJECT)
+    assert (found.state, found.source) == ("ambiguous", "one_artist")
+
+
+async def test_an_album_s_matched_release_is_asked_once_a_pass_and_a_failure_waits(
+    store: Store,
+) -> None:
+    """A release the background check matched (complete) is asked of the catalog once a
+    pass (the songs' and the album pass share it); one that cannot be asked is missing
+    for that album only; a deferred plan's release is used only when it still fits."""
+    catalog = MatchedCatalog({"m1": release("m1", BOTH)})
+    sources = Sources(store, catalog, Addons())
+    scope = catalog_scope(catalog)
+    for album_id, ref, outcome, plan in (
+        ("a1", "cat:m1", "complete", None),
+        ("a2", "cat:m2", "deferred", "{}"),
+        ("a3", "cat:m3", "complete", None),
+    ):
+        await store.execute(
+            "INSERT INTO album_matches (album_id, scope, outcome, release_ref, plan, reason,"
+            " checked_at) VALUES (?, ?, ?, ?, ?, '', 1)",
+            [album_id, scope, outcome, ref, plan],
+        )
+    skips = Skips()
+    first = await sources.album_releases("a1", skips)
+    again = await sources.album_releases("a1", skips)
+    assert (
+        [str(r.ref) for r in first.releases] == ["cat:m1"] == [str(r.ref) for r in again.releases]
+    )
+    assert catalog.asked == ["album:m1"] and first.refs == ["cat:m1"] and not first.missing
+    # A deferred plan: its release only as ``planned`` gives it (Fills's check), never asked.
+    plan = await sources.album_releases("a2", skips)
+    assert plan.releases == [] and plan.refs == ["cat:m2"] and catalog.asked == ["album:m1"]
+    planned = release("m2", BOTH)
+
+    async def fits(album_id: str) -> CatalogRelease | None:
+        return planned if album_id == "a2" else None
+
+    sources.planned = fits
+    assert (await sources.album_releases("a2", skips)).releases == [planned]
+    # The catalog down: that album's release is missing, and once skipped not asked again.
+    catalog.down = True
+    missing = await sources.album_releases("a3", skips)
+    assert missing.missing and missing.releases == []
+    await sources.album_releases("a3", skips)
+    asked = len(catalog.asked)
+    await sources.album_releases("a3", skips)
+    assert len(catalog.asked) == asked  # (skipped for the pass)
+    assert (await sources.album_refs()) == {"a1": ["cat:m1"], "a2": ["cat:m2"], "a3": ["cat:m3"]}
+
+
+class MatchedCatalog(Catalog):
+    region = ""
+
+    def __init__(self, albums: dict[str, CatalogRelease]) -> None:
+        super().__init__()
+        self.albums, self.down = albums, False
+
+    async def album(self, ident: str) -> CatalogRelease:
+        self.asked.append("album:" + ident)
+        if self.down:
+            raise CatalogError("unavailable", "down")
+        if ident not in self.albums:
+            raise CatalogError("not_found", "none")
+        return self.albums[ident]
+
+
 # --- the application ---------------------------------------------------------------------
 
 
@@ -286,3 +521,46 @@ async def test_the_application_asks_them_and_closes_them(tmp_path: Path) -> None
         with anyio.fail_after(10):
             await app.shutdown()
     assert built[-1].closed
+
+
+async def test_an_album_whose_release_names_one_of_its_artists_is_listed_by_musicbrainz(
+    store: Store,
+) -> None:
+    """A release that names only one of the text's artists (an add-on that gives the first
+    artist alone beside its joined credit) is settled like a one-artist answer: by
+    MusicBrainz's album with the same songs that names them all."""
+    for named in ("Bell Orrin", "Ash Vane"):
+        partial = [release("al1", (named,))]
+        split = Albums(with_songs(release("x1", tuple(reversed(BOTH))), *SONGS))
+        found = await Sources(store, Catalog(), Addons(), [(MB, split)]).album(
+            JOINED, "Night", partial, tracks=TRACKS
+        )
+        assert (found.state, found.names, found.source) == (
+            "resolved", BOTH, "musicbrainz_album"
+        ), named  # fmt: skip
+    # Without MusicBrainz, or with no album of it that is this one: held, as partial.
+    found = await Sources(store, Catalog(), Addons()).album(
+        JOINED, "Night", [release("al1", ("Bell Orrin",))], tracks=TRACKS
+    )
+    assert (found.state, found.source, found.vetoed_by) == ("ambiguous", "release_partial", ())
+    elsewhere = Albums(with_songs(release("x4", BOTH, "Morning"), *SONGS))
+    found = await Sources(store, Catalog(), Addons(), [(MB, elsewhere)]).album(
+        JOINED, "Night", [release("al1", ("Bell Orrin",))], tracks=TRACKS
+    )
+    assert (found.state, found.source) == ("ambiguous", "release_partial")
+    # MusicBrainz skipped for the pass (it kept failing): a later question, not a hold.
+    skipped = Skips()
+    for _ in range(5):
+        skipped.failed(MB_NAME, "HTTP 503", addon=False)
+    assert skipped.skips(MB_NAME)
+    for held in ([release("al1", ("Bell Orrin",))], [release("al1", (JOINED,))]):
+        with pytest.raises(Unavailable):
+            await Sources(store, Catalog(), Addons(), [(MB, split)]).album(
+                JOINED, "Night", held, skipped, tracks=TRACKS
+            )
+    # A name that is only part of one artist's name is not one of them: the release
+    # credits another artist.
+    found = await Sources(store, Catalog(), Addons(), [(MB, split)]).album(
+        JOINED, "Night", [release("al1", ("Bell",))], tracks=TRACKS
+    )
+    assert (found.state, found.source) == ("ambiguous", "release_differs")

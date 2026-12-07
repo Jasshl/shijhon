@@ -320,7 +320,7 @@ def client(world: DeliveryWorld) -> Iterator[SubsonicClient]:
 def radio(world: DeliveryWorld) -> Radio:
     radio = world.services.radio
     assert radio is not None
-    radio.resting_until = radio.listening_resting_until = 0.0
+    radio.resting_until = radio.listening_resting_until = radio.lastfm_resting_until = 0.0
     return radio
 
 
@@ -623,6 +623,129 @@ def test_listenbrainz_failing_without_a_key_never_holds_lastfm_s_radio(
     ]
     assert [s["id"] for s in similar(client, id=SEED_ID)] == expected
     assert saved_at(world, SONG_KEY) is not None
+
+
+def as_listener(world: DeliveryWorld) -> list[Any]:
+    """The seed's radio for the account that connected no Last.fm key."""
+    listener = SubsonicClient(
+        world.server.base_url, "listener", "invented-listener-password", headers=HOST,
+        client="Radio",
+    )  # fmt: skip
+    try:
+        return similar(listener, id=SEED_ID)
+    finally:
+        listener.close()
+
+
+def test_a_refused_key_gets_what_a_caller_without_a_key_gets_and_is_not_asked_again(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    lastfm: FakeLastFm,
+    listenbrainz: FakeListenBrainz,
+    radio: Radio,
+) -> None:
+    listenbrainz.song(FIRST, "Amber 2", SIMILAR)
+    forget(world, LISTENING_KEY, SONG_KEY)
+    history = world.services.playlists.history  # type: ignore[union-attr]
+    history.refusals.forget(SecretStr(KEY))
+    lastfm.refuse = True
+    sent = len(lastfm.requests)
+    try:
+        # The first request learns the refusal: Navidrome's answer, and no rest for anyone.
+        assert similar(client, id=SEED_ID) == []
+        assert len(lastfm.requests) == sent + 1
+        assert history.refusals.refused(SecretStr(KEY))
+        assert radio.resting_until == radio.lastfm_resting_until == 0.0
+        assert saved_at(world, SONG_KEY) is None and saved_at(world, LISTENING_BOTH_KEY) is None
+        # From then on the key's caller gets ListenBrainz's list, as one without a key does.
+        expected = expected_ids(world)
+        assert [s["id"] for s in similar(client, id=SEED_ID)] == expected
+        assert saved_at(world, LISTENING_KEY) is not None
+        assert [s["id"] for s in as_listener(world)] == expected
+        assert similar(client, "getSimilarSongs", id=SEED_ID)
+        # Last.fm was not asked again.
+        assert len(lastfm.requests) == sent + 1
+    finally:
+        lastfm.refuse = False
+        history.refusals.forget(SecretStr(KEY))
+
+
+def test_a_caller_who_chose_navidrome_s_own_gets_navidrome_s_answer(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    lastfm: FakeLastFm,
+    listenbrainz: FakeListenBrainz,
+    radio: Radio,
+) -> None:
+    listenbrainz.song(FIRST, "Amber 2", SIMILAR)
+    playlists = world.services.playlists
+    assert playlists is not None
+
+    async def admin() -> Connection:
+        row = await playlists.repo.store.fetchone(
+            "SELECT id FROM playlist_owners WHERE username=?", [ADMIN_USER]
+        )
+        assert row is not None
+        found = await playlists.repo.connection(row["id"])
+        assert found is not None
+        return found
+
+    before = world.server.call(admin)
+    assert before.similar_source == "lastfm"  # (a key in use before the choice existed)
+
+    async def choose(source: str) -> None:
+        await playlists.repo.connect(before.model_copy(update={"similar_source": source}))
+
+    sent, asked = len(lastfm.requests), len(listenbrainz.requests)
+    world.server.call(lambda: choose("navidrome"))
+    try:
+        for method, _ in METHODS:
+            answer = client.request(method, {"id": SEED_ID})
+            assert answer.status_code == 200 and answer.content == empty(world, method)
+        catalog_artist = info(client, "getArtistInfo2", id=f"sh.ar.demo.{BAND_ID}")
+        assert catalog_artist.get("similarArtist", []) == []
+        assert len(lastfm.requests) == sent and len(listenbrainz.requests) == asked
+    finally:
+        world.server.call(lambda: choose("lastfm"))
+
+
+def test_a_refused_key_without_listenbrainz_rests_nobody(
+    world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio: Radio
+) -> None:
+    forget(world, LISTENING_KEY, SONG_KEY)
+    history = world.services.playlists.history  # type: ignore[union-attr]
+    history.refusals.forget(SecretStr(KEY))
+    lastfm.refuse = True
+    try:
+        assert similar(client, id=SEED_ID) == []
+        assert similar(client, id=SEED_ID) == []  # (ListenBrainz is off: nothing to show)
+        assert radio.resting_until == radio.lastfm_resting_until == 0.0
+    finally:
+        lastfm.refuse = False
+        history.refusals.forget(SecretStr(KEY))
+    assert similar(client, id=SEED_ID)  # a key Last.fm accepts again is asked again
+
+
+def test_lastfm_failing_for_a_key_never_holds_the_lists_made_without_it(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    lastfm: FakeLastFm,
+    listenbrainz: FakeListenBrainz,
+    radio: Radio,
+) -> None:
+    listenbrainz.song(FIRST, "Amber 2", SIMILAR)
+    forget(world, LISTENING_KEY, LISTENING_BOTH_KEY, SONG_KEY)
+    lastfm.status = 503
+    try:
+        assert similar(client, id=SEED_ID) == []  # the key's caller: Last.fm failed
+        assert radio.lastfm_resting_until > 0 and radio.resting_until == 0.0
+        # A caller without a key is shown ListenBrainz's list all the same.
+        expected = expected_ids(world)
+        assert [s["id"] for s in as_listener(world)] == expected
+        assert saved_at(world, LISTENING_KEY) is not None
+        assert radio.listening_resting_until == 0.0
+    finally:
+        lastfm.status = 200
 
 
 # A catalog song only ListenBrainz lists as listened together with the seed.
@@ -935,7 +1058,7 @@ def test_a_failing_lastfm_leaves_navidrome_s_empty_answer_and_is_left_alone_for_
         assert len(lastfm.requests) == sent
     finally:
         lastfm.status = 200
-    radio.resting_until = 0.0
+    radio.lastfm_resting_until = 0.0
     assert similar(client, id=SEED_ID)  # asked again, and saved
     assert saved_at(world, SONG_KEY) is not None
 
@@ -1234,7 +1357,7 @@ def test_radios_and_similar_artists_are_made_a_few_at_a_time_each_kind_apart(
 def test_the_playlists_page_says_what_the_key_is_also_used_for(
     world: DeliveryWorld, radio: Radio
 ) -> None:
-    note = "radio and similar artists from Last.fm, for music in your library and in the catalog"
+    note = "For radio and similar artists in your apps, discovery mixes and agents."
     browser = Browser(world.server.base_url)
     try:
         assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
@@ -1246,6 +1369,34 @@ def test_the_playlists_page_says_what_the_key_is_also_used_for(
             radio.enabled = True
     finally:
         browser.close()
+
+
+@pytest.mark.usefixtures("real_key_check")
+def test_the_playlists_page_says_when_lastfm_refuses_the_saved_key(
+    world: DeliveryWorld, lastfm: FakeLastFm, radio: Radio
+) -> None:
+    note = "Last.fm refuses this key"
+    history = world.services.playlists.history  # type: ignore[union-attr]
+    new = {"history_user": "", "history_source": "manual", "history_key": "invented-new-key"}
+    form = {**new, "history_key": KEY}  # (the key the other tests go on with)
+    browser = Browser(world.server.base_url)
+    try:
+        assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
+        lastfm.refuse = True
+        try:  # saving a key Last.fm refuses is asked about once, and said with the choices
+            assert browser.submit("playlists", new, "playlists/connection").status_code == 303
+            page = browser.get("playlists").text
+            assert note in page and "Last.fm Pro" in page
+            assert "Navidrome's plays or ListenBrainz for listening history" in page
+            assert "MusicBrainz for tags" in page
+        finally:
+            lastfm.refuse = False
+        # A key Last.fm accepts: no note.
+        assert browser.submit("playlists", form, "playlists/connection").status_code == 303
+        assert note not in browser.get("playlists").text
+    finally:
+        browser.close()
+        history.refusals.forget(SecretStr(KEY))
 
 
 # --- library items ---------------------------------------------------------------------
@@ -1407,7 +1558,7 @@ def test_navidrome_s_own_radio_stands_in_when_nothing_is_known(
         for ident in (ids["placed"], ids["placed album"], ids["placed artist"]):
             mine = {s["id"] for s in similar(client, id=ident)}
             assert mine and mine == navidrome_s(world, ident), ident
-            radio.resting_until = 0.0
+            radio.lastfm_resting_until = 0.0
     finally:
         lastfm.status = 200
     assert saved_at(world, PLACED_KEY) is None

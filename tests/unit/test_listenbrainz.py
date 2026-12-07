@@ -521,7 +521,7 @@ async def test_discovery_candidates_add_listenbrainz_s_and_score_both_sources_li
     only = by_song[("Marrow Lane", "Paper Boats")]
     assert only["lastfm"] is False and "Listened together" in only["reason"]
     assert "lastfm" not in by_song[("Copper Owls", "Low Lights")]
-    assert by_song[SEED]["reason"] == "A familiar track from your imported history"
+    assert by_song[SEED]["reason"] == "A familiar track from your listening history"
     # One lookup for all seeds, then the seed's list: names only.
     assert listening.asked("/acr-lookup")[0].body == [
         {"artist_credit_name": SEED[0], "recording_name": SEED[1]}

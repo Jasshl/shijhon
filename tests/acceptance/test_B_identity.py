@@ -1,6 +1,6 @@
 """Suite B — who the client is, for Navidrome.
 
-Navidrome 0.64.2 limits failed logins per client address and user name, reading the
+Navidrome 0.65.0 limits failed logins per client address and user name, reading the
 address from forwarding headers only from its trusted sources, which then may also name
 the user in a ``Remote-User`` header. Shijhon names each client's address itself and
 drops what an untrusted client claims (its addresses, a user header), so that Shijhon can
@@ -19,7 +19,7 @@ import httpx
 import pytest
 
 from shijhon.proxy.app import HandlerResult, ProxyApp, RequestContext
-from shijhon.proxy.auth import Caller, CredentialChecker
+from shijhon.proxy.auth import Caller, CredentialChecker, Refusal
 from shijhon.proxy.forwarding import Forwarding
 from shijhon.proxy.params import RestCall
 from shijhon.proxy.upstream import Upstream
@@ -57,8 +57,9 @@ class Capture:
         self.seen.append((scope["path"], headers))
         answer: dict[str, Any] = {"status": "ok", "version": "1.16.1", "type": "navidrome"}
         query = dict(parse_qsl(scope["query_string"].decode()))
-        if scope["path"] == "/rest/getUser":
-            answer["user"] = {"username": query.get("username", "")}
+        if scope["path"] == "/rest/tokenInfo":  # (the header's user first, as Navidrome)
+            named = headers.get("remote-user", [query.get("u", "")])[0]
+            answer["tokenInfo"] = {"username": named}
         body = json.dumps({"subsonic-response": answer}).encode()
         await send(
             {
@@ -118,7 +119,7 @@ def test_an_untrusted_client_claims_nothing(capture: tuple[Capture, RunningServe
     request to Navidrome's own API all name the peer, and carry no user header."""
     seen = requests_through(capture, trusted=[])
     paths = [path for path, _ in seen.seen]
-    checks = [p for p in paths if p in ("/rest/ping", "/rest/getUser")]
+    checks = [p for p in paths if p in ("/rest/ping", "/rest/tokenInfo")]
     assert len(checks) == 1 and "/rest/getAlbum" in paths
     for path in {*paths}:
         headers = seen.headers(path)
@@ -221,6 +222,40 @@ def test_a_header_user_with_letters_beyond_ascii(trusting: NavidromeInstance) ->
     assert anyio.run(main) == Caller("Jörg") and checker.pings == 1
 
 
+def test_a_header_user_counts_only_for_a_request_no_other_site_started(
+    trusting: NavidromeInstance,
+) -> None:
+    """Navidrome 0.65 ignores the reverse-proxy header's user on a request another site
+    started (``Sec-Fetch-Site``, else ``Origin`` against ``Host``) and on JSONP: so does
+    the check - also right after it accepted the same user for a request of the site
+    itself (its moments-ago acceptance is not reused)."""
+    checker = CredentialChecker(Upstream(trusting.base_url))
+    user = (b"Remote-User", ADMIN_USER.encode())
+
+    def call(headers: list[tuple[bytes, bytes]], query: bytes = b"v=1.16.1&c=tests") -> RestCall:
+        return RestCall.build("getAlbum", "GET", b"/rest/getAlbum", query, headers, None)
+
+    async def main() -> None:
+        try:
+            assert await checker.check(call([user])) == Caller(ADMIN_USER)
+            same = [user, (b"sec-fetch-site", b"same-origin")]
+            assert await checker.check(call(same)) == Caller(ADMIN_USER)
+            for other in (
+                [(b"sec-fetch-site", b"cross-site")],
+                [(b"sec-fetch-site", b"same-site")],
+                [(b"origin", b"https://elsewhere.example")],
+            ):
+                refused = await checker.check(call([user, *other]))
+                assert isinstance(refused, Refusal), other
+                assert b'<error code="10"' in refused.body, other  # no u: no one named
+            jsonp = await checker.check(call([user], b"v=1.16.1&c=tests&f=jsonp&callback=cb"))
+            assert isinstance(jsonp, Refusal) and b'"code":10' in jsonp.body
+        finally:
+            await checker.upstream.aclose()
+
+    anyio.run(main)
+
+
 def test_navidromes_own_user_header_is_dropped(
     navidrome_factory: NavidromeFactory, shijhon_factory: Any
 ) -> None:
@@ -318,6 +353,36 @@ def answered(
 def comparable(response: httpx.Response) -> tuple[int, dict[str, str], bytes]:
     headers = {k: v for k, v in response.headers.items() if k.lower() not in PER_CONNECTION}
     return response.status_code, headers, response.content
+
+
+def test_an_api_key_works_through_shijhon(world: tuple[DeliveryWorld, str]) -> None:
+    """An app signed in with a Navidrome API key - ``apiKey`` alone, or the key as the
+    password beside ``u`` - gets Shijhon's own answers (a catalog album, a search with
+    catalog results, a placeholder's stream as far as this world has audio); a revoked key
+    and a key with other credentials get Navidrome's refusals (errors 44 and 43), passed on
+    as they came."""
+    w, song = world
+    key, player = w.nd.create_api_key(ADMIN_USER, ADMIN_PASSWORD, "Key App")
+    base = {"v": "1.16.1", "c": "key-app", "f": "json"}
+    album = f"sh.al.demo.{str(fixture('album-twins-clean')['path']).split('/')[1]}"
+    for signed in ({"apiKey": key}, {"u": ADMIN_USER, "p": key}):
+        found = answered(w.server.base_url, "GET", "getAlbum", {**base, **signed, "id": album})
+        assert found.json()["subsonic-response"]["album"]["id"] == album, signed
+        term = str(fixture("search-duo")["params"]["term"])
+        search = answered(w.server.base_url, "GET", "search3", {**base, **signed, "query": term})
+        listed = search.json()["subsonic-response"]["searchResult3"]
+        assert any(str(a["id"]).startswith("sh.") for a in listed.get("album", [])), signed
+        # (The placeholder's own answer, past the check: this world has no add-on.)
+        stream = answered(w.server.base_url, "GET", "stream", {**base, **signed, "id": song})
+        error = stream.json()["subsonic-response"]["error"]
+        assert "audio unavailable" in error["message"], (signed, error)
+    both = answered(w.server.base_url, "GET", "stream", {**base, "apiKey": key, "u": ADMIN_USER})
+    assert both.json()["subsonic-response"]["error"]["code"] == 43
+    w.nd.revoke_api_key(ADMIN_USER, ADMIN_PASSWORD, player)
+    revoked = {**base, "apiKey": key}
+    for method, params in (("stream", {"id": song}), ("getAlbum", {"id": album})):
+        gone = answered(w.server.base_url, "GET", method, {**revoked, **params})
+        assert gone.json()["subsonic-response"]["error"]["code"] == 44, method
 
 
 @pytest.mark.parametrize("http_method", ["GET", "POST", "HEAD"])
@@ -443,7 +508,7 @@ def test_a_placeholder_is_never_forwarded_without_a_verdict(
 
     async def failing(method: str, raw_path: bytes, *rest: Any) -> httpx.Response:
         asked.append(raw_path)
-        if raw_path == b"/rest/getUser":
+        if raw_path == b"/rest/tokenInfo":
             return httpx.Response(503, headers={"content-type": "text/plain"}, stream=Busy())
         return await send(method, raw_path, *rest)
 
@@ -458,7 +523,7 @@ def test_a_placeholder_is_never_forwarded_without_a_verdict(
         for http_method in ("GET", "HEAD"):
             answer = answered(w.server.base_url, http_method, method, {**good, **params})
             assert answer.status_code == 502 and "retry-after" in answer.headers, method
-    assert set(asked) == {b"/rest/getUser"} and len(asked) == 6  # one check each, no forward
+    assert set(asked) == {b"/rest/tokenInfo"} and len(asked) == 6  # one check each, no forward
 
 
 class Busy(httpx.AsyncByteStream):

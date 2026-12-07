@@ -105,6 +105,11 @@ class SignInRefused(PlaylistError):
         super().__init__(REFUSED_FOR_NOW)
 
 
+ListensSource = Literal["navidrome", "lastfm", "listenbrainz"]
+SimilarSource = Literal["listenbrainz", "lastfm", "navidrome"]
+TagsSource = Literal["musicbrainz", "lastfm", "none"]
+
+
 class Model(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True, allow_inf_nan=False)
 
@@ -116,7 +121,14 @@ class Connection(Model):
     salt: SecretStr
     history_user: str = Field(default="", max_length=100)
     history_key: SecretStr = SecretStr("")
-    history_source: Literal["manual", "navidrome"] = "manual"
+    history_source: Literal["manual", "navidrome"] = "manual"  # where the Last.fm key is from
+    # Where listening history, similar songs and tags come from. A
+    # connection saved without one keeps Last.fm where its key was in use, else takes the
+    # free default (``sources``).
+    listens_source: ListensSource = "navidrome"
+    listenbrainz_user: str = Field(default="", max_length=100)
+    similar_source: SimilarSource = "listenbrainz"
+    tags_source: TagsSource = "musicbrainz"
     backend: Literal["none", "api", "codex", "claude"] = "none"
     endpoint: str = Field(default="", max_length=2048)
     model: str = Field(default="", max_length=100)
@@ -126,6 +138,31 @@ class Connection(Model):
     # with each password change); None when unknown, as for a sign-in saved before it was
     # recorded.
     epoch: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def sources(cls, data: Any) -> Any:
+        """A source not named: Last.fm where the connection's key served it (history with a
+        username and a key; similar songs and tags with a key), else the free default."""
+        if not isinstance(data, dict):
+            return data
+        key = data.get("history_key")
+        keyed = bool(key.get_secret_value() if isinstance(key, SecretStr) else key)
+        defaults = {
+            "listens_source": "lastfm" if keyed and data.get("history_user") else "navidrome",
+            "similar_source": "lastfm" if keyed else "listenbrainz",
+            "tags_source": "lastfm" if keyed else "musicbrainz",
+        }
+        missing = {name: value for name, value in defaults.items() if name not in data}
+        return {**data, **missing} if missing else data
+
+    @field_validator("listenbrainz_user")
+    @classmethod
+    def listenbrainz_name(cls, value: str) -> str:
+        value = value.strip()
+        if value and (not is_text(value) or "/" in value or value in (".", "..")):
+            raise ValueError("invalid ListenBrainz username")
+        return value
 
     @model_validator(mode="after")
     def runner_model(self) -> Connection:
@@ -166,8 +203,23 @@ class Connection(Model):
         return json.dumps(data)
 
     def require_history(self) -> None:
-        if not self.history_user or not self.history_key.get_secret_value():
+        """:class:`PlaylistError` when the chosen history source lacks what it needs."""
+        if self.listens_source == "lastfm" and (
+            not self.history_user or not self.history_key.get_secret_value()
+        ):
             raise PlaylistError("Connect a Last.fm username and API key to use listening history.")
+        if self.listens_source == "listenbrainz" and not self.listenbrainz_user:
+            raise PlaylistError("Enter your ListenBrainz username to use its listening history.")
+
+    def listens_identity(self) -> tuple[str, str]:
+        """Whose history is imported, and from where: imported listens belong to it."""
+        user = {"lastfm": self.history_user, "listenbrainz": self.listenbrainz_user}
+        return self.listens_source, user.get(self.listens_source, "")
+
+    @property
+    def lastfm_key(self) -> SecretStr | None:
+        """The Last.fm key, when one is saved."""
+        return self.history_key if self.history_key.get_secret_value() else None
 
 
 class AIPreferences(Model):

@@ -355,6 +355,11 @@ def test_agent_history_counts_only_the_reported_window(tmp_path: Path) -> None:
             assert result["history"] == [
                 {"artist": "Glass Orchard", "title": "First Lantern", "listens": 1}
             ]
+            assert (result["source"], result["format"], result["complete"]) == (
+                "lastfm_listens",
+                "recording_listen_counts",
+                True,
+            )
             assert len(await app.oauth.store.fetchall("SELECT * FROM playlist_listens")) == 2
 
     anyio.run(run)

@@ -1,7 +1,13 @@
 """Hints about songs for described playlists: year and genres as the library or the catalog
-give them, community tags from Last.fm, the sound analyzer's facts and where a song comes
-from. Every source is optional and bounded in requests and time; a missing, failing or
-slow source means fewer hints, never a failed playlist."""
+give them, community tags, the sound analyzer's facts and where a song comes from. Every
+source is optional and bounded in requests and time; a missing, failing or slow source
+means fewer hints, never a failed playlist.
+
+Tags come from the source the account chose on the Playlists page: MusicBrainz (its
+recordings' and artists' tags and genres, through ListenBrainz), Last.fm (with the account's
+key), or none. They are cached for every account, by source, and asked again after
+``TAG_TTL``. Tags that cannot be asked again (the source refuses or does not answer) stay
+in use however old, and Last.fm's cached tags stand in where MusicBrainz knows none."""
 
 from __future__ import annotations
 
@@ -18,8 +24,9 @@ import httpx
 from aiolimiter import AsyncLimiter
 
 from shijhon.matching.normalize import fold, recording_key
-from shijhon.playlists.history import ENDPOINT, History, items
-from shijhon.playlists.model import Connection, PlaylistError, Track, is_text
+from shijhon.playlists.history import ENDPOINT, History, is_refusal, items
+from shijhon.playlists.listenbrainz import ListeningUnavailable, Tagged
+from shijhon.playlists.model import Connection, PlaylistError, TagsSource, Track, is_text
 from shijhon.playlists.sound import FEATURES, SongSound
 from shijhon.store import Store
 from shijhon.views.ids import CatalogId
@@ -32,7 +39,8 @@ log = logging.getLogger(__name__)
 TAG_TTL = 30 * 86400
 TAG_SECONDS = 5  # one Last.fm request
 TAG_BUDGET = 15  # one batch of lookups, including the pace between requests
-TAG_REQUESTS = 120  # Last.fm requests in one generation; cached tags cost none
+TAG_REQUESTS = 120  # requests in one generation; cached tags cost none
+MUSICBRAINZ_ROWS = 50  # songs whose MusicBrainz tags one pair of requests asks for
 TAGS_KEPT = 5
 CONCURRENCY = 4
 SOUND_SECONDS = 15  # one call to the sound analyzer, or one batch of its songs' reads
@@ -46,7 +54,7 @@ Status = Literal["used", "off", "unavailable"]
 
 
 class TagsUnavailable(Exception):
-    """Last.fm did not answer usably: no tags now, and none cached."""
+    """The source of tags did not answer usably: no new tags now."""
 
 
 def tag_key(artist: str, title: str = "") -> tuple[str, str]:
@@ -81,48 +89,108 @@ def top_tags(value: Any, artist: str) -> list[str]:
     return kept
 
 
+def musicbrainz_tags(tagged: Tagged, artist: str) -> list[str]:
+    """MusicBrainz's tags by votes, most first; keep a few that describe the music."""
+    kept: list[str] = []
+    for name, _ in tagged:
+        name = " ".join(name.split()).casefold()
+        if (
+            name
+            and len(name) <= 40
+            and is_text(name)
+            and name not in JUNK_TAGS
+            and fold(name) != fold(artist)
+            and name not in kept
+        ):
+            kept.append(name)
+        if len(kept) == TAGS_KEPT:
+            break
+    return kept
+
+
 class Tags:
-    """Community tags from Last.fm with the owner's key, cached for every account."""
+    """Community tags from Last.fm (with an account's key) or MusicBrainz, cached for every
+    account by source."""
 
     def __init__(self, store: Store, history: History) -> None:
         # Last.fm asks for at most five requests a second; history imports pace apart.
         self.store, self.history = store, history
         self.pace = AsyncLimiter(CONCURRENCY, 1)
 
-    async def cached(self, keys: Iterable[tuple[str, str]]) -> dict[tuple[str, str], list[str]]:
+    async def cached(
+        self, keys: Iterable[tuple[str, str]], source: TagsSource
+    ) -> dict[tuple[str, str], tuple[list[str], bool]]:
+        """The cached tags of each key for this source, and whether they are recent enough
+        not to be asked again. Old ones are kept for when they cannot be asked again; for
+        MusicBrainz, Last.fm's cached tags stand in where MusicBrainz knows none."""
+        if source == "none":
+            return {}
         wanted = set(keys)
         artists = sorted({artist for artist, _ in wanted})
-        found: dict[tuple[str, str], list[str]] = {}
+        rows: dict[str, dict[tuple[str, str], tuple[list[str], float]]] = {
+            "lastfm": {},
+            "musicbrainz": {},
+        }
         for start in range(0, len(artists), 500):
             chunk = artists[start : start + 500]
-            rows = await self.store.fetchall(
-                "SELECT artist,title,tags FROM music_tags WHERE fetched>=? AND artist IN"  # noqa: S608
+            for row in await self.store.fetchall(
+                "SELECT artist,title,source,tags,fetched FROM music_tags WHERE artist IN"  # noqa: S608
                 f" ({','.join('?' for _ in chunk)})",
-                [time.time() - TAG_TTL, *chunk],
-            )
-            for row in rows:
+                chunk,
+            ):
                 key = (row["artist"], row["title"])
-                if key in wanted:
-                    try:
-                        tags = json.loads(row["tags"])
-                    except ValueError:
-                        continue
-                    if isinstance(tags, list):
-                        found[key] = [t for t in tags if isinstance(t, str)][:TAGS_KEPT]
+                if key not in wanted or row["source"] not in rows:
+                    continue
+                try:
+                    tags = json.loads(row["tags"])
+                except ValueError:
+                    continue
+                if isinstance(tags, list):
+                    tags = [t for t in tags if isinstance(t, str)][:TAGS_KEPT]
+                    rows[row["source"]][key] = (tags, float(row["fetched"]))
+        recent = time.time() - TAG_TTL
+        found: dict[tuple[str, str], tuple[list[str], bool]] = {}
+        for key in wanted:
+            own = rows[source].get(key)
+            standing = rows["lastfm"].get(key) if source == "musicbrainz" else None
+            if own is not None:
+                found[key] = (own[0] or (standing[0] if standing else []), own[1] >= recent)
+            elif standing is not None:
+                found[key] = (standing[0], False)
         return found
 
-    async def save(self, found: dict[tuple[str, str], list[str]]) -> None:
-        if not found:
+    async def save(self, found: dict[tuple[str, str], list[str]], source: TagsSource) -> None:
+        if not found or source == "none":
             return
         now = time.time()
         async with self.store.transaction() as db:
             await db.executemany(
-                "INSERT OR REPLACE INTO music_tags(artist,title,tags,fetched) VALUES (?,?,?,?)",
-                [(artist, title, json.dumps(tags), now) for (artist, title), tags in found.items()],
+                "INSERT OR REPLACE INTO music_tags(artist,title,source,tags,fetched)"
+                " VALUES (?,?,?,?,?)",
+                [
+                    (artist, title, source, json.dumps(tags), now)
+                    for (artist, title), tags in found.items()
+                ],
             )
 
+    async def musicbrainz(
+        self, songs: Sequence[tuple[str, str]]
+    ) -> dict[int, tuple[Tagged, Tagged]]:
+        """MusicBrainz's tags of the songs, through ListenBrainz (``ListenBrainz.tags``).
+        :class:`TagsUnavailable` while ListenBrainz is off or does not answer."""
+        listening = self.history.listenbrainz
+        if listening is None or not listening.on:
+            raise TagsUnavailable
+        try:
+            return await listening.tags(songs)
+        except ListeningUnavailable:
+            raise TagsUnavailable from None
+
     async def request(self, connection: Connection, method: str, **params: str) -> list[str]:
-        """The song's or artist's top tags; none when Last.fm does not know it."""
+        """The song's or artist's top tags; none when Last.fm does not know it. A key Last.fm
+        refuses (its account lacks Last.fm Pro) is not asked with again for a day."""
+        if self.history.refusals.refused(connection.history_key):
+            raise TagsUnavailable
         async with self.pace:
             try:
                 with anyio.fail_after(TAG_SECONDS):
@@ -146,6 +214,9 @@ class Tags:
             except (httpx.HTTPError, ValueError, TimeoutError):
                 raise TagsUnavailable from None
         if not isinstance(data, dict):
+            raise TagsUnavailable
+        if is_refusal(data):
+            self.history.refusals.refuse(connection.history_key)
             raise TagsUnavailable
         if data.get("error") == 6:  # Last.fm's "not found"
             return []
@@ -177,14 +248,25 @@ class Facts:
 
     def __init__(self, service: Playlists, connection: Connection) -> None:
         self.service, self.connection = service, connection
-        self.tags: dict[tuple[str, str], list[str]] = {}
+        self.tags: dict[tuple[str, str], list[str]] = {}  # recent, or asked now
+        self.stale: dict[tuple[str, str], list[str]] = {}  # older: until asked again
         self.song_tags: dict[str, list[str]] = {}
         self.sound: dict[str, SongSound] = {}
         self.sources: dict[str, Source] = {}
         # Library songs the sound analyzer suggested, by how.
         self.suggested: dict[str, str] = {}
         self.requests = TAG_REQUESTS
-        self.tag_status: Status = "used" if connection.history_key.get_secret_value() else "off"
+        self.tag_source: TagsSource = connection.tags_source
+        listening = service.history.listenbrainz
+        # Off: nothing is asked (the tags already cached are still used, for any source
+        # but none).
+        self.tag_status: Status = (
+            "off"
+            if self.tag_source == "none"
+            or (self.tag_source == "lastfm" and connection.lastfm_key is None)
+            or (self.tag_source == "musicbrainz" and (listening is None or not listening.on))
+            else "used"
+        )
         # Which kinds of sound call failed in this generation: "facts" reads Shijhon's
         # own synced copy, "live" asks the analyzer itself; one failing leaves the other.
         self.sound_failed: set[str] = set()
@@ -253,15 +335,76 @@ class Facts:
     async def lookup_tags(
         self, tracks: Sequence[Track], *, cached_only: bool = False, budget: float | None = None
     ) -> None:
-        """Tags for the songs, cached ones first. ``cached_only`` asks Last.fm for nothing;
-        ``budget`` is the most seconds the requests may take together."""
-        if self.tag_status != "used":
+        """Tags for the songs, cached ones first. ``cached_only`` asks the source for
+        nothing; ``budget`` is the most seconds the requests may take together. Old cached
+        tags that are not asked again in time stay in use."""
+        if self.tag_source == "none":
             return
         budget = TAG_BUDGET if budget is None else budget
         songs = {t.id: (tag_key(t.artist, t.title), tag_key(t.artist)) for t in tracks}
         wanted = {k for pair in songs.values() for k in pair} - self.tags.keys()
-        self.tags.update(await self.service.tags.cached(wanted))
+        for key, (tags, recent) in (
+            await self.service.tags.cached(wanted, self.tag_source)
+        ).items():
+            (self.tags if recent else self.stale)[key] = tags
         fetched: dict[tuple[str, str], list[str]] = {}
+        if not cached_only and self.tag_status == "used":
+            with anyio.move_on_after(budget) as scope:
+                if self.tag_source == "musicbrainz":
+                    await self.musicbrainz_tags(tracks, songs, fetched)
+                else:
+                    await self.lastfm_tags(tracks, songs, fetched)
+            if scope.cancelled_caught:
+                # The pace keeps a long batch from finishing in time: the songs left have
+                # no new tags this time. A request that timed out marked the source
+                # unavailable.
+                log.info("playlist tags: lookups stopped at the time budget")
+        self.tags.update(fetched)
+        await self.service.tags.save(fetched, self.tag_source)
+        for ident, (song, artist) in songs.items():
+            shown = (
+                self.tags.get(song)
+                or self.stale.get(song)
+                or self.tags.get(artist)
+                or self.stale.get(artist)
+            )
+            if shown:
+                self.song_tags[ident] = shown
+
+    async def musicbrainz_tags(
+        self,
+        tracks: Sequence[Track],
+        songs: dict[str, tuple[tuple[str, str], tuple[str, str]]],
+        fetched: dict[tuple[str, str], list[str]],
+    ) -> None:
+        """MusicBrainz's tags of the songs not known yet, ``MUSICBRAINZ_ROWS`` at a time:
+        the recording's, and its artist's for a song with none."""
+        todo = list({songs[t.id][0]: t for t in tracks if songs[t.id][0] not in self.tags}.values())
+        for start in range(0, len(todo), MUSICBRAINZ_ROWS):
+            if self.requests <= 0 or self.tag_status != "used":
+                return
+            part = todo[start : start + MUSICBRAINZ_ROWS]
+            self.requests -= 2
+            try:
+                found = await self.service.tags.musicbrainz([(t.artist, t.title) for t in part])
+            except TagsUnavailable:
+                self.tag_status = "unavailable"
+                return
+            for at, track in enumerate(part):
+                own, artists = found.get(at, ([], []))
+                song, artist = songs[track.id]
+                fetched[song] = musicbrainz_tags(own, track.artist)
+                if artists and artist not in self.tags:
+                    fetched.setdefault(artist, musicbrainz_tags(artists, track.artist))
+
+    async def lastfm_tags(
+        self,
+        tracks: Sequence[Track],
+        songs: dict[str, tuple[tuple[str, str], tuple[str, str]]],
+        fetched: dict[tuple[str, str], list[str]],
+    ) -> None:
+        """Last.fm's tags of the songs not known yet, then of the artists of the songs it
+        knows none for."""
 
         async def fetch(key: tuple[str, str], method: str, params: dict[str, str]) -> None:
             if self.requests <= 0 or self.tag_status != "used":
@@ -283,34 +426,20 @@ class Facts:
                 for key, (method, params) in work.items():
                     group.start_soon(one, key, method, params)
 
-        with anyio.move_on_after(budget) as scope:
-            if not cached_only:
-                first: dict[tuple[str, str], tuple[str, dict[str, str]]] = {}
-                for t in tracks:
-                    song = songs[t.id][0]
-                    if song not in self.tags:
-                        first.setdefault(
-                            song, ("track.getTopTags", {"artist": t.artist, "track": t.title})
-                        )
-                await batch(first)
-                self.tags.update(fetched)
-                # An artist's tags stand in for a song Last.fm knows no tags for.
-                second: dict[tuple[str, str], tuple[str, dict[str, str]]] = {}
-                for t in tracks:
-                    song, artist = songs[t.id]
-                    if song in self.tags and not self.tags[song] and artist not in self.tags:
-                        second.setdefault(artist, ("artist.getTopTags", {"artist": t.artist}))
-                await batch(second)
-        if scope.cancelled_caught:
-            # The pace keeps a long batch from finishing in time: the songs left have no
-            # tags this time. A request that timed out has marked Last.fm unavailable.
-            log.info("playlist tags: lookups stopped at the time budget")
-        self.tags.update(fetched)
-        await self.service.tags.save(fetched)
-        for ident, (song, artist) in songs.items():
-            tags = self.tags.get(song) or self.tags.get(artist)
-            if tags:
-                self.song_tags[ident] = tags
+        first: dict[tuple[str, str], tuple[str, dict[str, str]]] = {}
+        for t in tracks:
+            song = songs[t.id][0]
+            if song not in self.tags:
+                first.setdefault(song, ("track.getTopTags", {"artist": t.artist, "track": t.title}))
+        await batch(first)
+        # An artist's tags stand in for a song Last.fm knows no tags for.
+        second: dict[tuple[str, str], tuple[str, dict[str, str]]] = {}
+        for t in tracks:
+            song, artist = songs[t.id]
+            known = fetched.get(song, self.tags.get(song))
+            if known is not None and not known and artist not in self.tags:
+                second.setdefault(artist, ("artist.getTopTags", {"artist": t.artist}))
+        await batch(second)
 
     def shown(self, track: Track) -> dict[str, Any]:
         """The compact hints for one song, empty ones left out."""

@@ -70,6 +70,20 @@ def test_not_ready_says_what_and_what_to_do(
     assert "Next: Wait a few minutes." in out
 
 
+def test_an_older_navidrome_is_not_ready_though_apps_reach_the_library(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Deploy gates catch it: ``/health`` says "not ready" (503) and the exit status is 3."""
+    older = {**READY, "status": "not ready", "version": "older"}
+    assert run(monkeypatch, Answers((503, older))) == 3
+    out = capsys.readouterr().out
+    assert out.startswith("Not ready: apps can use the library, but a problem below needs")
+    assert "Navidrome version  Too old." in out
+    assert "Next: Update Navidrome to the version Shijhon is tested with" in out
+    # (An answer that calls it ready is not Shijhon's own.)
+    assert run(monkeypatch, Answers((200, {**older, "status": "ready"}))) == 1
+
+
 def test_waiting_asks_again_until_ready(monkeypatch: pytest.MonkeyPatch) -> None:
     answers = Answers(httpx.ConnectError("refused"), (503, {"status": "starting"}),
                       (503, PREPARING), (200, READY))  # fmt: skip

@@ -15,11 +15,13 @@ import hashlib
 import io
 import os
 import platform
+import secrets
 import select
 import shutil
 import signal
 import socket
 import sqlite3
+import string
 import subprocess
 import sys
 import tarfile
@@ -34,13 +36,13 @@ import httpx
 from tests.harness.paths import cache_dir, file_lock
 from tests.harness.subsonic import SubsonicClient
 
-PINNED_VERSION = "0.64.2"
-# From navidrome_checksums.txt of the v0.64.2 release.
+PINNED_VERSION = "0.65.0"
+# From navidrome_checksums.txt of the v0.65.0 release.
 PINNED_SHA256 = {
-    "darwin_amd64": "bc872847dcd1c0d760bb9b8730f2a3c876e0ff0679e5440755c37697f2804a23",
-    "darwin_arm64": "8b0a7798001453719ad50c12f7025a6044546c4a3568efe51feb296681f29956",
-    "linux_amd64": "fdd87fd107818667c2c50bc24dc6ce856962c795b3822a91f95c066cfad2c53e",
-    "linux_arm64": "6d1683428cb6d99cdabc3da815b94cc161de5904820130c5b9e2e42c34dcdb15",
+    "darwin_amd64": "935bd14c4ff3ab55d52c84112d343f9d81bb8b7e8cf8348b68959d0b834f1edc",
+    "darwin_arm64": "f3a4adaa00c983876dff05eca9565a2cf603d067a80d8d5f01fe96af269c8243",
+    "linux_amd64": "27a0509daa301c42a8e2b72acbec5152ac549b53f34f882eb48354c68ee7a3e8",
+    "linux_arm64": "3f2a9348b882eff50c8317cbcf297793700e8a98a1a0d8b31473453c3db19dbb",
 }
 RELEASES_PAGE = "https://github.com/navidrome/navidrome/releases"
 RELEASES = f"{RELEASES_PAGE}/download"
@@ -401,6 +403,32 @@ class NavidromeInstance:
         )
         response.raise_for_status()
         return response
+
+    def create_api_key(self, user: str, password: str, name: str) -> tuple[str, str]:
+        """An OpenSubsonic API key of the user's (Navidrome 0.65: a player they make with a
+        key, as on its Players page): (the key, the player's ID). Revoked by deleting the
+        player (``revoke_api_key``)."""
+        key = "nds_" + "".join(
+            secrets.choice(string.ascii_letters + string.digits) for _ in range(22)
+        )
+        token = self.login(user, password)["token"]
+        response = httpx.post(
+            f"{self.base_url}/api/player",
+            headers={"x-nd-authorization": f"Bearer {token}"},
+            json={"name": name, "client": name, "apiKey": key},
+            timeout=30,
+        )
+        response.raise_for_status()
+        return key, str(response.json()["id"])
+
+    def revoke_api_key(self, user: str, password: str, player_id: str) -> None:
+        token = self.login(user, password)["token"]
+        response = httpx.delete(
+            f"{self.base_url}/api/player/{player_id}",
+            headers={"x-nd-authorization": f"Bearer {token}"},
+            timeout=30,
+        )
+        response.raise_for_status()
 
     def create_user(self, user: str, password: str, *, admin: bool = False) -> str:
         created = self.native(

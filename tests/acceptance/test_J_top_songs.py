@@ -1,6 +1,6 @@
 """Suite J (continued) - an artist's top songs, as an artist's page shows them.
 
-getTopSongs names an artist (Navidrome 0.64.2 also takes its ID). The answer is the
+getTopSongs names an artist (Navidrome 0.65.0 also takes its ID). The answer is the
 catalog's top songs of the artist of that name - up to the requested count, in JSON and
 XML - for an artist the library has songs of too: a song the library has (an owned one, a
 placeholder) is the library's own entry for the client, the others are catalog songs
@@ -180,7 +180,7 @@ def native_artist(world: DeliveryWorld, name: str) -> str:
 def test_by_a_catalog_artist_s_id(
     world: DeliveryWorld, client: SubsonicClient, replay: Replay
 ) -> None:
-    """Navidrome 0.64.2 takes an artist's ID too: a catalog artist's is that artist, or -
+    """Navidrome 0.65.0 takes an artist's ID too: a catalog artist's is that artist, or -
     its name one the library has, a guest's too - the library artist's."""
     assert [s["id"] for s in top(client, id=f"sh.ar.demo.{BAND_ID}", count=2)] == TOP_IDS[:2]
     # The catalog's Oren Garrow: the library artist's top songs (a star makes some).

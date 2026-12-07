@@ -371,6 +371,38 @@ def test_playlists_favorites_and_queues_hold_only_real_audio(library: Library) -
     assert library.addon.requests() == []
 
 
+def test_a_missing_song_before_the_removed_entry_moves_nothing(library: Library) -> None:
+    """Navidrome 0.65 counts ``songIndexToRemove`` in the playlist as ``getPlaylist`` shows
+    it, without its missing songs (#6468), as Shijhon counts it: an entry after a song whose
+    file went missing is the one removed."""
+    nd = library.world.nd
+    gone = write_album(nd.music, simple_album("Vanishing Band", "Vanished Album", 1))
+    nd.scan(targets=["Vanishing Band"])
+    own = nd.client(ANALYZER, PASSWORD)
+    found = own.ok("search3", {"query": "Vanished Album", "songCount": 5})["searchResult3"]
+    missing = next(s["id"] for s in found["song"] if s["album"] == "Vanished Album")
+    real, silent, delivered = library.owned, library.silent, library.delivered
+    entries = [missing, real[0], silent[0], delivered, real[1]]
+    playlist = own.ok("createPlaylist", {"name": "Gaps", "songId": entries})["playlist"]["id"]
+    try:
+        for path in gone:
+            path.unlink()
+        nd.scan(targets=["Vanishing Band"])
+        shown = own.ok("getPlaylist", {"id": playlist})["playlist"]["entry"]
+        assert [e["id"] for e in shown] == entries[1:]  # (the missing song not shown)
+        client = library.analyzer()
+        try:
+            listed = ok(client, "getPlaylist", {"id": playlist})["playlist"]["entry"]
+            assert [e["id"] for e in listed] == [real[0], delivered, real[1]]
+            ok(client, "updatePlaylist", {"playlistId": playlist, "songIndexToRemove": 1})
+        finally:
+            client.close()
+        left = own.ok("getPlaylist", {"id": playlist})["playlist"]["entry"]
+        assert [e["id"] for e in left] == [real[0], silent[0], real[1]]
+    finally:
+        own.ok("deletePlaylist", {"id": playlist})
+
+
 def test_uses_of_absent_songs_change_nothing(library: Library) -> None:
     """A favorite, a rating, a playlist entry of a placeholder or catalog song: as for a
     song Navidrome does not have - and no release is added to the library."""

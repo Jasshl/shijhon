@@ -186,7 +186,8 @@ class _Folds(HTMLParser):
         a = {k: v or "" for k, v in attrs}
         if tag == "details":
             classes = a.get("class", "").split()
-            kind = "more" if "more-settings" in classes else ""
+            # (The Add-ons page's test song is folded in the same bar, but is no settings.)
+            kind = "more" if "more-settings" in classes and "test-fold" not in classes else ""
             kind = "rare" if "more-rare" in classes else kind
             (self.rare_open if kind == "rare" else self.open if kind else []).append("open" in a)
             self._details.append(kind)
@@ -2793,7 +2794,9 @@ def test_health_answers_without_signing_in_and_says_little(world: DeliveryWorld)
         "serving": True,
         "navidrome": "answering",
         "library": "ready",
+        "version": "tested",
         "writes": "allowed",
+        "grouping": "following",
         "catalog": found["catalog"],
         "audio": found["audio"],
     }

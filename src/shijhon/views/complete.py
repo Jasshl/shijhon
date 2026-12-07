@@ -22,7 +22,7 @@ plan's owned songs, all selected; else its selected counts. Once filled, such an
 listed with all of its original songs has Navidrome's whole-album counts there, its
 placeholders unselected (``collection/query_index.py``).
 
-The folder methods answer the same, in their form (Navidrome 0.64.2 builds them from the
+The folder methods answer the same, in their form (Navidrome 0.65.0 builds them from the
 same albums and songs): ``getMusicDirectory`` of such an album is its directory with the
 missing tracks among its songs and the complete ``songCount`` (its ``duration`` too where
 Navidrome gives one), and ``getAlbumList``, ``getStarred`` and ``search2`` carry the

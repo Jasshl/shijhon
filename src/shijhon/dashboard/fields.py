@@ -797,11 +797,12 @@ META: dict[str, dict[str, Meta]] = {
     "listenbrainz": {
         "enabled": Meta(
             "Ask ListenBrainz",
-            "Radio and similar artists, discovery mixes and agents also use"
-            " the songs and artists ListenBrainz's listeners play together, for everyone and"
-            " without a Last.fm key. Only artist and song names and the MusicBrainz IDs"
-            " ListenBrainz gives for them are sent. Off: Last.fm alone, for those who"
-            " connected a key.",
+            "Radio and similar artists, discovery mixes and agents use the songs and artists"
+            " ListenBrainz's listeners play together, for accounts that chose ListenBrainz or"
+            " Last.fm for similar songs on the Playlists page. It also gives MusicBrainz tags and"
+            " ListenBrainz listening history to the accounts that chose them. Off: nothing is"
+            " asked of ListenBrainz, and those accounts get Last.fm's or Navidrome's answers"
+            " alone.",
             "listenbrainz",
         ),
         "token": Meta(

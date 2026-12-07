@@ -322,7 +322,7 @@
 
 - Catalog results appear in the API's ID3 methods (`search3`, `getArtist`, `getAlbum`,
   `getAlbumList2`, `getStarred2`) and in their folder twins (`search2`,
-  `getMusicDirectory`, `getAlbumList`, `getStarred`), with the same IDs. Navidrome 0.64.2
+  `getMusicDirectory`, `getAlbumList`, `getStarred`), with the same IDs. Navidrome 0.65.0
   answers the folder methods from its artists and albums, not from the file system: an
   artist's directory lists its albums and an album's its songs. `getIndexes` lists the
   library's artists only, as `getArtists` does. An artist's directory lists the selected

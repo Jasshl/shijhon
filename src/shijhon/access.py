@@ -158,7 +158,7 @@ class AccessService:
     async def verify_native(self, token: str) -> Principal:
         """Verify a native bearer by a protected upstream self read, then current grants.
 
-        Navidrome 0.64.2 includes immutable ``uid`` and username ``sub`` claims. The
+        Navidrome 0.65.0 includes immutable ``uid`` and username ``sub`` claims. The
         decoded uid below is only a bounded locator. Navidrome verifies signature,
         expiry, token version and the current user before permitting
         ``GET /api/user/{id}`` (self or admin).

@@ -1,4 +1,4 @@
-"""The XML form of Subsonic answers, written as Navidrome 0.64.2 writes it.
+"""The XML form of Subsonic answers, written as Navidrome 0.65.0 writes it.
 
 Every answer Shijhon produces or extends has one model: the JSON-shaped document of
 Navidrome's JSON answer (``subsonic-response`` and its payload). Its XML form is written
@@ -72,7 +72,7 @@ def _fields(spec: str) -> tuple[Field, ...]:
     return tuple(out)
 
 
-# Navidrome 0.64.2's response types (embedded OpenSubsonic types flattened in place).
+# Navidrome 0.65.0's response types (embedded OpenSubsonic types flattened in place).
 TYPES: dict[str, tuple[Field, ...]] = {
     "Subsonic": _fields(
         "status:s!* version:s!* type:s!* serverVersion:s!* openSubsonic:b"
@@ -86,9 +86,10 @@ TYPES: dict[str, tuple[Field, ...]] = {
         " artistInfo2:ArtistInfo2 similarSongs:Songs similarSongs2:Songs topSongs:Songs"
         " playQueue:PlayQueue shares:Shares bookmarks:Bookmarks"
         " scanStatus:ScanStatus lyricsList:LyricsList playQueueByIndex:PlayQueueByIndex"
-        " sonicMatch:[SonicMatch]"
+        " sonicMatch:[SonicMatch] tokenInfo:TokenInfo"
     ),
     "Error": _fields("code:i!* message:s!*"),
+    "TokenInfo": _fields("username:s!*"),
     "Child": _fields(
         "id:s!* parent:s isDir:b!* title:s!* name:s album:s artist:s track:i year:i genre:s"
         " coverArt:s size:i contentType:s suffix:s starred:s transcodedContentType:s"

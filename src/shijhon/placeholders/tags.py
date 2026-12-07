@@ -1,4 +1,4 @@
-"""Tags for placeholders, following how Navidrome 0.64.2 reads them.
+"""Tags for placeholders, following how Navidrome 0.65.0 reads them.
 
 Navidrome maps every tag through ``resources/mappings.yaml``: for each tag it collects the
 values of *all* aliases present in the file, in the order the aliases are listed, splits
@@ -49,7 +49,7 @@ from shijhon.matching.normalize import credit_names, credited_names, features_in
 
 Tags = dict[str, list[str]]
 
-# Album-level tags Shijhon copies: logical name -> Navidrome 0.64.2 aliases, in order.
+# Album-level tags Shijhon copies: logical name -> Navidrome 0.65.0 aliases, in order.
 ALBUM_TAGS: dict[str, tuple[str, ...]] = {
     "album": ("talb", "album", "©alb", "wm/albumtitle", "iprd"),
     "albumsort": ("tsoa", "albumsort", "soal", "wm/albumsortorder"),
@@ -113,7 +113,7 @@ ALBUM_TAGS: dict[str, tuple[str, ...]] = {
 }  # fmt: skip
 
 # A recording's credit under a declared open license (``catalog.model.license_tags``): each
-# Vorbis key and the aliases Navidrome 0.64.2 reads it by in the other formats (ID3:
+# Vorbis key and the aliases Navidrome 0.65.0 reads it by in the other formats (ID3:
 # TCOP, TXXX:LICENSE, COMM; MP4: cprt, the iTunes LICENSE atom, ©cmt).
 CREDIT_TAGS: dict[str, tuple[str, ...]] = {
     "copyright": ("tcop", "copyright", "cprt", "icop"),
@@ -122,7 +122,7 @@ CREDIT_TAGS: dict[str, tuple[str, ...]] = {
 }
 
 # Track artists: the artist tag (one display text, or several values) and the multi-valued
-# artists tag, Navidrome 0.64.2's aliases in order.
+# artists tag, Navidrome 0.65.0's aliases in order.
 ARTIST_ALIASES = ("tpe1", "artist", "\xa9art", "author", "iart")
 ARTISTS_ALIASES = ("txxx:artists", "artists", "----:com.apple.itunes:artists", "wm/artists")
 
@@ -464,7 +464,7 @@ _MP4_SKIP = {"tracknumber", "tracktotal", "discnumber", "disctotal", "compilatio
 
 # Delivered audio's containers, by family: Vorbis comments, ID3, MPEG-4 here; APEv2 (Monkey's
 # Audio, WavPack, Musepack), ASF (WMA) and Matroska (an ffmpeg stream copy) as music imports
-# write them (``tagmap``) - every one whose tags Navidrome 0.64.2 reads as Shijhon writes them.
+# write them (``tagmap``) - every one whose tags Navidrome 0.65.0 reads as Shijhon writes them.
 _VORBIS = (FLAC, OggVorbis, OggOpus, OggFLAC, OggSpeex)
 _ID3_FILES = (MP3, WAVE, AIFF, DSF, TrueAudio)
 DELIVERED_SUFFIXES = frozenset(

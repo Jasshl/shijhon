@@ -23,7 +23,7 @@ cover how these choose, publish and retry.
 ## Describe a playlist
 
 Open **Playlists → Describe a playlist** in the dashboard. It needs
-[server AI](#server-ai); Last.fm is optional. Enter the instructions, the number of
+[server AI](#server-ai). Enter the instructions, the number of
 tracks (1–100) and the most tracks per artist (1–10), then choose **Create playlist**.
 The playlist is published to Navidrome right away. To look at it first, check **Review a
 preview before publication** under **Advanced**, and nothing is published until you choose
@@ -44,7 +44,7 @@ one more hint beside the AI's own knowledge of the music.
 
 Two options, **Use my listening history** and **Use my library as context**, are off by
 default. History gives the AI up to 100 artist/title listening counts, without a timeline,
-and needs the Last.fm connection described under [discovery
+from the source of listening history chosen under [discovery
 playlists](#discovery-playlists). Library context shares a sample of up to 100 songs from
 your library. With both off, the AI sees your instructions, its own suggestions, the songs
 found for this request with their [facts](#facts-as-hints), and the songs of any
@@ -93,7 +93,7 @@ matched, how many songs are read and what agents need.
 For reference songs and candidates, the AI also sees a few facts in case they help:
 
 - year and genres, as your library or the catalog gives them;
-- up to five Last.fm community tags, when your playlist connection has a Last.fm API key;
+- up to five community tags, from MusicBrainz or Last.fm as chosen on **Playlists**;
 - tempo, key, energy and mood percentiles from [sound analysis](sound-analysis.md) with
   AudioMuse-AI, when it is set up and has analyzed the song's audio;
 - where the song comes from: your own files, added to the library by Shijhon, or the
@@ -124,19 +124,25 @@ change, and edits made since its last refresh are learned again at the next one.
 
 ## Discovery playlists
 
-A discovery mix is a playlist of songs similar to what you listen to, from your Last.fm
-history. Open **Playlists** in the dashboard and, under **Connection and AI settings**,
-enter your Last.fm username. By default, Shijhon uses the Last.fm API key configured in
-Navidrome. If that key is unavailable, set **Last.fm API key source** to **An API key**
-and enter your own. A blank username turns listening history off and keeps the key.
+A discovery mix is a playlist of songs similar to what you listen to. Open **Playlists** in
+the dashboard and, under **Connection and AI settings**, choose where your listening
+history, similar songs and tags come from. The defaults need no account: your plays in
+Navidrome, ListenBrainz's similar songs with Navidrome's own for songs ListenBrainz doesn't
+know, and MusicBrainz's tags. To use your ListenBrainz listens instead, enter your
+ListenBrainz username.
+
+Last.fm can serve all three, but it answers only an API key whose account has Last.fm Pro.
+For its listening history, also enter your Last.fm username. By default, Shijhon uses the
+Last.fm API key configured in Navidrome. If that key is unavailable, set **Last.fm API key
+source** to **An API key** and enter your own. When Last.fm refuses the key, the page says
+so and names the free choices.
 
 Signing in to the dashboard connects your Navidrome account, so **Playlists** and
 **Downloads** don't ask for your password. After you change the password in Navidrome,
 sign in again ([details](privacy-and-security.md#the-dashboard)).
 
-In apps, the same key adds Last.fm's lists to
-[radio and similar artists](how-it-works.md#radio-and-similar-artists). ListenBrainz's
-lists need no key, and are used unless an administrator turned ListenBrainz off.
+In apps, your source of similar songs also makes
+[radio and similar artists](how-it-works.md#radio-and-similar-artists).
 
 Fill in **New discovery mix** under **Make a playlist** and choose **Create and publish**,
 then listen to the playlist in your music app. Publishing can add whole releases as
@@ -147,15 +153,14 @@ The defaults are 30 tracks, at least 70% unfamiliar music and two tracks per art
 Music you listened to in the last 14 days is left out, and so are this mix's tracks from
 the last 28 days. **Advanced settings** holds the unfamiliar share, the artist limit and
 those two periods.
-"Unfamiliar" means absent from your imported history, not that you have never heard a
+"Unfamiliar" means absent from your listening history, not that you have never heard a
 track. A brief such as "melodic, adventurous music for an evening walk" needs **Use AI
-curation** and [server AI](#server-ai). The first import covers 90 days of Last.fm history
-by default, and later imports add new listens.
+curation** and [server AI](#server-ai). History covers the last 90 days by default.
 
-Candidates are songs that Last.fm lists as similar to the songs you played most, and
-songs that ListenBrainz lists as listened together with them (unless an administrator
-turned ListenBrainz off). If too few recordings meet the rules, the run fails, and you can
-adjust the rules before generating again.
+Candidates are songs that your source lists as similar to the songs you played most.
+Last.fm's are joined by the songs ListenBrainz lists as listened together with them,
+unless an administrator turned ListenBrainz off. If too few recordings meet the rules, the
+run fails, and you can adjust the rules before generating again.
 
 To approve each selection first, select **Review before publishing** under **Advanced
 settings**. New selections and scheduled refreshes then wait on the mix's page until you

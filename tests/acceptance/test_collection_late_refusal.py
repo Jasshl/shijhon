@@ -136,8 +136,8 @@ def test_late_fresh_refusal_retains_native_wire_bytes_and_headers(
     assert checker.pings == pings + 2
     assert failures(nd) == refused + 1
     assert [(asked.args[0], asked.args[1]) for asked in send.await_args_list] == [
-        ("GET", b"/rest/getUser"),
-        ("GET", b"/rest/getUser"),
+        ("GET", b"/rest/tokenInfo"),
+        ("GET", b"/rest/tokenInfo"),
     ]
     assert world.placeholder_rows() == 0
     native_headers = httpx.Headers(refusal.headers)

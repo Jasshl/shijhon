@@ -321,10 +321,42 @@
 </section>
 {% endif %}
 
-{% if items %}
-<section class="group" id="test-song" aria-labelledby="test-title">
+{% if not env_list %}
+<section class="group" aria-labelledby="add-title">
   <div class="group-head">
-    <h2 id="test-title">Play a test song</h2>
+    <h2 id="add-title">Add add-on</h2>
+    <p class="group-help">Paste the add-on's manifest URL. It joins the end of the list, and its settings appear once it is added.</p>
+  </div>
+  <form class="rows row" method="post" action="{{ prefix }}/addons" novalidate>
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="field">
+      <label for="manifest">Manifest URL</label>
+      <div class="inline-form">
+        <input id="manifest" name="manifest" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://addon.example/manifest.json" required{% if add_error %} aria-invalid="true" aria-describedby="manifest-error"{% endif %}>
+        <button class="btn-primary">Add add-on</button>
+      </div>
+{% if add_error %}
+      <p class="field-error" id="manifest-error">{{ add_error }}{% if add_code %} <code>{{ add_code }}</code>{% endif %}</p>
+{% endif %}
+    </div>
+    <div class="field">
+      <label for="reach">Network</label>
+      <select id="reach" name="reach" aria-describedby="reach-help">
+{% for value, label in reaches %}
+        <option value="{{ value }}"{% if value == add_reach %} selected{% endif %}>{{ label }}</option>
+{% endfor %}
+      </select>
+      <p class="field-help" id="reach-help">{{ reach_help }}</p>
+    </div>
+  </form>
+</section>
+{% endif %}
+
+{% if items %}
+<details class="more-settings test-fold" id="test-song"{% if test or (flash and flash.part == "test") %} open{% endif %}>
+  <summary><span class="more-title" id="test-title">Play a test song</span></summary>
+  <section class="group" aria-labelledby="test-title">
+  <div class="group-head">
     <p class="group-help">Shijhon searches the catalog for what you type and asks your add-ons for the first song it finds, the way a play in an app does. If the song plays here and not in your app, look at the app's connection; if it doesn't play here, look at the add-ons. Nothing is added to your library.</p>
   </div>
 {% if test_ready %}
@@ -406,38 +438,8 @@
 {% endif %}
   </div>
 {% endif %}
-</section>
-{% endif %}
-
-{% if not env_list %}
-<section class="group" aria-labelledby="add-title">
-  <div class="group-head">
-    <h2 id="add-title">Add add-on</h2>
-    <p class="group-help">Paste the add-on's manifest URL. It joins the end of the list, and its settings appear once it is added.</p>
-  </div>
-  <form class="rows row" method="post" action="{{ prefix }}/addons" novalidate>
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <div class="field">
-      <label for="manifest">Manifest URL</label>
-      <div class="inline-form">
-        <input id="manifest" name="manifest" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://addon.example/manifest.json" required{% if add_error %} aria-invalid="true" aria-describedby="manifest-error"{% endif %}>
-        <button class="btn-primary">Add add-on</button>
-      </div>
-{% if add_error %}
-      <p class="field-error" id="manifest-error">{{ add_error }}{% if add_code %} <code>{{ add_code }}</code>{% endif %}</p>
-{% endif %}
-    </div>
-    <div class="field">
-      <label for="reach">Network</label>
-      <select id="reach" name="reach" aria-describedby="reach-help">
-{% for value, label in reaches %}
-        <option value="{{ value }}"{% if value == add_reach %} selected{% endif %}>{{ label }}</option>
-{% endfor %}
-      </select>
-      <p class="field-help" id="reach-help">{{ reach_help }}</p>
-    </div>
-  </form>
-</section>
+  </section>
+</details>
 {% endif %}
 {% if from_file and not env_list and (owner or not handed_back) %}
 <p class="page-note small muted">
@@ -453,6 +455,9 @@
   <input type="hidden" name="csrf" value="{{ csrf }}">
 </form>
 {% endif %}
+{% endif %}
+{% if items %}
+<script src="{{ prefix }}/static/addon_test_song.js" defer></script>
 {% endif %}
 {% if plan %}
 <script src="{{ prefix }}/static/addon_plan.js" defer></script>

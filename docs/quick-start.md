@@ -1,7 +1,7 @@
 # Quick start with Docker Compose
 
 ```sh
-git clone --branch v0.11.0 https://github.com/Jasshl/shijhon && cd shijhon
+git clone --branch v0.12.0 https://github.com/Jasshl/shijhon && cd shijhon
 ./setup.sh
 ```
 

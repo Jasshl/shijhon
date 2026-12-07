@@ -14,7 +14,8 @@
   not do. While Navidrome does not answer (it may start after Shijhon), that is asked
   again within seconds, not minutes.
 - At startup, once Navidrome answers (waited for as long as it takes): its version
-  (Shijhon is tested against one), the library (``library_id``) and the placeholder
+  (Shijhon is tested against one), the library (``library_id``), its album grouping
+  (``album_rule.py``: noted the first time) and the placeholder
   folder (writable), and repairs of what a stop in the middle of work can leave: new
   placeholders written but not recorded (taken out again), a swap of a placeholder's
   file interrupted (the file the database names is put in place), staged files left over,
@@ -29,6 +30,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -45,10 +47,22 @@ from shijhon.store import Store
 
 log = logging.getLogger(__name__)
 
-TESTED_VERSION = "0.64.2"  # the Navidrome version the suites run against
+TESTED_VERSION = "0.65.0"  # the Navidrome version the suites run against
 STALE_SECONDS = 3600.0  # a staged file older than this was left by a stop
 UNREACHABLE_SECONDS = 5.0  # how long "Navidrome does not answer" is believed
 DECLARED = "[navidrome] purge_missing"  # the administrator's word for Navidrome's setting
+
+
+def version_state(told: object) -> str:
+    """How Navidrome's version (its ``serverVersion``) compares with ``TESTED_VERSION``:
+    "tested", "older" (the sign-in check needs ``tokenInfo``, new in 0.65), "newer", or
+    "not told"."""
+    found = re.match(r"\s*(\d+)\.(\d+)\.(\d+)", str(told or ""))
+    if found is None:
+        return "not told"
+    version = tuple(int(part) for part in found.groups())
+    tested = tuple(int(part) for part in TESTED_VERSION.split("."))
+    return "tested" if version == tested else "older" if version < tested else "newer"
 
 
 @dataclass(frozen=True)
@@ -198,7 +212,14 @@ class StartupChecks:
                     warned = True
                 await anyio.sleep(self.retry[1] if warned else self.retry[0])
         version = str(pong.get("serverVersion") or "?").split(" ")[0]
-        if version != TESTED_VERSION:
+        if version_state(version) == "older":
+            log.error(
+                "Navidrome %s is older than %s, which Shijhon needs: update Navidrome"
+                " (Diagnostics and /health say so until then)",
+                version,
+                TESTED_VERSION,
+            )
+        elif version != TESTED_VERSION:
             log.warning(
                 "Navidrome %s: Shijhon is tested against %s (run the canary suite before an"
                 " upgrade: suites D, E and C)",
@@ -207,6 +228,10 @@ class StartupChecks:
             )
         async with fenced(self.fence):
             await self._library()
+        if self.engine.grouping is not None:
+            # The library's album grouping is noted as soon as it can be (once, the first
+            # time): a change after that pauses additions.
+            await self.engine.grouping.decide(fresh=True)
         await self._repair(self._stale)
         # The repairs change the library: only while it may be written - asked again
         # until then (Navidrome's setting changes with a restart of it).

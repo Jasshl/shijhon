@@ -155,7 +155,7 @@ def test_a_transcode_token_another_song_s_or_an_expired_one_is_not() -> None:
 
 
 def test_what_navidrome_would_convert() -> None:
-    """Navidrome 0.64.2's rules for a file: its own format at or below the bitrate is
+    """Navidrome 0.65.0's rules for a file: its own format at or below the bitrate is
     served as it is, another format or a lower bitrate is converted; a bitrate alone is
     converted only below the file's and only with a downsampling format set; what the first
     bytes did not tell counts as converted."""

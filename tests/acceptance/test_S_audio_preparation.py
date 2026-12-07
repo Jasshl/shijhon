@@ -402,7 +402,7 @@ def test_real_stop_pauses_snapshot_until_explicit_resume(
 def test_downloads_recover_from_a_password_change_near_navidrome_login_limit(
     navidrome_factory: NavidromeFactory, tmp_path: Path, queued: bool
 ) -> None:
-    """Navidrome 0.64.2 refuses every login of a user from one address after 5 failed ones
+    """Navidrome 0.65.0 refuses every login of a user from one address after 5 failed ones
     in its window, the right password included, with the answer it gives a wrong one. After
     a password change, the Downloads page and Prepare check the new sign-in without
     offering the stale copy first, so a window one failure short of the limit doesn't lock

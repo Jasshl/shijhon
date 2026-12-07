@@ -770,6 +770,15 @@ def as_schema_46(database: Path, planned: str, written_ref: str) -> None:
             "INSERT OR REPLACE INTO saved_settings VALUES ('fill', 'library_pass', '\"dry_run\"',"
             " 0, 'admin')"
         )
+        # (Before 0051: no album grouping noted.)
+        conn.execute("DROP TABLE album_grouping")
+        # (Before 0048: no album pass.)
+        conn.execute("DROP TABLE album_artist_lists")
+        conn.execute("ALTER TABLE artist_lists DROP COLUMN album_state")
+        conn.execute("DROP INDEX artist_lists_discard")
+        conn.execute("ALTER TABLE artist_lists DROP COLUMN discard")
+        conn.execute("DROP INDEX artist_lists_song")
+        conn.execute("ALTER TABLE placeholders DROP COLUMN retag")
         conn.execute("PRAGMA user_version = 46")
     finally:
         conn.close()

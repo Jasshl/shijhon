@@ -64,7 +64,7 @@ of them, your uploaded file stays unchanged beside the result:
 
 ## Formats and verification
 
-These formats were tested with unmodified Navidrome **0.64.2** and its default scanner on
+These formats were tested with unmodified Navidrome **0.65.0** and its default scanner on
 Darwin ARM64 and Linux ARM64:
 
 | Codec/container | Tested extensions | Result |

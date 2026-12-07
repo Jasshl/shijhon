@@ -70,7 +70,11 @@ async def test_refresh_during_generation_preserves_work_and_publication(
 async def test_refresh_during_history_import_keeps_the_cursor_and_listens(tmp_path: Path):
     async with service_at(tmp_path / "db", ai=False) as service:
         original = (await service.connection("owner")).model_copy(
-            update={"history_user": "invented-history", "history_key": SecretStr("invented-key")}
+            update={
+                "history_user": "invented-history",
+                "history_key": SecretStr("invented-key"),
+                "listens_source": "lastfm",
+            }
         )
         await service.repo.connect(original)
 

@@ -242,7 +242,7 @@ async def test_valid_tak_native_rejection_never_uploads_publishes_or_credits(
         log = nd.log_path.read_text()
         assert 'error="invalid file"' in log and "gotaglib" in log
         if extractor == "ffmpeg":
-            assert "Extractor not found, using default" in log
+            assert "Invalid Scanner.Extractor, using default" in log  # (0.65: at load)
         await Origins(store).initialize_personal("1")
         await service.initialize()
         caps = await service.capabilities(owner)

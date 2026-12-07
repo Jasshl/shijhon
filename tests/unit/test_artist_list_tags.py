@@ -76,6 +76,21 @@ def test_files_that_cannot_take_their_list_are_refused(
     assert refused.value.reason == reason
 
 
+def test_an_album_list_is_refused_only_by_album_artist_identifiers(tmp_path: Path) -> None:
+    """Navidrome pairs MusicBrainz identifiers with the names of their own role: a track's
+    keep its artists from being listed, not its album's (Navidrome 0.65.0 lists them)."""
+    track_ids = {"musicbrainz_artistid": ["00000000-0000-4000-8000-000000000001"]}
+    (_, _, pinned), made = copy(
+        flac(tmp_path, **track_ids), {"albumartists": NAMES}, artist=None, pin=True
+    )
+    assert pinned and raw(made)["albumartists"] == NAMES
+    assert raw(made)["musicbrainz_artistid"] == track_ids["musicbrainz_artistid"]
+    album_ids = {"musicbrainz_albumartistid": ["00000000-0000-4000-8000-000000000002"]}
+    for values in ({"albumartists": NAMES}, {"artists": NAMES}):
+        with pytest.raises(retag.Refused, match="identified"):
+            copy(flac(tmp_path, **album_ids), values, artist=None)
+
+
 def test_a_copy_that_would_change_another_tag_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -7,6 +7,7 @@ from typing import Any
 
 import anyio
 
+from shijhon.matching.grouping import DEFAULT_RULE, PREVIOUS_RULE, AlbumRule
 from shijhon.music_imports.overlap import (
     CATALOG_SONG,
     COPY,
@@ -96,12 +97,17 @@ def library(
 
 
 NATIVE_TAGS = {"album": [ALBUM], "albumartist": [ARTIST], "recordingdate": ["2020"]}
+# 0.64's rule (kept by libraries scanned before 0.65): its release date tells albums apart.
+PREVIOUS = AlbumRule.parse(PREVIOUS_RULE)
+DEFAULT_ALBUMS = AlbumRule.parse(DEFAULT_RULE)
 EXISTING = [library(f"s{n}", f"Lantern {n}", n) for n in range(1, 5)]
 
 
 def decide(items: list[Incoming], songs: list[LibrarySong], **kw: Any) -> dict[str, Any]:
     async def tags(album: LibraryAlbum) -> Any:
         return kw.pop("tags", NATIVE_TAGS)
+
+    kw.setdefault("rule", PREVIOUS)
 
     async def run() -> dict[str, Any]:
         return await classify(items, songs, album_tags=tags, **kw)
@@ -145,6 +151,26 @@ def test_partial_overlap_adds_the_missing_songs_into_the_library_album() -> None
     # A format whose tags cannot be copied is held back.
     held = [incoming("h", "Lantern 5", 5, seconds=210, release="2020", taggable=False)]
     assert outcomes(decide([*held, incoming("y", "Lantern 2", 2)], EXISTING))["h"] == HELD
+
+
+def test_under_the_new_default_a_release_date_alone_joins_the_library_album() -> None:
+    """Navidrome 0.65's default rule leaves the date out: the dated file joins the
+    library's album as it is, no copy needed."""
+    dated = [incoming("c", "Lantern 5", 5, seconds=210, release="2020-03-01")]
+    result = decide([*dated, incoming("x", "Lantern 1", 1)], EXISTING, rule=DEFAULT_ALBUMS)
+    assert outcomes(result) == {"c": NEW, "x": LINKED}
+    assert result["c"].album.album_id == "al-1"
+
+
+def test_under_a_rule_shijhon_cannot_follow_no_file_joins_a_library_album() -> None:
+    folder = AlbumRule.parse("folder")
+    items = [incoming("a", "Lantern 1", 1), incoming("b", "Lantern 5", 5, seconds=210)]
+    result = decide(items, EXISTING, rule=folder)
+    assert outcomes(result) == {"a": LINKED, "b": HELD}  # (a song it has is still linked)
+    assert "cannot follow" in result["b"].reason
+    # A new album of its own is published as usual.
+    fresh = [incoming(f"n{n}", f"Ember {n}", n, album="Paper Garden") for n in (1, 2)]
+    assert set(outcomes(decide(fresh, EXISTING, rule=folder)).values()) == {NEW}
 
 
 def test_other_editions_singles_and_versions_are_their_own() -> None:
@@ -228,7 +254,9 @@ def test_not_the_same_song_publishes_as_it_is() -> None:
 
 def test_album_identity_agrees_with_the_fill_prediction() -> None:
     from shijhon.fill.fills import _identity
-    from shijhon.matching.grouping import album_key, identity
+    from shijhon.matching.grouping import identity
+
+    album_key = PREVIOUS.key
 
     for tag in (
         "Tide Paper",
@@ -436,7 +464,7 @@ def test_classification_grows_linearly_and_leaves_the_event_loop_free() -> None:
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(ticker)
             started = time.monotonic()
-            result = await classify(items, songs, album_tags=lambda a: _tags())
+            result = await classify(items, songs, album_tags=lambda a: _tags(), rule=PREVIOUS)
             done = True
         assert time.monotonic() - started < 10
         return result

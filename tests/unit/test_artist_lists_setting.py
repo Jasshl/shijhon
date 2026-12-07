@@ -16,13 +16,14 @@ from shijhon.artist_lists.repair import REPORT, ArtistLists, report_only
 from shijhon.artist_lists.sources import Resolution, Subject, Unavailable
 from shijhon.dashboard.live import LIVE
 from shijhon.store import Store
+from tests.harness.artist_lists import NoReleases
 
 pytestmark = pytest.mark.anyio
 
 FACTS = {"artist": "Ash Vane, Bell Orrin", "title": "Night", "duration_ms": 200_000}
 
 
-class Sources:
+class Sources(NoReleases):
     def __init__(self) -> None:
         self.asked: list[Subject] = []
 
@@ -352,16 +353,16 @@ async def test_one_dead_add_on_ends_no_pass_and_the_report_says_why(
             pause=0,
         )
 
-        async def candidates() -> list[repair.Candidate]:
+        async def candidates() -> tuple[list[repair.Candidate], list[Any]]:
             subject = Subject("s{}", "Ash Vane, Bell Orrin")
             return [
                 repair.Candidate(
                     {}, replace(subject, song_id=f"s{n}"), "file", f"s{n}", f"a/{n}", f"al{n}", ""
                 )
                 for n in range(1, 6)
-            ]
+            ], []
 
-        monkeypatch.setattr(lists, "candidates", candidates)
+        monkeypatch.setattr(lists, "_candidates", candidates)
         summary = repair.Summary()
         await lists._pass(summary)
         assert len(sources.asked) == 5  # (three failures that others answered end nothing)
@@ -393,7 +394,7 @@ def test_a_put_back_tells_the_swap_by_the_files_with_either_backup(tmp_path: Pat
             assert path.read_bytes() == b"old" and not backup.exists() and not temp.exists()
 
 
-class Resolving:
+class Resolving(NoReleases):
     async def resolve(
         self, subject: Subject, *, link: bool = True, skips: Any = None
     ) -> Resolution:
@@ -414,19 +415,20 @@ async def test_a_report_tells_what_the_music_folder_setting_would_do(
         pause=0,
     )
 
-    async def candidates() -> list[repair.Candidate]:
+    async def candidates() -> tuple[list[repair.Candidate], list[Any]]:
         return [
             repair.Candidate(
                 {}, Subject(f"s{n}", "Ash Vane, Bell Orrin"), "file", f"s{n}", f"a/{n}", "", ""
             )
             for n in range(1, 4)
-        ]
+        ], []
 
-    async def no_records() -> dict[str, Any]:
+    async def no_records(*keys: Any) -> dict[str, Any]:
         return {}
 
-    monkeypatch.setattr(lists, "candidates", candidates)
+    monkeypatch.setattr(lists, "_candidates", candidates)
     monkeypatch.setattr(lists, "_records", no_records)
+    monkeypatch.setattr(lists, "_album_records", no_records)
     summary = repair.Summary()
     await lists._pass(summary)
     assert sum(summary.written.values()) == 0 and summary.gated["catalog_search"] == 3

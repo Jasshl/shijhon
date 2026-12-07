@@ -1,10 +1,10 @@
 """Song entries and playlist profiles for the agent tools.
 
 Entries carry what Navidrome itself knows about a song (year, genres, tempo and mood tags),
-community tags from Last.fm when they are known and, when asked, sound facts from the
-analyzer. Listening evidence (play counts, ratings, favorites) is never copied: library
-membership is not listening evidence, and an agent reads history only through its own
-permission.
+community tags (MusicBrainz's or Last.fm's) when they are known and, when asked, sound
+facts from the analyzer. Listening evidence (play counts, ratings, favorites) is never
+copied: library membership is not listening evidence, and an agent reads history only
+through its own permission.
 """
 
 from __future__ import annotations

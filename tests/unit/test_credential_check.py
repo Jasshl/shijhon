@@ -28,7 +28,7 @@ def answer(status: str = "ok", **payload: Any) -> httpx.Response:
     )
 
 
-OK = {"user": {"username": "listener"}}
+OK = {"tokenInfo": {"username": "listener"}}
 WRONG = {"error": {"code": 40, "message": "Wrong username or password"}}
 
 
@@ -162,8 +162,7 @@ def test_a_check_navidrome_never_answers_ends() -> None:
         httpx.Response(500, content=b"Internal Server Error"),
         httpx.Response(200, headers={"content-type": "text/html"}, content=b"<html>"),
         answer(),  # accepted, but no user named
-        answer("failed", error={"code": 50, "message": "User is not authorized"}),
-        answer("failed", error={"code": 10, "message": "missing parameter: 'username'"}),
+        answer(user={"username": "listener"}),  # (another method's answer)
         httpx.ReadTimeout("slow"),
     ],
 )
@@ -232,7 +231,7 @@ def test_a_request_that_needs_a_caller_is_not_forwarded_without_a_verdict() -> N
 
     sent, _ = anyio.run(through_the_proxy, navidrome, placeholder_stream)
     assert sent[0]["status"] == 502
-    assert navidrome.paths == [b"/rest/getUser"]  # asked once; the stream never went on
+    assert navidrome.paths == [b"/rest/tokenInfo"]  # asked once; the stream never went on
 
 
 def test_a_failed_check_is_asked_once_a_request() -> None:
@@ -247,7 +246,7 @@ def test_a_failed_check_is_asked_once_a_request() -> None:
         return None
 
     sent, ctx = anyio.run(through_the_proxy, navidrome, bookkeeping)
-    assert navidrome.paths == [b"/rest/getUser", b"/rest/stream"]  # one check, then forwarded
+    assert navidrome.paths == [b"/rest/tokenInfo", b"/rest/stream"]  # one check, then forwarded
     assert sent[0]["status"] == 200 and ctx is not None and ctx.refusal is None
 
 
@@ -262,3 +261,47 @@ def test_a_play_of_an_owned_song_goes_on_without_a_verdict() -> None:
     interceptor: Any = SimpleNamespace(warm=object(), ahead=SimpleNamespace(window=5.0))
     context: Any = Context()
     assert anyio.run(Interceptor._note_start, interceptor, call(), context, "song") is None
+
+
+def test_header_checks_under_way_are_shared_only_for_the_same_site() -> None:
+    """Two checks at once with the same reverse-proxy user, Origin and address but another
+    Host: Navidrome may accept one (same origin) and refuse the other (another site), so
+    the second never takes the first one's verdict."""
+
+    class BySite(Navidrome):
+        """Accepts the header user for the request from its own site only."""
+
+        async def send(self, method: str, path: bytes, *rest: Any) -> httpx.Response:
+            same = (b"host", b"music.example") in rest[1]
+            await super().send(method, path, *rest)  # (held, the first one)
+            found = answer(**OK) if same else answer("failed", **WRONG)
+            return httpx.Response(200, headers=found.headers, stream=Body(found.content))
+
+    navidrome = BySite(answer(**OK), hold=True)
+    credentials = CredentialChecker(navidrome, proxy_user_header="Remote-User")  # type: ignore[arg-type]
+
+    def from_host(host: bytes) -> RestCall:
+        headers = [(b"host", host), (b"origin", b"https://music.example"),
+                   (b"remote-user", b"listener"), (b"x-forwarded-for", b"192.0.2.7")]  # fmt: skip
+        query = b"v=1.16.1&c=tests&f=json&id=1"
+        return RestCall.build("stream", "GET", b"/rest/stream", query, headers, None)
+
+    verdicts: dict[bytes, Any] = {}
+
+    async def run() -> None:
+        assert navidrome.asked is not None and navidrome.release is not None
+
+        async def check(host: bytes) -> None:
+            verdicts[host] = await credentials.check(from_host(host))
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(check, b"music.example")
+            await navidrome.asked.wait()
+            tg.start_soon(check, b"other.example")
+            await anyio.wait_all_tasks_blocked()
+            navidrome.release.set()
+
+    anyio.run(run)
+    assert len(navidrome.paths) == 2  # asked for each site
+    assert isinstance(verdicts[b"music.example"], Caller)
+    assert isinstance(verdicts[b"other.example"], Refusal)

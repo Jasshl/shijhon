@@ -34,11 +34,18 @@
   <form class="rows playlist-form" method="post" action="{{ prefix }}/playlists/connection">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="mix-fields">
-      <label>Last.fm username (optional)<input name="history_user" value="{{ history_user }}" maxlength="100"><span class="field-help">Used for discovery mixes and listening history. The first read covers {{ history_days }} days.</span></label>
-      <label>Last.fm API key source<select name="history_source">{% for key, label in [('navidrome', "Navidrome's key"),('manual','An API key')] %}<option value="{{ key }}"{% if history_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-      <p class="field-help" data-show-for="history_source" data-values="navidrome">Shijhon reads the Last.fm key set up in Navidrome when you save.</p>
-      <label data-show-for="history_source" data-values="manual">Last.fm API key<input type="password" name="history_key" autocomplete="off">{% if saved_history_source == 'manual' %}<span class="field-help">Blank keeps the saved key.</span>{% endif %}</label>
-      {% if radio %}<p class="field-help">{% if listening %}Your apps get radio and similar artists from ListenBrainz, and with Last.fm set up from Last.fm too, for music in your library and in the catalog.{% else %}With Last.fm set up, your apps also get radio and similar artists from Last.fm, for music in your library and in the catalog.{% endif %} For those, Last.fm is sent an artist and a title with the key, not your username.</p>{% endif %}
+      {% if key_refused %}<p class="notice notice-warn mix-wide" role="status">Last.fm refuses this key because the key's account does not have Last.fm Pro. The free choices are Navidrome's plays or ListenBrainz for listening history, ListenBrainz or Navidrome's own for similar songs, and MusicBrainz for tags.</p>{% endif %}
+      <label>Listening history<select name="listens_source">{% for key, label in [('navidrome', "Navidrome's plays"),('listenbrainz','ListenBrainz'),('lastfm','Last.fm (needs Last.fm Pro)')] %}<option value="{{ key }}"{% if listens_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><span class="field-help">For discovery mixes, and for agents when you ask them to use it. The first read covers {{ history_days }} days.</span></label>
+      <label data-show-for="listens_source" data-values="listenbrainz">ListenBrainz username<input name="listenbrainz_user" value="{{ listenbrainz_user }}" maxlength="100" data-required-for="listens_source" data-required-values="listenbrainz"><span class="field-help">Its public listens are read.</span></label>
+      <label data-show-for="listens_source" data-values="lastfm">Last.fm username<input name="history_user" value="{{ history_user }}" maxlength="100" data-required-for="listens_source" data-required-values="lastfm"></label>
+      <label>Similar songs<select name="similar_source">{% for key, label in [('listenbrainz','ListenBrainz'),('navidrome', "Navidrome's own"),('lastfm','Last.fm (needs Last.fm Pro)')] %}<option value="{{ key }}"{% if similar_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><span class="field-help">For {% if radio %}radio and similar artists in your apps, {% endif %}discovery mixes and agents.<span data-show-for="similar_source" data-values="navidrome"> Navidrome's own covers music in your library.</span></span></label>
+      <label>Tags<select name="tags_source">{% for key, label in [('musicbrainz','MusicBrainz'),('lastfm','Last.fm (needs Last.fm Pro)'),('none','None')] %}<option value="{{ key }}"{% if tags_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><span class="field-help">Describe songs for described playlists and agents.</span></label>
+      {% if not listening %}<p class="field-help mix-wide" data-show-for="listens_source similar_source tags_source" data-values="listenbrainz musicbrainz">ListenBrainz is turned off on this server. Until an administrator turns it on, ListenBrainz listens and MusicBrainz tags give nothing, and similar songs come from Navidrome's own.</p>{% endif %}
+      <label data-show-for="listens_source similar_source tags_source" data-values="lastfm">Last.fm API key source<select name="history_source">{% for key, label in [('navidrome', "Navidrome's key"),('manual','An API key')] %}<option value="{{ key }}"{% if history_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+      <div class="mix-wide" data-show-for="listens_source similar_source tags_source" data-values="lastfm">
+        <p class="field-help" data-show-for="history_source" data-values="navidrome">Shijhon reads the Last.fm key set up in Navidrome when you save.</p>
+        <label data-show-for="history_source" data-values="manual">Last.fm API key<input type="password" name="history_key" autocomplete="off">{% if saved_history_source == 'manual' %}<span class="field-help">Blank keeps the saved key.</span>{% endif %}</label>
+      </div>
     </div>
     <div class="form-actions"><button>Save connection</button></div>
   </form>
@@ -184,8 +191,8 @@
 {% if run.data.selected is defined %}
   <p>{{ run.data.selected|length }} tracks.{% if run.state == 'published' %} Open this playlist in your music app to listen.{% elif run.state == 'preview' %} Publish when you are ready to listen in your music app.{% endif %}</p>
   <details><summary>Track and release details</summary>
-  <p>Imported listens: {{ run.data.history_count }}, since {{ run.data.history_from|day }}. {{ run.data.skipped }} candidates were skipped because a recording could not be resolved confidently.</p>
-  <p>“Unfamiliar” means absent from the imported history. It does not establish that you have never heard the track.</p>
+  <p>{% if run.data.history_source == 'navidrome' %}Songs you last played in Navidrome since {{ run.data.history_from|day }}: {{ run.data.history_count }}, each counted with all its plays.{% if run.data.history_complete == false %} Only your most recently played albums were read in time.{% endif %}{% elif run.data.history_source == 'listenbrainz' %}Listens imported from ListenBrainz: {{ run.data.history_count }}, since {{ run.data.history_from|day }}.{% else %}Imported listens: {{ run.data.history_count }}, since {{ run.data.history_from|day }}.{% endif %} {{ run.data.skipped }} candidates were skipped because a recording could not be resolved confidently.</p>
+  <p>“Unfamiliar” means absent from your listening history. It does not establish that you have never heard the track.</p>
   <p>Publishing catalog tracks can add their <strong>whole releases as placeholders</strong> or add missing tracks to a matched album. It does not download audio. A failed preparation can leave some releases added.</p>
 {% if run.data.releases is defined and run.data.releases %}
   <ul>{% for release in run.data.releases %}<li>{{ release.title }} · {{ release.artist }} · {{ release.tracks }} tracks in the catalog release</li>{% endfor %}</ul>
@@ -227,7 +234,7 @@
   </div>
   <details class="page-about"><summary>How playlists work</summary>
     <p>Each playlist is published to your Navidrome account, so it shows up in your music app. Songs it needs that are not in your library yet can be added from the catalog as placeholders or as missing tracks of an album you have; publishing does not download audio. Audio is fetched when you play or download a song, through your add-ons.</p>
-    <p>A connected AI agent makes playlists with its own model. Described playlists use server AI. Discovery mixes use Last.fm listening history and can also use server AI. Imports match an existing list.</p>
+    <p>A connected AI agent makes playlists with its own model. Described playlists use server AI. Discovery mixes use your listening history and can also use server AI. Imports match an existing list.</p>
   </details>
 </div>
 {% if error %}<div class="notice notice-error" role="alert"><p>{{ error }}</p>{% if sign_in_again %}<p><a href="{{ prefix }}/sign-in?reauth=1&amp;next={{ prefix }}/playlists">Sign in again</a></p>{% endif %}</div>{% endif %}
@@ -246,11 +253,11 @@
     <li><a href="{{ prefix }}/playlists/describe"><span class="playlist-way-title">Describe a playlist</span><span>Server AI picks the songs from a written description.</span></a></li>
 {% endif %}
     <li><a href="{{ prefix }}/playlists/import"><span class="playlist-way-title">Import a playlist</span><span>A playlist file or a pasted track list, with a review of the matches.</span></a></li>
-    <li><a href="{% if connected %}#new-mix{% else %}#settings{% endif %}" data-opens="new-mix"><span class="playlist-way-title">New discovery mix</span><span>Unfamiliar music picked from Last.fm listening history, with optional scheduled refreshes.</span></a></li>
+    <li><a href="{% if connected %}#new-mix{% else %}#settings{% endif %}" data-opens="new-mix"><span class="playlist-way-title">New discovery mix</span><span>Unfamiliar music picked from your listening history, with optional scheduled refreshes.</span></a></li>
   </ul>
 {% if connected %}
   <details class="more-settings new-mix" id="new-mix"{% if new_mix_open %} open{% endif %}><summary><span class="more-title">New discovery mix</span></summary>
-    <p class="group-help">Publishes a playlist to music apps, with optional scheduled refreshes.{% if not history_user %} It needs your Last.fm username: add it under <a href="#settings">Connection and AI settings</a>.{% endif %}</p>
+    <p class="group-help">Publishes a playlist to music apps, with optional scheduled refreshes.{% if history_setup %} {{ history_setup }} The setting is under <a href="#settings">Connection and AI settings</a>.{% endif %}</p>
     <form class="rows playlist-form" method="post" action="{{ prefix }}/playlists"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="request_key" value="{{ request_key }}">{{ rules(rules_definition, rules_enabled) }}<div class="form-actions"><button class="btn-primary" data-direct-label="Create and publish" data-review-label="Create preview">Create and publish</button></div></form>
   </details>
 {% endif %}
@@ -262,7 +269,7 @@
 {% else %}<p class="empty">No playlists yet. {% if agent.on %}Ask your AI agent for one, or make one above.{% else %}Make one above.{% endif %}</p>{% endif %}
 </section>
 {% set ai_word = 'Server AI' if describing == 'ready' and ai_mode == 'shared' else 'Private AI' if describing == 'ready' and ai_mode == 'keep' else 'No AI' if describing == 'off' else '' %}
-<details class="more-settings playlist-settings" id="settings"><summary><span class="more-title">Connection and AI settings</span><span class="more-changed">Connected as {{ user }}{% if history_user %} · Last.fm {{ history_user }}{% endif %}{% if ai_word %} · {{ ai_word }}{% endif %}</span></summary>
+<details class="more-settings playlist-settings" id="settings"><summary><span class="more-title">Connection and AI settings</span><span class="more-changed">Connected as {{ user }}{% if listens_source == 'lastfm' and history_user %} · Last.fm {{ history_user }}{% elif listens_source == 'listenbrainz' and listenbrainz_user %} · ListenBrainz {{ listenbrainz_user }}{% endif %}{% if ai_word %} · {{ ai_word }}{% endif %}</span></summary>
 {{ settings() }}
 </details>
 {% endif %}

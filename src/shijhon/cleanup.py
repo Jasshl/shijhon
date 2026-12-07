@@ -86,7 +86,7 @@ from shijhon.placeholders.engine import (
 )
 from shijhon.proxy.app import Reply, RequestContext
 from shijhon.proxy.auth import CheckFailed
-from shijhon.proxy.params import RestCall
+from shijhon.proxy.params import RestCall, rating
 from shijhon.proxy.responses import subsonic_error
 
 if TYPE_CHECKING:
@@ -254,6 +254,10 @@ NO_USAGE = (
     " (or database_path), as the cleanup needs it"
 )
 NOT_BACK_YET = "the release is put back by the repairs (not confirmed yet)"
+# What a person chose for a stand-in of a track the owner now has, which keeps it
+# (``Cleanup.take_out_stand_in``). Its plays and play queue entries do not keep it.
+STAND_IN_KEPT = frozenset({"favorited", "rated", "in a playlist", "bookmarked", "shared"})
+SHIJHON_PLAYLIST = "in a playlist Shijhon made (its entry is not moved to the owned song)"
 
 
 def stale(candidate: Candidate, gone: bool, why: list[str]) -> str:
@@ -754,6 +758,99 @@ class Cleanup:
                 self.changed()
             return removal
 
+    async def take_out_stand_in(
+        self, song_id: str, owned_song_id: str, also: Statements
+    ) -> Removal:
+        """One placeholder of a fill taken out now, whatever the cleanup's mode: the album
+        has the owner's own file of its track now (``Fills.owned_stand_ins``). Its plays and
+        play queue entries are no reason to keep it (the owner's file carries the real
+        plays); what a person chose for it is - a favorite, a rating, a playlist entry
+        (also in a playlist Shijhon made: it does not move that entry to the owned song), a
+        bookmark, a share of it or of a playlist holding it (``STAND_IN_KEPT``). Navidrome's
+        records are read as the removal of a release reads them: current ones, read after
+        this moment, looked at again under the locks and once its file is gone.
+        ``also``: statements for the removal's transaction."""
+        if self.usage is None:
+            return Removal(refused=NO_USAGE)
+        if self.writes is not None and (why := await self.writes.refused(fresh=True)):
+            return Removal(refused=why)
+        mark = await self._asked(self.manual_wait)
+        refused: list[str] = []
+        check = self._stand_in_check(song_id, mark, refused)
+        async with self._listing_lock:  # (never beside a listing, as a check's own)
+            removal = await self.engine.remove_stand_in(
+                song_id, owned_song_id, check=check, also=also
+            )
+        if refused:
+            removal.refused = refused[0]
+        if removal.removed and self.changed is not None:
+            self.changed()
+        return removal
+
+    def _stand_in_check(self, song_id: str, mark: Mark, refused: list[str]) -> UsageCheck:
+        """``take_out_stand_in``'s look at what keeps the song (asked before its file goes,
+        and once it is gone); why what it read cannot say goes to ``refused``."""
+        first: list[str] = []  # the database file the first look read
+
+        async def check(rows: list[Any], gone: bool) -> list[str]:
+            back = "; the stand-in was put back" if gone else ""
+            try:
+                at = await self._asked(self.removal_wait) if gone else mark
+                why, playlists = await anyio.to_thread.run_sync(
+                    self._stand_in_uses, song_id, recorded_paths(rows), gone, at, first
+                )
+            except NotFresh as exc:
+                refused.append(str(exc) + back)
+                return [NO_EXPORT]
+            if why in REFUSALS:
+                refused.append(
+                    f"Navidrome's records cannot say who uses the stand-in {song_id}"
+                    f" ({why[0]}){back}"
+                )
+                return why
+            if "in a playlist" in why and playlists:
+                marks = ",".join("?" * len(playlists))
+                ours = await self.engine.store.fetchone(
+                    f"SELECT 1 FROM playlist_mixes WHERE playlist_id IN ({marks})",  # noqa: S608
+                    playlists,
+                )
+                if ours is not None:
+                    why = [SHIJHON_PLAYLIST if w == "in a playlist" else w for w in why]
+            return why
+
+        return check
+
+    def _stand_in_uses(
+        self, song_id: str, paths: dict[str, str], gone: bool, mark: Mark, first: list[str]
+    ) -> tuple[list[str], list[str]]:
+        """(What keeps the stand-in by Navidrome's records, the playlists holding it.)"""
+        assert self.usage is not None
+        navidrome, snapshot = self.usage.open()
+        try:
+            if not self.usage.covers(snapshot, mark):
+                raise NotFresh(mark, snapshot)
+            if first and snapshot.source != first[0]:
+                return [NOT_SAME], []
+            first[:] = [snapshot.source]
+            if why := current(navidrome, paths, gone):
+                return why, []
+            usage = Usage(navidrome)
+            playlists = [
+                str(r[0])
+                for r in navidrome.execute(
+                    "SELECT DISTINCT playlist_id FROM playlist_tracks WHERE media_file_id = ?",
+                    [song_id],
+                )
+            ]
+            why = [w for w in usage.in_use([song_id]) if w in STAND_IN_KEPT and w != "shared"]
+            # A share of the song, or of a playlist holding it (one of its album or artist
+            # shows the owner's file in its place).
+            if not usage.shared().isdisjoint({song_id, *playlists}):
+                why.append("shared")
+            return why, playlists
+        finally:
+            navidrome.close()
+
     async def _take_out(self, candidate: Candidate, done: Swept) -> None:
         also = None
         if candidate.fill:
@@ -953,8 +1050,8 @@ class OldIds:
         keys = USES.get(call.name)
         if keys is None or (call.http_method == "HEAD" and call.name in MEDIA):
             return set()  # a HEAD of audio only asks (Navidrome carries out the others)
-        if call.name == "setRating" and (call.get("rating") or "0") == "0":
-            return set()  # a rating taken back
+        if call.name == "setRating" and not rating(call):
+            return set()  # a rating taken back, or one Navidrome refuses (it answers)
         if call.name.startswith("getTranscode") and (call.get("mediaType") or "song") != "song":
             return set()
         if call.name == "jukeboxControl" and call.get("action") not in ("set", "add"):

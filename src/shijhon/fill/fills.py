@@ -110,6 +110,7 @@ from shijhon.fill.replacements import Replacements
 from shijhon.locks import KeyedLocks
 from shijhon.matching import covers
 from shijhon.matching.albums import Album, Song, pairs, same_album, same_name
+from shijhon.matching.grouping import DEFAULT_RULE, AlbumRule
 from shijhon.matching.matcher import (
     INCOMPLETE,
     MATCH_REVISION,
@@ -125,10 +126,12 @@ from shijhon.matching.matcher import (
     doubled,
     editions_agree,
     owned_fingerprint,
+    recording_on,
     unfit,
 )
 from shijhon.matching.normalize import core_title, credit_names, fold, same_artist, title_key
 from shijhon.navidrome.client import NavidromeError, NavidromeService
+from shijhon.navidrome.usage import NotFresh
 from shijhon.placeholders.daily_cap import DailyLimitReached, adding_for
 from shijhon.placeholders.engine import (
     ApprovalRefused,
@@ -166,6 +169,11 @@ GROUP_SETTLED = "another owned album in this group has a settled match"
 # Takes one fill out now if nobody uses it (``Cleanup.take_out_now``): the release, and
 # statements for the removal's transaction.
 TakeOut = Callable[[str, Statements], Awaitable[Removal]]
+# Takes one stand-in out now (``Cleanup.take_out_stand_in``): the placeholder, the owned
+# song of its track now in the album, statements for the removal's transaction.
+StandInOut = Callable[[str, str, Statements], Awaitable[Removal]]
+# A filled album whose stand-in stayed (in use, or not decided) is looked at again after this.
+STAND_IN_RETRY = 86400.0
 # A first use's fill of the same album that has an owned recording the release does not.
 JOINED = "the same album: the release's other songs added beside the owned ones"
 COVER_SIZE = 600  # the catalog cover asked for when two albums' covers are compared
@@ -361,6 +369,11 @@ class Fills:
         # run, so that a library of many complete albums is looked at over many runs.
         self.complete_reads = 0
         self.fills = 0  # observable in tests
+        # Takes out a stand-in of a track the owner now has in its album (None: they stay).
+        self.stand_ins_out: StandInOut | None = None
+        # Filled albums looked at for stand-ins: album -> (its songs then, when, whether
+        # nothing stayed that may go later).
+        self._stand_ins: dict[str, tuple[int, float, bool]] = {}
 
     # --- views and first use ------------------------------------------------------
 
@@ -431,6 +444,13 @@ class Fills:
             return None
         return decision
 
+    async def planned_release(self, album_id: str) -> CatalogRelease | None:
+        """The release an album is shown complete with, by its saved plan - only while
+        that plan still fits the owned songs (the artist lists' album pass takes its
+        album artists)."""
+        decision = await self._shown(album_id)
+        return decision.release if decision is not None else None
+
     async def owner(self, release_ref: str) -> str | None:
         """The owned album a matched release is shown with and not filled yet - also
         when its fill failed (the plan is kept): the release's songs never become a second,
@@ -445,6 +465,41 @@ class Fills:
             if owns and not await self._filled(str(row["album_id"])):
                 return str(row["album_id"])
         return None
+
+    async def exact(self, release_ref: str) -> str | None:
+        """The owned album a match found to have every song of this exact release
+        (``complete``): its catalog album is that owned album (its ID opens it, its use
+        adds nothing). One small query."""
+        row = await self.store.fetchone(
+            "SELECT album_id FROM album_matches WHERE scope = ? AND release_ref = ?"
+            " AND outcome = 'complete' ORDER BY album_id LIMIT 1",
+            [self.scope, release_ref],
+        )
+        return str(row["album_id"]) if row is not None else None
+
+    async def opened_by(self, release_ref: str) -> str | None:
+        """The owned album a catalog album's ID opens: the one it is shown with before its
+        fill (``owner``), else the one that has every song of it (``exact``)."""
+        return await self.owner(release_ref) or await self.exact(release_ref)
+
+    async def exact_song(self, release_ref: str, track: CatalogRef) -> str | None:
+        """The owned song a track of a release ``exact`` names is, as ``first_use`` links
+        them (None: no such album, or its songs no longer are every track of the
+        release). Asks the catalog for the release (usually cached) only when there is
+        such an album."""
+        album_id = await self.exact(release_ref)
+        if album_id is None:
+            return None
+        try:
+            ref = CatalogRef.parse(release_ref)
+            release = await self.matcher.catalog.album(ref.id)
+        except (ValueError, CatalogError):
+            return None
+        if ref.catalog != self.matcher.catalog.key:
+            return None
+        owned = await self._owned(album_id)
+        links = _every_track(owned, release) if owned is not None else None
+        return links.get(track) if links is not None else None
 
     async def pending(self, album_id: str) -> bool:
         """Whether an owned album is shown complete but not filled yet (no work)."""
@@ -560,11 +615,12 @@ class Fills:
     async def completing(
         self, album_ids: Iterable[str], release_refs: Iterable[str] = ()
     ) -> dict[str, str]:
-        """The owned albums shown complete (``deferred``) among ``album_ids``, or completed
-        from one of ``release_refs``, with the release each is completed from - as it is
-        now, also right after Change edition: search results and artist pages hide that
-        release's card, not the one an earlier match chose. One small query per 500 of
-        each."""
+        """The owned albums shown complete (``deferred``) or matched to a release they
+        have every song of (``complete``) among ``album_ids``, or completed from one of
+        ``release_refs``, with that release - as it is now, also right after Change
+        edition: search results and artist pages hide that release's card, not the one an
+        earlier match chose, also when its title adds a guest or a kind ("Song (feat. B) -
+        Single" for an owned "Song"). One small query per 500 of each."""
         albums = sorted({a for a in album_ids if a and "." not in a})
         refs = sorted({r for r in release_refs if r})
         found: dict[str, str] = {}
@@ -576,8 +632,8 @@ class Fills:
             )
             rows = await self.store.fetchall(
                 "SELECT album_id, release_ref FROM album_matches"  # noqa: S608
-                f" WHERE scope = ? AND outcome = 'deferred' AND plan IS NOT NULL"
-                f" AND release_ref IS NOT NULL AND ({where})",
+                " WHERE scope = ? AND ((outcome = 'deferred' AND plan IS NOT NULL)"
+                f" OR outcome = 'complete') AND release_ref IS NOT NULL AND ({where})",
                 [self.scope, *(value for _, chunk in chunks for value in chunk)],
             )
             found.update((str(r["album_id"]), str(r["release_ref"])) for r in rows)
@@ -619,8 +675,10 @@ class Fills:
         (another album of the same name and another year, another edition): None, and the
         caller commits the release as its own album - unless Navidrome could put its songs
         into one of those owned albums (``_would_group``): refused before anything is
-        written. Once an album is claimed, every refusal propagates: the caller must never
-        retry it as a standalone catalog album. The songs added to a claimed album are the
+        written. An owned album a match found to have every song of this exact release
+        (``exact``) is returned as it is, nothing written: the release is that album. Once
+        an album is claimed, every refusal propagates: the caller must never retry it as a
+        standalone catalog album. The songs added to a claimed album are the
         installation's own addition: they never count against the daily limit of the
         account whose use it is.
         """
@@ -640,6 +698,16 @@ class Fills:
             owned = await self._owned(album_id)
             if owned is None:
                 return None  # no owned files remain: ordinary standalone commit is safe
+            row = await self._row(album_id)
+            outcome = str(row["outcome"]) if row is not None else ""
+            if (
+                outcome == "complete"
+                and row["release_ref"] == ref
+                and _every_track(owned, release) is not None
+            ):
+                # A match found the album to have every song of this very release (its
+                # title may add a guest or "- Single"): it is that album, nothing to add.
+                return album_id
             if (
                 title_key(owned.title) != title_key(release.title)
                 or not same_artist(owned.artist, release.artist)
@@ -648,8 +716,6 @@ class Fills:
                 raise ChoiceRefused(
                     "the owned album changed during preparation", category="owned_plan"
                 )
-            row = await self._row(album_id)
-            outcome = str(row["outcome"]) if row is not None else ""
             if outcome in ("kept", "review"):
                 # An administrator chose not to complete it, or completing it would mix two
                 # albums: whatever its files say now, nothing completes it here.
@@ -772,11 +838,16 @@ class Fills:
         before its locks), None when it is an album of its own; ``ChoiceRefused`` when it
         is refused before anything is written. ``quiet``: nothing logged (a look)."""
         ref = str(release.ref)
-        album_id = await self.owner(ref)
+        album_id = await self.owner(ref) or await self.exact(ref)
         if album_id is not None and await self._owned(album_id) is None:
-            album_id = None  # a saved plan outlived its owned files
+            album_id = None  # a saved plan or match outlived its owned files
         if album_id is not None:
             return album_id
+        rule = await self._rule()
+        if rule.by_folder:
+            # Navidrome groups by folder: placeholders, in their own folder, never join an
+            # owned album, so the release is an album of its own (nothing to complete).
+            return None
         found = await self._same_title(release)
         compatible = [o for _, o in found if confirm(o, release) is not None]
         if len(compatible) > 1:
@@ -793,7 +864,7 @@ class Fills:
                 log.info("first use of %s: the same album as %s, its songs added there",
                          ref, _named(next(o for o in same if o.id == album_id)))  # fmt: skip
             return album_id
-        grouped = next((o for e, o in found if _would_group(e, release)), None)
+        grouped = next((o for e, o in found if _would_group(e, release, rule)), None)
         if grouped is not None:
             # Navidrome keeps a rolled-back placeholder as a missing song of the album it
             # joined: refused before writing, not undone after.
@@ -804,6 +875,12 @@ class Fills:
                 "the release's songs would join an owned album", category="album_collision"
             )
         return None
+
+    async def _rule(self) -> AlbumRule:
+        """The library's album rule (``navidrome/album_rule.py``; without one: Navidrome's
+        default)."""
+        grouping = self.engine.grouping
+        return await grouping.rule() if grouping is not None else AlbumRule.parse(DEFAULT_RULE)
 
     async def claims(self, release: CatalogRelease) -> bool:
         """Whether a first use of the exact release would go to an owned album rather than
@@ -2278,6 +2355,157 @@ class Fills:
             log.info("%s: its own files fit the songs added to it again", name)
         return changed
 
+    async def stand_ins_due(
+        self, counts: Iterable[tuple[str, int, int | None]]
+    ) -> list[tuple[str, int]]:
+        """(Album, its songs now) for the filled albums with more songs than Shijhon's
+        records give them - the owned songs the fill linked and its placeholders - from the
+        background check's list (``counts``): a file of the owner's may have joined one,
+        for a track it has a stand-in of. One read of the database, no request. Each album
+        once for a number of songs; one whose stand-in stayed, a day later again."""
+        rows = await self.store.fetchall(
+            "SELECT r.owned_album_id AS album_id,"
+            " (SELECT count(*) FROM placeholders p WHERE p.release_ref = r.ref)"
+            " + (SELECT count(DISTINCT l.song_id) FROM track_links l"
+            "    WHERE l.release_ref = r.ref AND l.owned = 1) AS songs"
+            " FROM releases r WHERE r.owned_album_id IS NOT NULL AND r.removing_at IS NULL"
+            " AND EXISTS (SELECT 1 FROM placeholders p WHERE p.release_ref = r.ref)"
+        )
+        expected: dict[str, int] = {}
+        for row in rows:
+            album = str(row["album_id"])
+            expected[album] = expected.get(album, 0) + int(row["songs"])
+        now = self.clock()
+        due = []
+        for album_id, songs, _ in counts:
+            want = expected.get(album_id)
+            if want is None or songs <= want:
+                self._stand_ins.pop(album_id, None)
+                continue
+            seen = self._stand_ins.get(album_id)
+            recent = seen is not None and (seen[2] or now - seen[1] < STAND_IN_RETRY)
+            if seen is not None and seen[0] == songs and recent:
+                continue
+            due.append((album_id, songs))
+        return due
+
+    async def owned_stand_ins(self, album_id: str, *, songs: int | None = None) -> int:
+        """Take out the stand-ins of a filled album whose tracks the owner now has in it:
+        an owned song the fill did not link that is the recording of one of its
+        placeholders - the owned file that backs it, else by the matcher's rule
+        (``recording_on``), one to one. Only that placeholder goes, by the cleanup's
+        removal of one song (``stand_ins_out``: what a person chose for it keeps it); the
+        rest of the fill, its record and the album's match stay, the owned song becomes
+        the release's song of that track, and the stand-in's ID is retired
+        (``replacements.py``: a use of it is answered "not found"). ``songs``: the album's
+        number of songs, as ``stand_ins_due`` saw it. Returns how many went."""
+        group = await self._group_key(album_id)
+        async with self._locks.hold(group), self._locks.hold(album_id):
+            removed, settled = await self._owned_stand_ins_held(album_id)
+        if songs is not None:  # (Navidrome's count keeps a song taken out, as missing)
+            self._stand_ins[album_id] = (songs, self.clock(), settled)
+        return removed
+
+    async def _owned_stand_ins_held(self, album_id: str) -> tuple[int, bool]:
+        """(How many stand-ins went, whether nothing stayed that may go later.)"""
+        row = await self._row(album_id)
+        filling = await self.store.fetchall(
+            "SELECT ref, data FROM releases WHERE owned_album_id = ? AND removing_at IS NULL",
+            [album_id],
+        )
+        # A filled album is known by its release, whatever catalog filled it (its match may
+        # be another scope's); one that needs a look, or is being changed, is left alone.
+        if (row is not None and row["outcome"] == "review") or len(filling) != 1:
+            return 0, True
+        ref = str(filling[0]["ref"])
+        try:
+            release = release_from_data(json.loads(filling[0]["data"]))
+        except (ValueError, KeyError, TypeError):
+            return 0, True
+        owned = await self._owned(album_id)
+        if owned is None:
+            return 0, True
+        linked = {
+            str(r["song_id"])
+            for r in await self.store.fetchall(
+                "SELECT song_id FROM track_links WHERE release_ref = ? AND owned = 1", [ref]
+            )
+        }
+        new = [song for song in owned.songs if song.id not in linked]
+        free = {
+            str(r["song_id"]): r
+            for r in await self.store.fetchall(
+                "SELECT * FROM placeholders WHERE release_ref = ? ORDER BY disc, track, song_id",
+                [ref],
+            )
+        }
+        found: list[tuple[Any, OwnedSong]] = []
+        # The owned file that backs a placeholder was found strictly to be its recording.
+        for song in new:
+            backed = [p for p in free.values() if p["backing_song_id"] == song.id]
+            if len(backed) == 1:
+                found.append((backed[0], song))
+                del free[str(backed[0]["song_id"])]
+        paired = {song.id for _, song in found}
+        for song in new:
+            if song.id in paired:
+                continue
+            tracks = {str(r["track_ref"]): r for r in free.values()}
+            track = recording_on(
+                song,
+                [_placed_track(r, release.ref) for r in free.values()],
+                owned=owned,
+                release=release,
+            )
+            if track is not None:
+                placeholder = tracks[str(track.ref)]
+                found.append((placeholder, song))
+                del free[str(placeholder["song_id"])]
+        removed, settled = 0, True
+        name = _named(owned)
+        for placeholder, song in found:
+            song_id, title = str(placeholder["song_id"]), str(placeholder["title"])
+            if self.stand_ins_out is None:
+                log.info("%s: the stand-in of %s stays: nothing here takes it out", name, title)
+                settled = False
+                continue
+
+            async def also(conn: aiosqlite.Connection, song_id: str = song_id) -> None:
+                """With the stand-in's rows, in one transaction: its ID retired, and the
+                album's owned songs counted with the owner's file."""
+                await conn.execute(
+                    "INSERT OR REPLACE INTO replaced_songs (song_id, album_id, release_ref,"
+                    " replaced_at) VALUES (?, ?, ?, ?)",
+                    [song_id, album_id, ref, self.clock()],
+                )
+                await conn.execute(
+                    "UPDATE album_matches SET owned_songs = owned_songs + 1"
+                    " WHERE album_id = ? AND scope = ? AND outcome = 'filled'",
+                    [album_id, self.scope],
+                )
+
+            try:
+                async with self.replacements.under_way(album_id, [song_id]):
+                    try:
+                        taken = await self.stand_ins_out(song_id, song.id, also)
+                    finally:
+                        with anyio.CancelScope(shield=True):
+                            await self.replacements.recorded(album_id)
+            except (MaterializeError, NavidromeError, NotFresh) as exc:
+                reason = getattr(exc, "reason", None) or str(exc) or type(exc).__name__
+                log.warning("%s: the stand-in of %s stays for now: %s", name, title, reason)
+                settled = False
+                continue
+            if taken.removed:
+                removed += 1
+                log.info("%s: the stand-in of %s went: the album has the owner's own file of"
+                         " it", name, title)  # fmt: skip
+            elif taken.kept or taken.refused:
+                why = ", ".join(taken.kept) or taken.refused
+                log.info("%s: the stand-in of %s stays: %s", name, title, why)
+                settled = False
+        return removed, settled
+
     async def check_again(
         self, album_id: str, *, matcher: Matcher | None = None, expected: str | None = None
     ) -> Decision | None:
@@ -2562,6 +2790,15 @@ def release_facts(release: CatalogRelease) -> Album:
     )
 
 
+def _every_track(owned: OwnedAlbum, release: CatalogRelease) -> dict[CatalogRef, str] | None:
+    """Catalog track -> owned song when the owned songs are every track of the release,
+    each its own (``confirm``), else None."""
+    links = confirm(owned, release)
+    if links is None or not release.tracks or len(links) != len(release.tracks):
+        return None
+    return links
+
+
 def joined_links(owned: OwnedAlbum, release: CatalogRelease) -> dict[CatalogRef, str]:
     """Catalog track -> owned song for the release's songs the owned album already has
     (``matching/albums.pairs``: unambiguous, one to one); the others are added."""
@@ -2609,30 +2846,69 @@ def _album_picture(first: Path) -> bytes | None:
     return None
 
 
-def _would_group(entry: dict[str, Any], release: CatalogRelease) -> bool:
+def _would_group(entry: dict[str, Any], release: CatalogRelease, rule: AlbumRule) -> bool:
     """Whether Navidrome could put the release's placeholders, added as an album of its
     own, into this album of its title and artist (the caller compared those, edition
-    words aside). Navidrome 0.64.2 tells albums apart by the MusicBrainz album ID, else by
-    the album artist and album tags (``_identity``: letter case, Unicode quotation marks
-    and dashes aside; spacing and other punctuation counted),
-    the version tag and the release date tag; placeholders carry no MusicBrainz ID, the
-    version "Clean" only for a clean edition, and the release's date. In doubt: yes."""
-    if entry.get("musicBrainzId"):
-        return False  # that album is told apart by its ID
+    words aside), under the library's album ``rule`` (``matching/grouping.py``): the first
+    of its fields with any value counts. Placeholders carry no MusicBrainz album ID, the
+    version "Clean" only for a clean edition, and the release's date; Navidrome compares
+    the album artist and album tags as ``_identity`` makes them (letter case, Unicode
+    quotation marks and dashes aside; spacing and other punctuation counted). An
+    attribute the album entry does not show counts as the same. In doubt: yes."""
+    if rule.by_folder:
+        return False  # placeholders are kept in a folder of their own
     name, version = str(entry.get("name") or ""), str(entry.get("version") or "")
     if version and name.lower().endswith(f" ({version.lower()})"):
         name = name[: -len(version) - 3]  # Navidrome names a versioned album "Title (Clean)"
-    if _identity(name) != _identity(release.title):
-        return False  # another album tag ("Title (Deluxe Edition)"): a separate album
-    if release.artist.strip() and _identity(entry.get("artist")) != _identity(release.artist):
-        return False  # another album artist: "Tide Paper" and "TidePaper" are two artists
-    if fold(version) != ("clean" if release.clean else ""):
-        return False
+    mbid = bool(entry.get("musicBrainzId"))
     date, wanted = entry.get("releaseDate"), _date_parts(release.release_date)
-    return not isinstance(date, dict) or wanted is None or date == wanted
+
+    def ours(attr: str) -> bool:  # whether the placeholders have a value for it
+        if attr == "musicbrainz_albumid":
+            return False
+        if attr == "albumversion":
+            return release.clean
+        if attr == "releasedate":
+            return bool(release.release_date)
+        return True  # album, albumartistid (always), a tag the entry does not show
+
+    def theirs(attr: str) -> bool:  # ... and the owned album
+        if attr == "musicbrainz_albumid":
+            return mbid
+        if attr == "albumversion":
+            return bool(version)
+        if attr == "releasedate":
+            return not isinstance(date, dict) or bool(date)
+        return True
+
+    def same(attr: str) -> bool:
+        if attr == "musicbrainz_albumid":
+            return not mbid
+        if attr == "album":
+            # another album tag ("Title (Deluxe Edition)"): a separate album
+            return _identity(name) == _identity(release.title)
+        if attr == "albumartistid":
+            # another album artist: "Tide Paper" and "TidePaper" are two artists
+            return not release.artist.strip() or (
+                _identity(entry.get("artist")) == _identity(release.artist)
+            )
+        if attr == "albumversion":
+            return fold(version) == ("clean" if release.clean else "")
+        if attr == "releasedate":
+            return not isinstance(date, dict) or wanted is None or date == wanted
+        return True
+
+    for attributes in rule.fields:
+        mine = "albumartistid" in attributes or any(ours(a) for a in attributes)
+        other = "albumartistid" in attributes or any(theirs(a) for a in attributes)
+        if mine != other:
+            return False  # the two get their IDs from different fields
+        if mine:
+            return all(same(a) for a in attributes)
+    return True
 
 
-# Navidrome 0.64.2's str.Clear: the quotation marks and dashes it makes plain.
+# Navidrome's str.Clear: the quotation marks and dashes it makes plain.
 _CLEAR = str.maketrans(
     dict.fromkeys("\u2018\u2019\u201b\u2032", "'")
     | dict.fromkeys(
@@ -2643,7 +2919,7 @@ _CLEAR = str.maketrans(
 
 
 def _identity(tag: Any) -> str:
-    """An album or album artist tag as Navidrome 0.64.2's album identity compares it:
+    """An album or album artist tag as Navidrome's album identity compares it:
     str.Clear(strings.ToLower(tag)) - lower case rune by rune (no final-sigma context:
     each character alone), the quotation marks and dashes above made plain. Spaces at
     either end aside (in doubt: the same)."""

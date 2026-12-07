@@ -29,6 +29,7 @@ class Navidrome:
         self.asked = 0
         self.native_asked = 0
         self.delay = 0.0
+        self.version = "0.65.0 (test)"
 
     async def subsonic(self, method: str, params: Any = ()) -> dict[str, Any]:
         assert method == "getMusicFolders"
@@ -38,7 +39,8 @@ class Navidrome:
             raise NavidromeError("getMusicFolders: refused", self.code)
         if self.folders is None:
             raise NavidromeError("getMusicFolders: ConnectError")
-        return {"musicFolders": {"musicFolder": [{"id": i, "name": "x"} for i in self.folders]}}
+        folders = {"musicFolder": [{"id": i, "name": "x"} for i in self.folders]}
+        return {"serverVersion": self.version, "musicFolders": folders}
 
     async def native_json(self, method: str, path: str) -> Any:
         self.native_asked += 1
@@ -88,15 +90,48 @@ def states(report: Report) -> dict[str, str]:
 
 async def test_a_ready_library() -> None:
     report = await readiness(Navidrome()).check()
-    assert states(report) == {"navidrome": "answering", "library": "ready", "writes": "allowed"}
+    assert states(report) == {
+        "navidrome": "answering",
+        "library": "ready",
+        "version": "tested",
+        "writes": "allowed",
+    }
     assert report.ready
     assert report.health() == {
         "status": "ready",
         "serving": True,
         "navidrome": "answering",
         "library": "ready",
+        "version": "tested",
         "writes": "allowed",
     }
+
+
+@pytest.mark.parametrize(
+    ("told", "state"),
+    [
+        ("0.64.2 (abc123)", "older"),
+        ("0.65.0-SNAPSHOT", "tested"),
+        ("0.65.1 (abc123)", "newer"),
+        ("1.0.0", "newer"),
+        ("", "not told"),
+    ],
+)
+async def test_an_older_navidrome_is_not_ready(told: str, state: str) -> None:
+    """An older Navidrome has no ``tokenInfo``, so the sign-in check fails: "not ready" on
+    ``/health`` (deploy gates catch it), while apps still reach the library through it."""
+    nd = Navidrome()
+    nd.version = told
+    report = await readiness(nd).check()
+    version = report.get("version")
+    assert version is not None and version.state == state
+    assert version.ok == (state != "older")
+    assert report.usable
+    assert report.ready == (state != "older")
+    assert report.health()["status"] == ("not ready" if state == "older" else "ready")
+    nd.folders = None
+    unreachable = await readiness(nd).check()
+    assert states(unreachable)["version"] == "unreachable"
 
 
 @pytest.mark.parametrize(
@@ -323,6 +358,7 @@ async def test_failing_optional_work_is_unknown_and_ready_stays(
     assert states(report) == {
         "navidrome": "answering",
         "library": "ready",
+        "version": "tested",
         "writes": "unchecked",
         "catalog": "unchecked",
         "audio": "unchecked",

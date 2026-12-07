@@ -1,30 +1,38 @@
-"""Whether Navidrome 0.64.2 would put two files into one album (its persistent album ID).
+"""Whether Navidrome 0.65.0 would put two files into one album (its persistent album ID).
 
-Navidrome tells albums apart by the first MusicBrainz album ID, else by the album artist
-and album tags (letter case and Unicode quotation marks and dashes aside), the album
-version tag (letter case counted) and the release date tag as written (a file with only a
-recording date has none) - measured with the pinned release (``fill/fills.py``
-``_would_group``). The album artist is what Navidrome shows as the album's artist: the
-album artist tag's values (several joined by " \u2022 "), else the multi-valued album artists
-tag's, else - for a compilation (its compilation tag true) - "Various Artists", else the
-first of the track's artists: the first value of the multi-valued artists tag, else of the
-artist tag, which Navidrome splits when it has one value (" / ", " feat. ", "; " and the
-like, in any letter case: ``ARTIST_SPLIT``), while the first value of an artists list is
-taken whole. So a file that gains an artists list without an album artist tag joins
-another album ("A, B" becomes "A"), unless its album artist is set to what Navidrome
-showed. Measured with the pinned release (``tests/unit/test_grouping.py`` states it,
+Navidrome makes an album's ID by a rule (``AlbumRule``): fields separated by "|", the first
+of which has any value counts, each a list of attributes separated by ",". The rule is the
+library's own ("Album grouping" in Navidrome's library settings, ``pidAlbum``), else the
+global ``PID.Album`` (``navidrome/album_rule.py`` reads them). Navidrome 0.65's default
+(``DEFAULT_RULE``) tells albums apart by the MusicBrainz album ID, else by the album artist
+and album tags (letter case and Unicode quotation marks and dashes aside) and the album
+version tag (letter case counted); a library scanned before 0.65 keeps 0.64's rule
+(``PREVIOUS_RULE``), which adds the release date tag as written (a file with only a
+recording date has none). Measured with the pinned release (``fill/fills.py``
+``_would_group``).
+
+The album artist is what Navidrome shows as the album's artist: the album artist tag's
+values (several joined by " \u2022 "), else the multi-valued album artists tag's, else - for
+a compilation (its compilation tag true) - "Various Artists", else the first of the
+track's artists: the first value of the multi-valued artists tag, else of the artist tag,
+which Navidrome splits when it has one value (" / ", " feat. ", "; " and the like, in any
+letter case: ``ARTIST_SPLIT``), while the first value of an artists list is taken whole.
+So a file that gains an artists list without an album artist tag joins another album ("A,
+B" becomes "A"), unless its album artist is set to what Navidrome showed. Measured with
+the pinned release (``tests/unit/test_grouping.py`` states it,
 ``tests/acceptance/test_D_album_artist.py`` and the artist lists' acceptance tests check
-it). Tags are logical names with merged alias values,
-as ``placeholders/tags.py`` reads them.
+it). Tags are logical names with merged alias values, as ``placeholders/tags.py`` reads
+them.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
-# Navidrome 0.64.2's str.Clear: the quotation marks and dashes it makes plain.
+# Navidrome's str.Clear: the quotation marks and dashes it makes plain.
 _SINGLE = (0x2018, 0x2019, 0x201B, 0x2032)
 _DOUBLE = (0xFF02, 0x3003, 0x02EE, 0x05F2, 0x1CD3, 0x2033, 0x2036, 0x02F6, 0x02BA, 0x201C,
            0x201D, 0x02DD, 0x201F)  # fmt: skip
@@ -34,7 +42,7 @@ _CLEAR = {c: "'" for c in _SINGLE} | {c: '"' for c in _DOUBLE} | {c: "-" for c i
 VARIOUS_ARTISTS = "Various Artists"
 # How Navidrome joins several album artists into the name it shows.
 ARTIST_JOINER = " \u2022 "
-# What Navidrome 0.64.2 splits an artist tag of one value on (its default configuration),
+# What Navidrome 0.65.0 splits an artist tag of one value on (its default configuration),
 # in any letter case ("Feat.", "FT" split as "feat.", "ft" do: measured).
 ARTIST_SPLIT = (" / ", " feat. ", " feat ", " ft. ", " ft ", "; ")
 _SPLIT = re.compile("|".join(map(re.escape, ARTIST_SPLIT)), re.IGNORECASE)
@@ -94,26 +102,69 @@ def album_artist(tags: Mapping[str, Sequence[str]], track_artist: str = "") -> s
     return track_artist
 
 
-def album_key(tags: Mapping[str, Sequence[str]], track_artist: str = "") -> tuple[str, ...]:
-    """What Navidrome's album ID is made of, for these album-level tags."""
-    mbid = _first(tags, "musicbrainz_albumid").strip()
-    if mbid:
-        return ("mbid", mbid.lower())
-    artist = album_artist(tags, track_artist)
-    return (
-        "tags",
-        identity(artist),
-        identity(_first(tags, "album")),
-        _first(tags, "albumversion"),
-        _first(tags, "releasedate"),
-    )
+# Navidrome 0.65's default album rule (new libraries), and 0.64's, which a library scanned
+# before 0.65 keeps as its own (Navidrome's migration copies it into the library's setting).
+DEFAULT_RULE = "musicbrainz_albumid|albumartistid,album,albumversion"
+PREVIOUS_RULE = "musicbrainz_albumid|albumartistid,album,albumversion,releasedate"
+LEGACY = "album_legacy"  # Navidrome's rule of its versions before 0.55
+# Navidrome's legacy IDs come from the album artist and album name and the release date
+# (unless its GroupAlbumReleases is on); taken as this to group the files of one import -
+# Shijhon completes no album under it (``navidrome/album_rule.py``).
+_LEGACY_FIELDS = (("albumartistid", "album", "releasedate"),)
 
 
-def same_native_album(
-    a: Mapping[str, Sequence[str]],
-    b: Mapping[str, Sequence[str]],
-    *,
-    a_artist: str = "",
-    b_artist: str = "",
-) -> bool:
-    return album_key(a, a_artist) == album_key(b, b_artist)
+@dataclass(frozen=True)
+class AlbumRule:
+    """A Navidrome album rule (``PID.Album``) as Navidrome reads it: attribute names lower
+    case, spaces around them aside. ``fields``: the alternatives in order, each the
+    attributes it is made of."""
+
+    spec: str
+    fields: tuple[tuple[str, ...], ...]
+
+    @classmethod
+    def parse(cls, spec: str) -> AlbumRule:
+        fields = tuple(
+            tuple(attr.strip().lower() for attr in field.split(","))
+            for field in spec.strip().split("|")
+        )
+        return cls("|".join(",".join(f) for f in fields), fields)
+
+    @property
+    def legacy(self) -> bool:
+        return self.spec == LEGACY
+
+    @property
+    def by_folder(self) -> bool:
+        """Whether a file's folder is part of an album's identity."""
+        return any("folder" in field for field in self.fields)
+
+    def attributes(self) -> set[str]:
+        return {attr for field in self.fields for attr in field}
+
+    def key(
+        self, tags: Mapping[str, Sequence[str]], track_artist: str = "", folder: str = ""
+    ) -> tuple[str, ...]:
+        """What Navidrome's album ID is made of under this rule, for these album-level tags
+        (``folder``: the file's folder in the library, for a rule that names it). The first
+        field with any value counts (``albumartistid`` always has one: a hash, also of an
+        empty name); its values are labeled "mbid" for the MusicBrainz album ID alone, else
+        "tags", so that keys recorded under 0.64's rule stay comparable."""
+        for field in _LEGACY_FIELDS if self.legacy else self.fields:
+            values = [self._value(attr, tags, track_artist, folder) for attr in field]
+            if "albumartistid" in field or any(values):
+                label = "mbid" if field == ("musicbrainz_albumid",) else "tags"
+                return (label, *values)
+        return ("tags",)
+
+    @staticmethod
+    def _value(attr: str, tags: Mapping[str, Sequence[str]], track_artist: str, folder: str) -> str:
+        if attr == "albumartistid":
+            return identity(album_artist(tags, track_artist))
+        if attr == "album":
+            return identity(_first(tags, "album"))
+        if attr == "folder":
+            return folder
+        if attr == "musicbrainz_albumid":  # (Navidrome keeps a UUID in its canonical form)
+            return _first(tags, attr).strip().lower()
+        return _first(tags, attr)

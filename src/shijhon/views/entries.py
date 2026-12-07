@@ -1,4 +1,4 @@
-"""Subsonic/OpenSubsonic JSON entries for catalog items, shaped like Navidrome 0.64.2's.
+"""Subsonic/OpenSubsonic JSON entries for catalog items, shaped like Navidrome 0.65.0's.
 
 Durations are whole seconds as Navidrome reports them for the placeholder a track
 becomes, so a client shows the same length before and after a commit.

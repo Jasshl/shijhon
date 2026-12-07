@@ -286,7 +286,11 @@ or the app syncs or is in a burst. A list made again with Last.fm alone forgets 
 and a changed token (noted in the saved mark `radio:listenbrainz:token`, so also across
 restarts) forgets every radio list made with ListenBrainz. A discovery mix asks about its twelve seed songs in one lookup and then
 one request or more each, for at most 30 seconds and no more than ten seconds after
-Last.fm's last answer.
+Last.fm's last answer. A person's ListenBrainz listens are read from
+`/1/user/<name>/listens` at api.listenbrainz.org, 400 a request (fewer after an answer
+larger than 2 MB), and a failure there rests nothing else. MusicBrainz's
+tags of songs come from a Labs lookup of up to 50 songs and one `/1/metadata/recording/`
+request for the recordings found; both are paced with the rest and need no token.
 
 ### `[audiomuse]`
 

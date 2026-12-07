@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 import anyio
@@ -20,7 +20,7 @@ from shijhon.matching.albums import Album, same_keys, same_name
 from shijhon.matching.normalize import fold
 from shijhon.music_imports import catalog_audio as audio
 from shijhon.music_imports.intake import Intake, _facts
-from shijhon.music_imports.model import ImportError, NativeFile
+from shijhon.music_imports.model import AddingPaused, ImportError, NativeFile
 from shijhon.music_imports.overlap import (
     CATALOG_SONG,
     LINKS,
@@ -114,12 +114,21 @@ class Publishing(Intake):
             raise ImportError("stopped", "This import is no longer approved for publication.")
         return job
 
-    async def _place(self, job: dict[str, Any], item: dict[str, Any]) -> None:
-        """Durably place one approved original; scanning and credit are batch work."""
+    async def _place(
+        self,
+        job: dict[str, Any],
+        item: dict[str, Any],
+        gate: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """Durably place one approved original; scanning and credit are batch work.
+        ``gate``: awaited after the staged file is verified, before anything is placed
+        (raises ``AddingPaused``)."""
         owner, job_id = job["owner_id"], job["id"]
         await self._publishing(owner, job_id, revision=job["approved_revision"])
         if item["state"] == "eligible":
             await self._verify(item)
+            if gate is not None:
+                await gate()
             await self._publishing(owner, job_id, revision=job["approved_revision"])
             # Durable intent commits before the directory entry becomes visible.
             await self.store.execute(
@@ -144,6 +153,8 @@ class Publishing(Intake):
                 final = self.storage.file(item["final_name"], final=True)
             except FileNotFoundError:
                 await self._verify(item)
+                if gate is not None:
+                    await gate()
                 await self._publishing(owner, job_id, revision=job["approved_revision"])
                 self.storage.place(item["staging_name"], item["final_name"])
             else:
@@ -750,8 +761,21 @@ class Publishing(Intake):
 
             await still()
             await self.lists.at_publish_batch(job, batch, still)
+        # The album grouping is asked once, under the job's lock and the fence, right
+        # before the batch's first placement (after its file is verified): once placing
+        # began - here, or in an earlier tick a stop cut short - the whole batch is placed,
+        # scanned and recorded, so that a pause never leaves it half done; the next batch
+        # sees the pause.
+        begun = any(item["state"] in ("placing", "placed") for item in batch)
+
+        async def gate() -> None:
+            nonlocal begun
+            if not begun and await self.adding_paused():
+                raise AddingPaused
+            begun = True
+
         for item in batch:
-            await self._place(job, item)
+            await self._place(job, item, gate)
         owner, job_id, revision = job["owner_id"], job["id"], job["approved_revision"]
         await self._publishing(owner, job_id, revision=revision)
         await self.scan([self.storage.folder])

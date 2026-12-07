@@ -24,7 +24,7 @@ from shijhon.music_imports.overlap import (
     classify,
 )
 from shijhon.quality import ANY, DEFAULT, Minimum
-from tests.unit.test_import_overlap import incoming, library
+from tests.unit.test_import_overlap import PREVIOUS, incoming, library
 
 RELEASE = "demo:900000001"
 
@@ -62,7 +62,7 @@ def decide(
     catalog: Catalog | None = None,
 ) -> dict[str, Decision]:
     async def run() -> dict[str, Decision]:
-        return await classify(files, list(songs), minimum=minimum, catalog=catalog)
+        return await classify(files, list(songs), minimum=minimum, catalog=catalog, rule=PREVIOUS)
 
     return anyio.run(run)
 

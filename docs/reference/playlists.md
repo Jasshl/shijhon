@@ -80,7 +80,7 @@ refresh: without it, no playlist is listed or read and the result shows no refer
 the permission is removed while a playlist found by name is in use, that generation
 stops. Your own requests from the dashboard always look up names.
 
-## Facts and Last.fm tags
+## Facts and tags
 
 The AI is told that facts are approximate hints, that many songs have none and that its
 own knowledge of the music comes first; percentiles compare songs within this library.
@@ -88,10 +88,16 @@ A missing fact never excludes a song. An unavailable or slow source means fewer 
 for that run and never fails the playlist; the result records how many selected songs
 had sound facts and tags, and which sources were unavailable.
 
-Last.fm tags come from `track.getTopTags`, or `artist.getTopTags` when Last.fm has no
-tags for the song. Shijhon sends the artist, title and your API key, not your Last.fm
-username or listening history. Tags are kept for 30 days and shared by all accounts.
-A generation makes at most 120 Last.fm requests, four at a time with short timeouts;
+Tags come from the source chosen on the **Playlists** page. MusicBrainz's, the default,
+are read through ListenBrainz: Shijhon looks up the songs' MusicBrainz recordings by
+artist and title, in batches of 50 songs, and reads the recordings' community tags, or the
+artist's when a recording has none. Last.fm's come from `track.getTopTags`, or
+`artist.getTopTags` when Last.fm has no tags for the song, and Shijhon sends the artist,
+title and your API key, not your Last.fm username or listening history. Tags are kept for
+30 days for each source and shared by all accounts. Kept tags stay in use past those days
+while they cannot be fetched again, because Last.fm refuses the key or the source does
+not answer, and a song MusicBrainz has no tags for keeps the Last.fm tags it had. A
+generation makes at most 120 Last.fm requests, four at a time with short timeouts;
 failed requests are not remembered. The tools of [connected agents](../agent-access.md)
 look tags up the same way for the songs they are asked about, with at most 40 requests
 and about five seconds a call.
@@ -115,6 +121,20 @@ left out.
 
 ## Discovery mixes
 
+### Sources of listening history and similar songs
+
+Each account chooses its sources on the **Playlists** page. Navidrome's plays, the default
+listening history, are read as your account each time they are needed and are not saved.
+Navidrome keeps a song's play count and its last play, so the history holds the songs last
+played within `history_days`, each with all its plays. The read covers at most the 300
+most recently played albums and eight seconds, and a mix's details and the agents' answer
+say when it stopped short. ListenBrainz listens are read from
+the public profile of the username you enter, without a token, and imported like Last.fm's.
+An account that used a Last.fm key before these choices existed keeps Last.fm for each of
+them. Last.fm answers only keys whose account has Last.fm Pro. A key it refuses is
+remembered for a day, the **Playlists** page says so, and similar songs come from
+ListenBrainz meanwhile, or from Navidrome's own while ListenBrainz is off.
+
 ### The Last.fm connection
 
 Playlists use the reusable authorization Navidrome gives at your latest sign-in to the
@@ -134,10 +154,9 @@ service account and are discarded, never shown or logged. Each save reads the ke
 so a key changed in Navidrome is picked up. When it cannot be read, a new username or a
 switch to Navidrome's key is refused and the previous settings stay; other saves keep the
 key saved from Navidrome earlier. A key never moves from one source to the other: a switch
-to a manual key keeps only a key entered with it, and with a username it requires one. A
-blank username turns listening history off and keeps the source's key, which radio from
-catalog items uses. To remove the key too, leave the username blank and switch to a manual
-key without entering one.
+to a manual key keeps only a key entered with it, and Last.fm chosen for any source
+requires one. Last.fm's listening history also needs a username. To remove the key,
+choose other sources and switch to a manual key without entering one.
 
 For a [radio or an artist's similar
 artists](../how-it-works.md#radio-and-similar-artists), Shijhon sends Last.fm an artist's
@@ -164,11 +183,13 @@ and publishes a new selection, or creates a preview; refreshes wait for that pub
 
 Later history imports overlap seven days to pick up delayed scrobbles. Your library's
 contents and placeholder files do not count as listening history. Candidates are the
-songs Last.fm and ListenBrainz list as similar to the twelve songs you played most,
-recently weighing more. A song both list scores for both and comes first. Shijhon sends
-ListenBrainz the artists and titles of those twelve songs, without your name or account.
-ListenBrainz is asked beside Last.fm and waited for at most ten seconds after Last.fm's
-last answer, and when it fails the mix is made from Last.fm's songs. Shijhon checks
+songs your source of similar songs lists as similar to the twelve songs you played most,
+recently weighing more. Shijhon sends ListenBrainz the artists and titles of those twelve
+songs, without your name or account. With Last.fm, ListenBrainz is asked beside it and
+waited for at most ten seconds after Last.fm's last answer, a song both list scores for
+both and comes first, and when ListenBrainz fails the mix is made from Last.fm's songs.
+With ListenBrainz, Navidrome's own similar songs stand in for the seeds ListenBrainz knows
+none for. Navidrome's own, chosen alone, gives only songs in your library. Shijhon checks
 recording titles, versions, artists and available duration, album and recording
 identifiers. Ambiguous matches are skipped.
 
@@ -287,13 +308,15 @@ run_seconds = 900
 ai_seconds = 180
 ```
 
-The history page limit bounds one complete import (200 listens per page).
+The history page limit bounds one complete import (200 Last.fm or 400 ListenBrainz
+listens per page).
 Increase it for very busy histories. An incomplete import never advances its saved
 cursor. Increase the run deadline if the selected catalog is slow; requests and model
 calls also have individual deadlines.
 
-See the [Last.fm history API](https://www.last.fm/api/show/user.getRecentTracks) for its
-contract.
+See the [Last.fm history API](https://www.last.fm/api/show/user.getRecentTracks) and
+[ListenBrainz's listens API](https://listenbrainz.readthedocs.io/en/latest/users/api/core.html)
+for their contracts.
 
 ## Privacy and storage
 

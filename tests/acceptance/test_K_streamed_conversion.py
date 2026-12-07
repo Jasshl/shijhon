@@ -270,7 +270,7 @@ def test_a_range_and_the_length_estimate_are_answered_as_navidrome_does(
     )  # fmt: skip
     assert named.status_code == 200 and named.content == whole.content
     estimate = {**params, "estimateContentLength": "true"}
-    # (Navidrome's own answer ends short of its estimate: only its headers are read.)
+    # (Only the headers are compared: both bodies are read no further.)
     fresh = world.nd.client().request("stream", {"id": song, **estimate}, stream=True)
     ours = world.client().request("stream", {"id": song, **estimate}, stream=True)
     try:

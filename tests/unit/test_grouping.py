@@ -1,4 +1,4 @@
-"""Navidrome 0.64.2's album artist, as its album ID uses it (``matching/grouping.py``).
+"""Navidrome 0.65.0's album artist, as its album ID uses it (``matching/grouping.py``).
 
 Measured with the pinned release: an artist tag "A, B" alone gives the album artist "A, B";
 with an artists list [A, B] and no album artist tag, "A" (another album); with the album
@@ -14,7 +14,20 @@ from __future__ import annotations
 
 import pytest
 
-from shijhon.matching.grouping import album_artist, album_key, first_artist
+from shijhon.matching.grouping import (
+    DEFAULT_RULE,
+    PREVIOUS_RULE,
+    AlbumRule,
+    album_artist,
+    first_artist,
+)
+
+PREVIOUS = AlbumRule.parse(PREVIOUS_RULE)
+DEFAULT = AlbumRule.parse(DEFAULT_RULE)
+
+
+def album_key(tags: dict[str, list[str]], artist: str = "") -> tuple[str, ...]:
+    return DEFAULT.key(tags, artist)
 
 
 @pytest.mark.parametrize(
@@ -78,4 +91,43 @@ def test_album_artists_lists_are_joined_as_navidrome_shows_them() -> None:
     # The singular tag wins: an album artists list beside it leaves the album as it is.
     assert album_artist({"albumartist": ["Ash, Bell"], "albumartists": ["Ash", "Bell"]}) == (
         "Ash, Bell"
+    )
+
+
+def test_the_rule_reads_as_navidrome_reads_it() -> None:
+    rule = AlbumRule.parse(" MusicBrainz_AlbumID | albumartistid , Album,albumversion ")
+    assert rule.spec == DEFAULT_RULE
+    assert not rule.by_folder and not rule.legacy
+    assert AlbumRule.parse("folder|album").by_folder
+    assert AlbumRule.parse("album_legacy").legacy
+
+
+def test_the_new_default_leaves_the_release_date_out() -> None:
+    tags = {"album": ["Quiet Engines"], "albumartist": ["Tide Paper"]}
+    old = {**tags, "releasedate": ["2001"]}
+    new = {**tags, "releasedate": ["2015"]}
+    assert DEFAULT.key(old) == DEFAULT.key(new)
+    assert PREVIOUS.key(old) != PREVIOUS.key(new)
+    # Under either, the version and the MusicBrainz album ID tell albums apart.
+    for rule in (DEFAULT, PREVIOUS):
+        assert rule.key(old) != rule.key({**old, "albumversion": ["Clean"]})
+        mbid = {**old, "musicbrainz_albumid": ["0F0E0D0C-0000-4000-8000-000000000001"]}
+        assert rule.key(mbid) == ("mbid", "0f0e0d0c-0000-4000-8000-000000000001")
+        assert rule.key(mbid) != rule.key(old)
+
+
+def test_keys_under_0_64s_rule_are_as_recorded_before() -> None:
+    """Imports reviewed before keep comparable keys (``target_key``)."""
+    tags = {"album": ["Night \u2018Letters\u2019"], "albumartist": ["Ash"], "releasedate": ["2001"]}
+    assert PREVIOUS.key(tags) == ("tags", "ash", "night 'letters'", "", "2001")
+
+
+def test_a_field_with_no_value_gives_way_to_the_next() -> None:
+    rule = AlbumRule.parse("catalognumber|album,releasedate")
+    assert rule.key({"album": ["A"], "catalognumber": ["X-1"]}) == ("tags", "X-1")
+    assert rule.key({"album": ["A"], "releasedate": ["2001"]}) == ("tags", "a", "2001")
+    assert AlbumRule.parse("folder,album").key({"album": ["A"]}, folder="x/y") == (
+        "tags",
+        "x/y",
+        "a",
     )
