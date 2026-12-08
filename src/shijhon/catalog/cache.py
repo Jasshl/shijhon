@@ -28,9 +28,12 @@ from shijhon.catalog.artwork import ArtworkIndex, raster_type
 from shijhon.catalog.base import (
     Catalog,
     CatalogError,
+    Kinds,
     PartialReleases,
+    SearchResults,
     addresses_for_clients,
     client_artwork_template,
+    only,
 )
 from shijhon.catalog.model import (
     CatalogArtist,
@@ -68,6 +71,19 @@ def _noting[T](
     return noted
 
 
+def _with_cache[T](
+    call: Callable[..., Coroutine[Any, Any, T]], cached: Callable[[], Any]
+) -> Callable[..., Coroutine[Any, Any, T]]:
+    """``call``, cleared and invalidated as the cached call ``cached()`` names."""
+
+    async def calling(*args: Any, **kwargs: Any) -> T:
+        return await call(*args, **kwargs)
+
+    calling.cache_clear = lambda: cached().cache_clear()  # type: ignore[attr-defined]
+    calling.cache_invalidate = lambda *a: cached().cache_invalidate(*a)  # type: ignore[attr-defined]
+    return calling
+
+
 class CachedCatalog:
     """``index``: the artwork of every answer is noted there."""
 
@@ -103,7 +119,8 @@ class CachedCatalog:
             index.releases([release])
             self._keep(release.tracks)
 
-        self.search = _noting(_one(alru_cache(maxsize=maxsize, ttl=ttl)(inner.search)), searched)
+        # (A search for some kinds of items only is kept apart from a whole one.)
+        self._search = _noting(_one(alru_cache(maxsize=maxsize, ttl=ttl)(inner.search)), searched)
         self.album = _noting(_one(alru_cache(maxsize=maxsize, ttl=ttl)(inner.album)), released)
         self._song = _noting(
             _one(alru_cache(maxsize=maxsize, ttl=ttl)(inner.song)), lambda t: index.tracks([t])
@@ -125,7 +142,7 @@ class CachedCatalog:
         guard = getattr(inner, "validate_identity", None)
         if guard is not None:
             for name in (
-                "search",
+                "_search",
                 "album",
                 "_song",
                 "songs_by_isrc",
@@ -136,6 +153,7 @@ class CachedCatalog:
                 "artwork",
             ):
                 setattr(self, name, self._guarded(getattr(self, name), guard))
+        self.search = _with_cache(self._kinds_search, lambda: self._search)
 
     @staticmethod
     def _guarded(call: Any, guard: Any) -> Any:
@@ -153,6 +171,21 @@ class CachedCatalog:
     @property
     def client_artwork(self) -> bool:
         return addresses_for_clients(self.inner)
+
+    @property
+    def searches_kinds(self) -> bool:
+        """Whether a search for some kinds of items asks the catalog for those alone."""
+        return bool(getattr(self.inner, "searches_kinds", False))
+
+    async def _kinds_search(
+        self, term: str, limit: int = 20, kinds: Kinds | None = None
+    ) -> SearchResults:
+        """The catalog's answer, kept for a while; ``kinds``: only those lists (asked for
+        alone of a catalog that can be, ``base.search``)."""
+        if kinds is not None and self.searches_kinds:
+            found: SearchResults = await self._search(term, limit, kinds=kinds)
+            return found
+        return only(await self._search(term, limit), kinds)
 
     async def client_artwork_template(self, template: str | None) -> str | None:
         return await client_artwork_template(self.inner, template)

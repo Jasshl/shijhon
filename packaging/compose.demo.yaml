@@ -69,7 +69,7 @@ services:
     <<: *hardening
     # The image of this release. SHIJHON_DEMO_IMAGE names another one, such as an image
     # built from a development checkout (docker build -t shijhon:dev .).
-    image: ${SHIJHON_DEMO_IMAGE:-ghcr.io/jasshl/shijhon:0.12.0}
+    image: ${SHIJHON_DEMO_IMAGE:-ghcr.io/jasshl/shijhon:0.12.1}
     user: "10001:10001"
     read_only: true
     tmpfs: [/tmp]

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.12.1
+
+- Radio and similar artists answer again when Last.fm refuses an account's key, from
+  the first request on, and also for a song whose artists share one joined name. An empty
+  answer is no longer kept for a day.
+- When an add-on answers that it is busy, Shijhon asks again after the wait it names
+  instead of treating the catalog as down, so radio and searches keep their catalog songs.
+  A radio that needs many catalog songs keeps what it found when the add-on stays busy,
+  slow or rate limited, a saved radio answers at once, and a radio for a library song no
+  longer waits up to a minute for Navidrome's own answer.
+- Radio and imports ask the catalog for fewer things, so a catalog with a request limit is
+  reached less often, and when it is, agents and the dashboard say the catalog is limiting
+  requests instead of that it did not answer.
+
 ## 0.12.0
 
 - Shijhon now works with Navidrome 0.65.0, and only with it. The Compose file starts

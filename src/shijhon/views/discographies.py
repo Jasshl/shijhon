@@ -64,6 +64,11 @@ def _named(item: Any) -> Named:
 # right after its catalog scope ("<scope>:radio:..."): those are refreshed after their own
 # age.
 RADIO_KIND = "radio"
+# A list saved with lookups left out (the catalog busy, failing or rate limited) is made
+# again once it is this old, not on its next request: making a radio's list again costs
+# about 50 catalog searches, and a catalog that just turned lookups away is asked again
+# soon enough. (Radio makes nothing while it rests after a failure either.)
+STALE_REMAKE_SECONDS = 1800.0
 
 
 class Discographies:
@@ -82,10 +87,15 @@ class Discographies:
         self.clock = clock
 
     def _max_age(self, key: str) -> float:
-        parts = key.split(":", 2)  # (a scope holds no colon: "<key>.<region>")
-        if len(parts) > 2 and parts[1] == RADIO_KIND and self.radio_max_age is not None:
+        if self._radio(key) and self.radio_max_age is not None:
             return self.radio_max_age
         return self.max_age
+
+    @staticmethod
+    def _radio(key: str) -> bool:
+        """Whether ``key`` is a radio's or an artist's similar artists' list."""
+        parts = key.split(":", 2)  # (a scope holds no colon: "<key>.<region>")
+        return len(parts) > 2 and parts[1] == RADIO_KIND
 
     async def get(self, key: str) -> Saved | None:
         found = await self._read(key, release_from_data, "release")
@@ -123,6 +133,8 @@ class Discographies:
                 log.info("a saved %s unreadable: %s", what, type(exc).__name__)
         if data and not items:
             return None  # nothing readable: as if not saved
+        if not data and self._radio(key):
+            return None  # a radio or similar artists of nothing: made again when asked
         # One that lost items is refreshed (in the background) like an old one.
         age = self.clock() - float(row["fetched_at"])
         fresh = len(items) == len(data) and age < self._max_age(key)
@@ -148,13 +160,27 @@ class Discographies:
     async def save(self, key: str, releases: tuple[CatalogRelease, ...]) -> None:
         await self._write(key, [release_data(r) for r in releases])
 
-    async def save_songs(self, key: str, songs: tuple[CatalogTrack, ...]) -> None:
-        await self._write(key, [track_data(t) for t in songs])
+    async def save_songs(
+        self, key: str, songs: tuple[CatalogTrack, ...], *, stale: bool = False
+    ) -> None:
+        """A list of songs. A radio of none is never saved: nothing known now may be known
+        on the next request (what was saved before stays, refreshed as an old list).
+        ``stale``: saved as incomplete (shown, and made again on a request once it is
+        ``STALE_REMAKE_SECONDS`` old)."""
+        if not songs and self._radio(key):
+            return
+        await self._write(key, [track_data(t) for t in songs], stale=stale)
 
-    async def save_artists(self, key: str, artists: tuple[Named, ...]) -> None:
+    async def save_artists(
+        self, key: str, artists: tuple[Named, ...], *, stale: bool = False
+    ) -> None:
+        """A list of artists; similar artists of none never saved, as a radio of none."""
+        if not artists and self._radio(key):
+            return
         await self._write(
             key,
             [{"name": name, "artist": artist_data(a) if a else None} for name, a in artists],
+            stale=stale,
         )
 
     async def forget(self, key: str) -> None:
@@ -168,11 +194,16 @@ class Discographies:
             [part, ending, ending],
         )
 
-    async def _write(self, key: str, items: list[dict[str, Any]] | str) -> None:
+    async def _write(
+        self, key: str, items: list[dict[str, Any]] | str, *, stale: bool = False
+    ) -> None:
         data = json.dumps(items)
+        at = self.clock()
+        if stale:  # (past its age once it is STALE_REMAKE_SECONDS old)
+            at -= max(0.0, self._max_age(key) - STALE_REMAKE_SECONDS)
         await self.store.execute(
             "INSERT INTO discographies (key, releases, fetched_at) VALUES (?, ?, ?)"
             " ON CONFLICT (key) DO UPDATE SET releases = excluded.releases,"
             " fetched_at = excluded.fetched_at",
-            [key, data, self.clock()],
+            [key, data, at],
         )

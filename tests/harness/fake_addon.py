@@ -344,9 +344,51 @@ class FakeAddon:
                 return JSONResponse({"tracks": self.search_tracks, "albums": [], "artists": []})
             if held is None:
                 return JSONResponse({"error": "not found"}, status_code=404)
+            wanted: frozenset[str] | None = None
+            if endpoint == "search":
+                held.terms.append(term.lower())
+                read = held.asked_kinds(request.query_params.get("kinds"))
+                if isinstance(read, int):
+                    return JSONResponse({"error": "invalid_kinds"}, status_code=read)
+                wanted = read
+            # Busy beyond its limit of requests at once, as an add-on whose worker is full
+            # (or, for the test, for some searches).
+            stuck = next(
+                (t for t, n in held.busy_terms.items() if n > 0 and t in term.lower()), None
+            )
+            if stuck is not None:
+                held.busy_terms[stuck] -= 1
+            if stuck is not None or (held.at_once is not None and held.active >= held.at_once):
+                held.busy_answers += 1
+                return JSONResponse(
+                    {"error": held.busy_error},
+                    status_code=503,
+                    headers={"Retry-After": held.busy_retry_after},
+                )
+            held.active += 1
+            held.most_active = max(held.most_active, held.active)
+            try:
+                return await catalog_answer(request, endpoint, ident, term, held, wanted)
+            finally:
+                held.active -= 1
+
+        async def catalog_answer(
+            request: Request,
+            endpoint: str,
+            ident: str,
+            term: str,
+            held: Any,
+            wanted: frozenset[str] | None = None,
+        ) -> Response:
             if endpoint in held.delay:
                 await asyncio.sleep(held.delay[endpoint])
+            searched = term.lower() if endpoint == "search" else None
+            late = [s for t, s in held.term_delay.items() if searched and t in searched]
+            if late:
+                await asyncio.sleep(max(late))
             status = held.status.get(endpoint)
+            if status is None and searched:
+                status = next((c for t, c in held.term_status.items() if t in searched), None)
             if status == 429:
                 return self._limited()
             if status is not None:
@@ -361,7 +403,7 @@ class FakeAddon:
             if path in held.answers:
                 return JSONResponse(held.answers[path])
             if endpoint == "search":
-                return JSONResponse(held.search(term))
+                return JSONResponse(held.search(term, wanted))
             if endpoint == "catalog":
                 handler = getattr(held, "catalog_request", None)
                 answer = handler(path, request.query_params.get("cursor", "")) if handler else None

@@ -51,6 +51,7 @@ from shijhon.playlists.facts import Facts, tag_key
 from shijhon.playlists.import_formats import MAX_ROWS
 from shijhon.playlists.listenbrainz import ListeningUnavailable
 from shijhon.playlists.model import (
+    CatalogRateLimited,
     Connection,
     Model,
     PlaylistError,
@@ -210,6 +211,8 @@ class Tools:
                     data["error"]["setup_url"] = self.oauth.base + "/shijhon/downloads"
                 if exc.feature == "sound_analysis":
                     data["error"]["setup_url"] = self.sound_url
+            if isinstance(exc, CatalogRateLimited):
+                data["error"]["code"] = "rate_limited"
             if isinstance(exc, AdministratorRequired):
                 # No permission is missing: connecting again would not help.
                 data["error"]["code"] = "administrator_required"

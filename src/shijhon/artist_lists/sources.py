@@ -73,8 +73,9 @@ import anyio
 
 from shijhon.artist_lists.names import listed_in_any_order as listed
 from shijhon.artist_lists.names import one_of
-from shijhon.catalog.base import Catalog, CatalogError
+from shijhon.catalog.base import ALBUMS, TRACKS, Catalog, CatalogError
 from shijhon.catalog.base import scope as catalog_scope
+from shijhon.catalog.base import search as search_only
 from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack, release_from_data
 from shijhon.delivery.addon import Found, Wanted, mismatches
 from shijhon.matching.normalize import close_duration, core_title, credit_names, fold, recording_key
@@ -471,7 +472,7 @@ class Sources:
         async def ask(catalog: Catalog) -> list[tuple[str, ...]]:
             found: list[tuple[str, ...]] = []
             try:
-                results = await catalog.search(term, limit=10)
+                results = await search_only(catalog, term, 10, TRACKS)
                 same = [t for t in results.songs if not mismatches(_found(t), wanted)]
                 for track in same[:CANDIDATES]:
                     names = _named(track.artists)
@@ -675,7 +676,7 @@ class Sources:
                 failed = True  # (skipped for the pass after failing: asked again later)
                 continue
             try:
-                results = await asked.catalog.search(term, limit=10)
+                results = await search_only(asked.catalog, term, 10, ALBUMS)
             except CatalogError as exc:
                 skips.failed(asked.name, exc.reason, addon=False)
                 failed = True

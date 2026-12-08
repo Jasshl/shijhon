@@ -7,7 +7,8 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from shijhon.catalog.base import Catalog, CatalogError
+from shijhon.catalog.base import TRACKS, Catalog, CatalogError
+from shijhon.catalog.base import search as search_only
 from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack
 from shijhon.matching.normalize import (
     artist_names,
@@ -370,8 +371,8 @@ class Resolver:
         seen = await self._owned(connection, wanted) if library else []
         if self.catalog is not None:
             try:
-                results = await self.catalog.search(
-                    f"{wanted['artist']} {wanted['title']}", limit=50
+                results = await search_only(
+                    self.catalog, f"{wanted['artist']} {wanted['title']}", 50, TRACKS
                 )
             except CatalogError as exc:
                 unanswered = unanswered or exc.kind != "not_found"
@@ -414,7 +415,9 @@ class Resolver:
         unavailable or rate limited raises its ``CatalogError`` (it did not answer).
         ``failures``: see ``resolve``."""
         try:
-            results = await catalog.search(f"{wanted['artist']} {wanted['title']}", limit=50)
+            results = await search_only(
+                catalog, f"{wanted['artist']} {wanted['title']}", 50, TRACKS
+            )
         except CatalogError as exc:
             if by_release and exc.kind in UNANSWERED:
                 raise

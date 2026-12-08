@@ -9,7 +9,8 @@ from collections.abc import Awaitable, Callable
 
 from aiolimiter import AsyncLimiter
 
-from shijhon.catalog.base import Catalog, SearchResults
+from shijhon.catalog.base import Catalog, Kinds, SearchResults
+from shijhon.catalog.base import search as search_kinds
 from shijhon.catalog.model import (
     CatalogArtist,
     CatalogRef,
@@ -44,8 +45,12 @@ class PacedCatalog:
         """Another request to the same catalog, in this pace (``PacedReleases``)."""
         return await self._paced(ask)
 
-    async def search(self, term: str, limit: int = 20) -> SearchResults:
-        return await self._paced(lambda: self.inner.search(term, limit))
+    searches_kinds = True  # (asked of the wrapped catalog as it can be: ``base.search``)
+
+    async def search(self, term: str, limit: int = 20, kinds: Kinds | None = None) -> SearchResults:
+        if kinds is None:
+            return await self._paced(lambda: self.inner.search(term, limit))
+        return await self._paced(lambda: search_kinds(self.inner, term, limit, kinds))
 
     async def album(self, album_id: str) -> CatalogRelease:
         return await self._paced(lambda: self.inner.album(album_id))

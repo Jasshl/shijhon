@@ -20,12 +20,30 @@ from shijhon.catalog.model import (
 
 
 class CatalogError(Exception):
-    """kind: not_found | unauthorized | rate_limited | unavailable | invalid"""
+    """kind: not_found | unauthorized | rate_limited | unavailable | invalid. ``busy``: an
+    "unavailable" that only said it is busy now (an add-on's "not ready yet" that names a
+    short time or says it is busy, still busy when the request's time ran out): no outage,
+    so no reason to rest. ``transient``: an "unavailable" of this one request - no answer
+    within the catalog's time, or the add-on's own error (an HTTP 5xx, a lost connection) -
+    that the next request may not get: an outage only when nothing else answers either.
+    ``retry_after``: the seconds the catalog said to wait (a rate limit's, or a "not ready
+    yet" longer than busy; None: none named)."""
 
-    def __init__(self, kind: str, reason: str) -> None:
+    def __init__(
+        self,
+        kind: str,
+        reason: str,
+        *,
+        busy: bool = False,
+        transient: bool = False,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(f"{kind}: {reason}")
         self.kind = kind
         self.reason = reason
+        self.busy = busy
+        self.transient = transient
+        self.retry_after = retry_after
 
 
 class UnrecognizedArtwork(CatalogError):
@@ -40,6 +58,35 @@ class SearchResults:
     artists: tuple[CatalogArtist, ...] = ()
     albums: tuple[CatalogRelease, ...] = ()  # without tracks
     songs: tuple[CatalogTrack, ...] = ()
+
+
+# What a search may be asked for (``search``'s ``kinds``): its songs, albums, artists.
+Kinds = frozenset[str]
+TRACKS: Kinds = frozenset({"track"})
+ALBUMS: Kinds = frozenset({"album"})
+ARTISTS: Kinds = frozenset({"artist"})
+ALBUMS_AND_ARTISTS: Kinds = ALBUMS | ARTISTS
+
+
+def only(results: SearchResults, kinds: Kinds | None) -> SearchResults:
+    """``results`` with only the lists of ``kinds`` (None: all of them)."""
+    if kinds is None:
+        return results
+    return SearchResults(
+        results.artists if "artist" in kinds else (),
+        results.albums if "album" in kinds else (),
+        results.songs if "track" in kinds else (),
+    )
+
+
+async def search(catalog: Catalog, term: str, limit: int, kinds: Kinds) -> SearchResults:
+    """A search of ``catalog`` for only some kinds of items: asked for those alone of a
+    catalog that can be (``searches_kinds``: an add-on's, whose searches then cost fewer
+    requests), else its whole answer with only those lists kept."""
+    if getattr(catalog, "searches_kinds", False):
+        found: SearchResults = await catalog.search(term, limit, kinds=kinds)  # type: ignore[call-arg]
+        return only(found, kinds)
+    return only(await catalog.search(term, limit), kinds)
 
 
 class PartialReleases(tuple[CatalogRelease, ...]):

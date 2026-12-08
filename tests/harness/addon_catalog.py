@@ -14,7 +14,9 @@ answer with. Every artist, title, ID and ISRC is made up.
 
 ``prefix`` goes before every ID ("lib:" makes IDs that need translating). A test can
 replace any answer (``answers``: path -> the JSON to send), delay or fail a request
-(``delay``, ``status``: by its endpoint), or change the songs and albums themselves.
+(``delay``, ``status``: by its endpoint), make the add-on busy beyond a number of requests
+at once (``at_once``) or for some searches (``busy_terms``), fail or delay some searches
+(``term_status``, ``term_delay``), or change the songs and albums themselves.
 """
 
 from __future__ import annotations
@@ -151,8 +153,37 @@ class FakeCatalog:
         self.answers: dict[str, Any] = {}  # "search", "album/<id>", "artist/<id>" -> JSON
         self.delay: dict[str, float] = {}  # "search" | "album" | "artist" -> seconds
         self.status: dict[str, int] = {}  # ... -> the HTTP status to answer with
+        # Requests answered at once at most (None: any number): the others get HTTP 503
+        # with ``busy_error`` and ``Retry-After: busy_retry_after``, as an add-on answers
+        # when its worker is full. Counted: those turned away, and the
+        # most answered at once.
+        self.at_once: int | None = None
+        # Searches whose term holds one of these (lower case) answered busy that many more
+        # times, whatever else runs: an add-on that stays busy past a request's time.
+        self.busy_terms: dict[str, int] = {}
+        # ... and searches whose term holds one of these answered with that HTTP status, or
+        # that many seconds late: one lookup failing while the others are answered.
+        self.term_status: dict[str, int] = {}
+        self.term_delay: dict[str, float] = {}
+        self.terms: list[str] = []  # every search's term, in lower case, as it came
+        # ... and its ``kinds`` as it came (None: none named), and the kinds of items the
+        # searches searched (each a request of its own at a real add-on's provider).
+        self.kinds: list[str | None] = []
+        self.filters: dict[str, int] = {"track": 0, "album": 0, "artist": 0}
+        # True: a search naming ``kinds`` is answered HTTP 400, as an add-on that takes no
+        # such parameter may answer; False: it is ignored (every list answered).
+        self.refuses_kinds: bool | None = None
+        self.busy_error = "worker_busy"
+        self.busy_retry_after = "1"
+        self.active = 0
+        self.busy_answers = 0
+        self.most_active = 0
         self.limit = 20  # items of each kind in a search answer
         self.images = IMAGES  # where its covers are (an image host; a test may move them)
+
+    def searched(self, term: str) -> int:
+        """How many searches named this (lower case) since the test began."""
+        return sum(1 for asked in self.terms if term in asked)
 
     # --- the items as the add-on names them ---------------------------------------------
 
@@ -210,8 +241,9 @@ class FakeCatalog:
     def _songs(self) -> list[tuple[Song, Record]]:
         return [(song, record) for record in self.records for song in record.songs]
 
-    def search(self, term: str) -> dict[str, Any]:
-        """The items whose names hold every word of ``term``."""
+    def search(self, term: str, kinds: frozenset[str] | None = None) -> dict[str, Any]:
+        """The items whose names hold every word of ``term`` (``kinds``: only those lists,
+        as an add-on that takes the parameter answers)."""
         words = term.lower().split()
 
         def holds(*names: str) -> bool:
@@ -231,7 +263,26 @@ class FakeCatalog:
         }
         if self.shape == "rich":
             answer["playlists"] = [{"id": "pl1", "title": "Made up", "trackCount": 3}]
+        if kinds is not None:
+            lists = {"track": "tracks", "album": "albums", "artist": "artists"}
+            answer = {lists[kind]: answer[lists[kind]] for kind in kinds}
         return answer
+
+    def asked_kinds(self, raw: str | None) -> frozenset[str] | int | None:
+        """A search's ``kinds`` as this add-on reads it, counted (an HTTP status: refused)."""
+        self.kinds.append(raw)
+        if raw is None or self.refuses_kinds is False:
+            wanted = None
+        elif self.refuses_kinds:
+            return 400
+        else:
+            parts = raw.split(",")
+            if not parts or any(p not in self.filters for p in parts):
+                return 400
+            wanted = frozenset(parts)
+        for kind in wanted or self.filters:
+            self.filters[kind] += 1
+        return wanted
 
     def album(self, ident: str) -> dict[str, Any] | None:
         record = next((r for r in self.records if self.id(r.id) == ident), None)

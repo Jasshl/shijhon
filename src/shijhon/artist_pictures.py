@@ -67,7 +67,8 @@ from typing import Any
 import anyio
 
 from shijhon.catalog.artwork import raster_type
-from shijhon.catalog.base import Catalog, CatalogError
+from shijhon.catalog.base import ARTISTS, Catalog, CatalogError
+from shijhon.catalog.base import search as search_only
 from shijhon.catalog.model import CatalogArtist, CatalogRef, artwork_url, release_from_data
 from shijhon.delivery import pacing
 from shijhon.locks import Pause, fenced
@@ -567,7 +568,7 @@ class ArtistPictures:
                 return artist
         albums = {title_key(str(s.get("album") or "")) for s in songs} - {""}
         titles = {title_key(str(s.get("title") or "")) for s in songs} - {""}
-        results = await self.catalog.search(name, limit=10)
+        results = await search_only(self.catalog, name, 10, ARTISTS)
         qualified: dict[CatalogRef, CatalogArtist] = {}
         for candidate in (a for a in results.artists if same_name(a.name, name)):
             if candidate.ref in qualified:

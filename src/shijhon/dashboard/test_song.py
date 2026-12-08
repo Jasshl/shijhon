@@ -21,7 +21,8 @@ from typing import TYPE_CHECKING
 
 import anyio
 
-from shijhon.catalog.base import CatalogError
+from shijhon.catalog.base import TRACKS, CatalogError
+from shijhon.catalog.base import search as search_only
 from shijhon.catalog.model import CatalogRef, CatalogTrack
 from shijhon.delivery.download_first import catalog_track
 from shijhon.delivery.plays import Track
@@ -118,7 +119,7 @@ async def play(services: Services, term: str, pick: str = "") -> Result:
     if not await services.sources.streaming():
         return Result(term, "no_addons")
     try:
-        found = await catalog.search(term, OTHERS + 1) if term else None
+        found = await search_only(catalog, term, OTHERS + 1, TRACKS) if term else None
         tracks = list(found.songs) if found is not None else []
         chosen: CatalogTrack | None = None
         if pick:

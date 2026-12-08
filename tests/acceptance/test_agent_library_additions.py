@@ -33,6 +33,7 @@ from tests.conftest import NavidromeFactory
 from tests.harness.agents import call_tool, connect_agent, consent_page
 from tests.harness.dashboard import Browser
 from tests.harness.delivery import DeliveryWorld, delivery_world
+from tests.harness.logs import collected
 from tests.harness.navidrome import ADMIN_PASSWORD, ADMIN_USER
 from tests.harness.replay import Replay
 
@@ -79,6 +80,8 @@ def world(
         return SONGS[ident]
 
     async def search(term: str, limit: int = 20) -> SearchResults:
+        if "Limited Now" in term:  # (a catalog that is limiting requests)
+            raise CatalogError("rate_limited", "HTTP 429", retry_after=60.0)
         return SearchResults(
             albums=tuple(
                 replace(r, tracks=(), track_count=2) for r in RELEASES.values() if r.title in term
@@ -379,6 +382,19 @@ def test_an_artist_stands_for_a_bounded_number_of_its_releases(world: World) -> 
     # artist's page shows them, and they are listed with the others.
     after = tool(world, token, "add_to_library", artist_id=ARTIST_ID, preview=True)
     assert {r["album_id"] for r in after["releases"]} == {album(n) for n in (31, 33, 30, 35)}
+
+
+def test_a_rate_limited_catalog_says_so(world: World) -> None:
+    """The catalog limiting requests: the agent is told so, with a code of its own, and
+    Shijhon's log names it."""
+    token = connect(world, LENA, "add", "Limited")
+    with collected("shijhon.agents") as lines:
+        answer = tool(world, token, "search_catalog", query="Limited Now")
+    assert answer["ok"] is False and answer["error"]["code"] == "rate_limited"
+    assert answer["error"]["message"] == (
+        "The catalog is limiting requests right now. Try again in a few minutes."
+    )
+    assert any("the catalog is rate limited" in line for line in lines)
 
 
 def test_adding_needs_its_own_permission(world: World) -> None:

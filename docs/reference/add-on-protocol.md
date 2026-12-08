@@ -68,9 +68,13 @@ limits. Of several tracks that match:
   out counts as a timeout; one whose first answer named more time than was left moves on
   at once and counts as none. Either way it is kept among the add-on's recent attempts
   as one without audio. At the add-on's other requests such an answer is not counted as
-  an error either and is not asked again. At the audio link's own address, a 503 is an
-  error, with or without `Retry-After`. A 503 without a valid `Retry-After` is an error,
-  unless it says the add-on needs sign-in (next).
+  an error either. A catalog request asks again after that time while its own time lasts
+  when the add-on is busy: the answer's JSON `error` ends in `busy` (`{"error":
+  "worker_busy"}`), or it names 5 seconds at most. A busy answer never makes radio or
+  searches pause, and a longer "not ready yet" fails the catalog request at once. At the
+  audio link's own address, a 503 is an error, with or without `Retry-After`. A 503
+  without a valid `Retry-After` is an error, unless it says the add-on needs sign-in
+  (next).
 - HTTP 503 with a JSON object whose `error` is `"needs_sign_in"` means the add-on can't
   answer until its operator signs in again (or verifies an account). It may add `"url"`,
   an `http` or `https` address of the add-on's own page where they do. For example:
@@ -276,6 +280,10 @@ an `id`, which identifies its catalog.
 - Catalog requests count against the API request limit, behind the song being played
   (an import's behind every app request). None are sent while the add-on is passed over
   or paused after a 429, and a 429 on one of them pauses lookups too.
+- When only some lists are needed, as for a radio's song lookups, a search names them in
+  `kinds` (`track`, `album` and `artist`, comma-separated), and the add-on may search those
+  alone. Lists not asked for are ignored, and an add-on that answers HTTP 400 to `kinds` is
+  searched without it until Shijhon restarts.
 - An import searches for `<artist> <title>` and opens the album of the track it matches;
   a track that names its album by title only has that album found by a search for the
   album's title and artist.
@@ -421,7 +429,8 @@ characters.
 Every request uses the add-on's settings, network policy and API request limit,
 behind the song being played. HTTP 404 is not found, 401/403 unauthorized, 429 pauses
 requests using `Retry-After`, and 5xx is unavailable (a 503 with `Retry-After` too, but
-it is not counted as an add-on error). Failures contain no addresses or credentials.
+it is not counted as an add-on error, and a busy one is asked again as described above).
+Failures contain no addresses or credentials.
 
 ## The availability extension
 

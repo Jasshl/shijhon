@@ -42,12 +42,18 @@ from mcp.server import MCPServer
 from mcp.types import CallToolResult, ToolAnnotations
 
 from shijhon.access import Principal
-from shijhon.catalog.base import Catalog, CatalogError, PartialReleases
+from shijhon.catalog.base import ALBUMS_AND_ARTISTS, Catalog, CatalogError, PartialReleases
+from shijhon.catalog.base import search as search_only
 from shijhon.catalog.editions import dedupe_editions
 from shijhon.catalog.model import CatalogRelease, ReleaseKind, Twins, release_from_data
 from shijhon.matching.normalize import fold
 from shijhon.placeholders.daily_cap import adding_for
-from shijhon.playlists.model import Connection, PlaylistError, UpstreamUnavailable
+from shijhon.playlists.model import (
+    CatalogRateLimited,
+    Connection,
+    PlaylistError,
+    UpstreamUnavailable,
+)
 from shijhon.playlists.requests import RequestError, SetupRequired
 from shijhon.views.commits import CommitError, Commits
 from shijhon.views.entries import album_name
@@ -176,6 +182,9 @@ class LibraryAdditions:
     @staticmethod
     def unavailable(exc: CatalogError) -> PlaylistError:
         """A catalog failure as a tool answers it (its reason stays in the log)."""
+        if exc.kind == "rate_limited":
+            log.info("agent catalog request failed: the catalog is rate limited")
+            return CatalogRateLimited()
         log.info("agent catalog request failed: %s", exc.kind)
         if exc.kind == "not_found":
             return RequestError("The catalog has no such item.", 404)
@@ -191,7 +200,7 @@ class LibraryAdditions:
                 f"Search with 1 to 200 characters and ask for 1 to {SEARCH_RESULTS} results."
             )
         try:
-            found = await catalog.search(term, limit)
+            found = await search_only(catalog, term, limit, ALBUMS_AND_ARTISTS)
         except CatalogError as exc:
             raise self.unavailable(exc) from None
         twins = self.additions.twins if self.additions is not None else Twins.EXPLICIT

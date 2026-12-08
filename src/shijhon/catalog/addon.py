@@ -16,7 +16,9 @@ add-ons without that extension.
 ``catalog`` - an add-on without both is refused, with the reason):
 
 - ``/search?q=`` - ``{"tracks": [...], "albums": [...], "artists": [...]}`` (anything else
-  in it, such as playlists, is not read);
+  in it, such as playlists, is not read); with ``kinds=track[,album][,artist]`` when only
+  some of them are wanted (a song's lookup, an artist's, an album's by title), and only
+  those lists are read;
 - ``/album/{id}`` - the album's fields and ``"tracks"``;
 - ``/artist/{id}`` - the artist's fields, ``"albums"`` and ``"topTracks"`` (or ``"tracks"``).
 
@@ -100,7 +102,11 @@ addresses to 1,000 characters; whatever else a broken answer holds makes it "inv
 
 **Failures** are catalog errors like any adapter's - the add-on not enabled, cooling down
 or left alone after "too many requests", slow, down, or without a catalog: views then
-answer from the library.
+answer from the library. A "not ready yet" (HTTP 503 with ``Retry-After``) that says the
+add-on is busy - its body's ``error`` ends in ``busy`` (``worker_busy``), or it names
+``BUSY_SECONDS`` at most - is asked again after that time while the request's time lasts;
+one still busy then is "unavailable" and ``busy`` (no outage: radio does not rest for it).
+A longer "not ready yet" fails at once, as before.
 """
 
 from __future__ import annotations
@@ -109,6 +115,7 @@ import asyncio
 import hashlib
 import ipaddress
 import logging
+import random
 import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -124,7 +131,16 @@ from async_lru import alru_cache
 from pydantic import BaseModel, Field, field_validator
 
 from shijhon.catalog.artwork import ArtworkIndex
-from shijhon.catalog.base import CatalogError, PartialReleases, SearchResults, UnrecognizedArtwork
+from shijhon.catalog.base import (
+    ALBUMS,
+    CatalogError,
+    Kinds,
+    PartialReleases,
+    SearchResults,
+    UnrecognizedArtwork,
+    only,
+)
+from shijhon.catalog.base import ARTISTS as ARTIST_ITEMS
 from shijhon.catalog.cache import CachedCatalog
 from shijhon.catalog.model import (
     ITEM_ID,
@@ -193,6 +209,14 @@ _DATE = re.compile(r"(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?")
 _KIND = re.compile(r"\s+-\s+(single|ep)\s*$", re.IGNORECASE)
 _ARTIST_ITEM = "i"  # an artist by the add-on's own ID
 _ARTIST_NAME = "n"  # ... by its name, as a credit gives it
+# A "not ready yet" naming this many seconds at most (or saying it is busy) is a busy add-on:
+# asked again after that time (half a second at least), while the request's time lasts.
+BUSY_SECONDS = 5.0
+MIN_BUSY_WAIT = 0.5
+# Each wait is up to this fraction longer, at random: requests turned away together do not
+# all come back at once.
+BUSY_SPREAD = 0.25
+BUSY = "busy (HTTP 503 with Retry-After)"
 
 
 # --- reading the add-on's answers -----------------------------------------------------------
@@ -625,17 +649,45 @@ def _reading[T](read: Callable[[], T]) -> T:
         raise CatalogError("invalid", f"unreadable answer ({type(exc).__name__})") from None
 
 
+def _busy(exc: AddonError) -> bool:
+    """Whether the add-on said "not ready yet" because it is busy now (``BUSY_SECONDS``)."""
+    if exc.kind != "preparing":
+        return False
+    if (exc.code or "").strip().lower().endswith("busy"):
+        return True
+    return exc.retry_after is not None and exc.retry_after <= BUSY_SECONDS
+
+
 def _failure(exc: AddonError) -> CatalogError:
     """An add-on's failure as a catalog's (its reasons name no address)."""
+    if _busy(exc):
+        return CatalogError("unavailable", BUSY, busy=True)
     if exc.kind in ("rate_limited", "cooling"):
-        return CatalogError("rate_limited", exc.reason)
+        return CatalogError("rate_limited", exc.reason, retry_after=exc.retry_after)
     if exc.kind == "expired" or (exc.kind == "unavailable" and "404" in exc.reason):
         return CatalogError("not_found", "not in the add-on's catalog")
     if exc.kind == "unavailable":  # a refusal (HTTP 401, 403)
         return CatalogError("unauthorized", exc.reason)
     if exc.kind in ("invalid", "broken"):
         return CatalogError("invalid", exc.reason)
-    return CatalogError("unavailable", exc.reason)  # no answer, no connection, not allowed
+    # An HTTP 5xx, a lost connection, an answer too slow: this request's failure. (Not a
+    # destination the network policy denies, nor an operator's sign-in.)
+    transient = exc.kind in ("failed", "timeout")
+    wait = exc.retry_after if exc.kind == "preparing" else None  # (a long "not ready yet")
+    return CatalogError("unavailable", exc.reason, transient=transient, retry_after=wait)
+
+
+async def _waited_out(exc: AddonError) -> bool:
+    """For an add-on that said it is busy (``_busy``): its ``Retry-After`` waited out, when
+    asking again then still fits in the time the request has (every enclosing deadline: the
+    catalog's timeout, a view's budget). False: not busy, or no time for another try."""
+    if not _busy(exc):
+        return False
+    wait = max(MIN_BUSY_WAIT, exc.retry_after or 0.0) * (1 + random.random() * BUSY_SPREAD)  # noqa: S311
+    if anyio.current_time() + wait >= anyio.current_effective_deadline():
+        return False
+    await anyio.sleep(wait)
+    return True
 
 
 def _signed_out(registry: SourceRegistry, source: Source, exc: AddonError) -> None:
@@ -700,6 +752,7 @@ class AddonCatalog:
     nothing (``pacing.urgent``)."""
 
     region = ""
+    searches_kinds = True  # (a search for some kinds of items asks for those alone)
 
     @property
     def client_artwork(self) -> bool:
@@ -748,6 +801,10 @@ class AddonCatalog:
         # request's: asked once, whoever asks and for which part.
         # (Each shared by its callers at the most urgent one's urgency: ``pacing.shared``.)
         self._found = pacing.shared(alru_cache(maxsize=ANSWERS, ttl=kept)(self._search))
+        self._kept = kept
+        # ... whole answers by their search, until when each is kept: one answers a search
+        # for some kinds of items too (``search``'s ``kinds``).
+        self._whole: OrderedDict[tuple[str, int], tuple[float, SearchResults]] = OrderedDict()
         self._page = pacing.shared(alru_cache(maxsize=ANSWERS, ttl=kept)(self._artist_page))
         self._release_page = pacing.shared(
             alru_cache(maxsize=ANSWERS, ttl=kept)(self._releases_page)
@@ -773,7 +830,7 @@ class AddonCatalog:
         limit."""
         assert self.registry is not None
         if source.pace is not None and source.pace.blocked > 0:
-            raise CatalogError("rate_limited", pacing.BLOCKED)
+            raise CatalogError("rate_limited", pacing.BLOCKED, retry_after=source.pace.blocked)
         if self.registry.passed_over_for_sign_in(source.id):
             raise CatalogError("unavailable", "not asked: the add-on needs sign-in")
         if self.registry.cooling(source.id):
@@ -796,18 +853,25 @@ class AddonCatalog:
         waits = pacing.Waits()
         try:
             with pacing.urgent(urgency), pacing.watched() as waits, anyio.fail_after(self.timeout):
-                manifest = await source.addon.manifest()
-                space = self._manifest_space(manifest)
-                if service is not None and service != service_tag(space.service):
-                    raise CatalogError("not_found", OTHER_SERVICE)
-                answer = await request(source.addon)
+                while True:
+                    try:
+                        manifest = await source.addon.manifest()
+                        space = self._manifest_space(manifest)
+                        if service is not None and service != service_tag(space.service):
+                            raise CatalogError("not_found", OTHER_SERVICE)
+                        answer = await request(source.addon)
+                        break
+                    except AddonError as exc:
+                        if not await _waited_out(exc):
+                            raise
+                    self._not_asked(source)  # (a rate limit or cooldown meanwhile)
             if not source.streams and self.registry is not None:
                 # (A catalog's add-on answered: signed in, if it needed that.)
                 self.registry.answered(source.id)
             return answer, space
         except TimeoutError:
             reason = waits.held() or "no answer in time"
-            raise CatalogError("unavailable", reason) from None
+            raise CatalogError("unavailable", reason, transient=True) from None
         except AddonError as exc:
             self._signed_out(source, exc)
             raise _failure(exc) from None
@@ -944,35 +1008,60 @@ class AddonCatalog:
 
     # --- the catalog interface ----------------------------------------------------------
 
-    async def search(self, term: str, limit: int = 20) -> SearchResults:
+    async def search(self, term: str, limit: int = 20, kinds: Kinds | None = None) -> SearchResults:
+        """``kinds``: only those lists, asked for alone (an add-on that searches every kind
+        anyway is answered the same)."""
         await self.validate_identity()
         if self._service is None:
             await self._current()
         limit = min(MAX_LISTED, max(1, limit))
-        found = await self._found(term, limit) if self._full else await self._found(term)
+        found = await self._lookup(term, limit if self._full else MAX_LISTED, kinds)
         return SearchResults(found.artists[:limit], found.albums[:limit], found.songs[:limit])
 
-    async def _search(self, term: str, limit: int = MAX_LISTED) -> SearchResults:
+    async def _lookup(self, term: str, limit: int, kinds: Kinds | None = None) -> SearchResults:
+        """The add-on's answer to a search (``limit`` sent only to an add-on with the
+        full-catalog extension): a whole answer still kept answers one for some kinds of
+        items too."""
+        if kinds is not None and kinds != frozenset(("track", "album", "artist")):
+            whole = self._whole.get((term, limit))
+            if whole is not None and whole[0] > anyio.current_time():
+                return only(whole[1], kinds)
+            return only(await self._found(term, limit, kinds), kinds)
+        return await self._found(term, limit, None)
+
+    async def _search(self, term: str, limit: int, kinds: Kinds | None) -> SearchResults:
         async def request(addon: Addon) -> Any:
-            if (await addon.manifest()).full_catalog is not None:
-                return await addon.search(term, limit)
-            return await addon.search(term)
+            full = (await addon.manifest()).full_catalog is not None
+            return await addon.search(term, limit if full else None, kinds)
 
         data, space = await self._ask(request)
         if not isinstance(data, Mapping):
             raise CatalogError("invalid", "the add-on's search answer is not an object")
-        return _reading(lambda: self._searched(space, data))
+        found = _reading(lambda: self._searched(space, data, kinds))
+        if kinds is None:
+            self._whole[(term, limit)] = (anyio.current_time() + self._kept, found)
+            self._whole.move_to_end((term, limit))
+            while len(self._whole) > ANSWERS:
+                self._whole.popitem(last=False)
+        return found
 
-    def _searched(self, space: Space, data: Mapping[str, Any]) -> SearchResults:
-        artists = _each(data.get("artists"), lambda item: read_artist(space, item))
+    def _searched(
+        self, space: Space, data: Mapping[str, Any], kinds: Kinds | None = None
+    ) -> SearchResults:
+        """The lists of a search's answer (``kinds``: only those asked for)."""
+
+        def wanted(kind: str, name: str) -> Any:
+            return data.get(name) if kinds is None or kind in kinds else None
+
+        artists = _each(wanted("artist", "artists"), lambda item: read_artist(space, item))
         for artist in artists:
             self._named(
                 space, artist.name, space.own(artist.ref.id if space.direct else artist.ref.id[1:])
             )
-        songs = _each(data.get("tracks"), lambda item: read_track(space, item))
+        songs = _each(wanted("track", "tracks"), lambda item: read_track(space, item))
         songs = tuple(self._with_album(song) for song in songs)
         self._keep(songs)
-        albums = _each(data.get("albums"), lambda item: read_release(space, item))
+        albums = _each(wanted("album", "albums"), lambda item: read_release(space, item))
         return SearchResults(artists, albums, songs)
 
     async def album(self, album_id: str) -> CatalogRelease:
@@ -1059,7 +1148,7 @@ class AddonCatalog:
         self, track: CatalogTrack, album: Callable[[str], Awaitable[CatalogRelease]]
     ) -> CatalogRef | None:
         first = (credit_names(track.artist) or [""])[0]
-        found = await self._found(f"{track.album_title} {first}".strip())
+        found = await self._lookup(f"{track.album_title} {first}".strip(), MAX_LISTED, ALBUMS)
         wanted = fold(track.album_title)
         titled = [listed for listed in found.albums if fold(listed.title) == wanted]
         titled.sort(key=lambda listed: not same_artist(listed.artist, track.artist))
@@ -1117,7 +1206,7 @@ class AddonCatalog:
         for name in names:
             if (known := self._artists.get(fold(name))) is not None:
                 return known[1], known[0]  # (with its service: another one's is not found)
-        found = await self._found(value)
+        found = await self._lookup(value, MAX_LISTED, ARTIST_ITEMS)
         for name in names:
             for artist in found.artists:
                 item = artist.ref.id[1:]
@@ -1262,7 +1351,7 @@ class AddonCatalog:
     async def _credit_refs(self, names: tuple[str, ...]) -> tuple[CatalogRef, ...]:
         refs = []
         for name in names[:MAX_LISTED]:
-            found = await self.search(name)
+            found = await self.search(name, kinds=ARTIST_ITEMS)
             match = next((a.ref for a in found.artists if fold(a.name) == fold(name)), None)
             if match is not None:
                 refs.append(match)

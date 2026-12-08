@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 
-from shijhon.catalog.base import CatalogError
+from shijhon.catalog.base import TRACKS, CatalogError
+from shijhon.catalog.base import search as search_only
 from shijhon.collection.contracts import Access, CollectionError
 from shijhon.locks import fenced
 from shijhon.playlists.import_completion import (
@@ -864,7 +865,9 @@ class Imports:
                             answer = await listed(catalog, cid.ref, track.release)
                             if answer is None and not track.release:
                                 # (A search shows its release: also after a restart.)
-                                await catalog.search(f"{track.artist} {track.title}", limit=50)
+                                await search_only(
+                                    catalog, f"{track.artist} {track.title}", 50, TRACKS
+                                )
                                 answer = await listed(catalog, cid.ref, track.release)
                             song, album = answer if answer else (None, None)
                         if not song or not album or album.incomplete:

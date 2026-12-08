@@ -4,20 +4,29 @@ together from, and how a library artist's similar artists join Navidrome's."""
 from __future__ import annotations
 
 import json
+import math
+import time
 from typing import Any, cast
 
 import anyio
+import anyio.lowlevel
 import httpx
 import pytest
 from aiolimiter import AsyncLimiter
 from pydantic import SecretStr
 
+from shijhon.catalog.base import Catalog, CatalogError
 from shijhon.catalog.model import CatalogRef, CatalogTrack
 from shijhon.playlists import similar
 from shijhon.playlists.history import ENDPOINT, History, RefusedKeys
 from shijhon.playlists.similar import Similarity, SimilarUnavailable
+from shijhon.views.additions import CatalogAdditions
 from shijhon.views.radio import (
+    LOOKUPS,
+    MOST_LOOKUPS,
+    Radio,
     _distinct,
+    _each,
     _first_named,
     _in_turn,
     _lead,
@@ -290,3 +299,214 @@ def test_an_artist_navidrome_lists_too_keeps_navidrome_s_entry_for_the_caller() 
     merged = _merged_artists(ours, theirs, 20)
     assert merged[0] == {"id": "n1", "name": "Ilse Marek", "starred": "x"}
     assert [e["id"] for e in merged] == ["n1", "sh.ar.demo.2", "n3"]
+
+
+def test_radio_s_catalog_requests_at_once_are_half_the_burst_and_five_at_most() -> None:
+    """Half of what the catalog lets go at once (an add-on's burst), never more than
+    ``MOST_LOOKUPS``: an add-on with a large burst may still answer only a few at once."""
+
+    class Declared:
+        def __init__(self, at_once: int | None) -> None:
+            self.at_once = at_once
+
+        async def requests_at_once(self) -> int | None:
+            return self.at_once
+
+    class Additions:
+        clock = staticmethod(time.monotonic)
+
+    radio = Radio(None, cast(CatalogAdditions, Additions()))
+
+    async def main() -> None:
+        for declared, total in ((1, 1), (4, 2), (10, 5), (11, 5), (20, 5), (1000, 5)):
+            assert (await radio._slots(cast(Catalog, Declared(declared)))).total == total
+        assert (await radio._slots(cast(Catalog, Declared(None)))).total == LOOKUPS
+        assert MOST_LOOKUPS == 5
+
+    anyio.run(main)
+
+
+def test_a_busy_position_is_done_again_after_the_others_and_left_out_when_still_busy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A position the catalog turns away busy does not end the others: it is done again once
+    they are done, and left out when still busy then; any other failure ends the rest."""
+    from shijhon.views import radio as radio_module
+
+    monkeypatch.setattr(radio_module, "LATER_SECONDS", 0.5)
+    monkeypatch.setattr(radio_module, "LATER_PAUSE", 0.01)
+    busy_left = {1: 1, 3: 10_000}  # position 1 busy once, position 3 always
+    done: list[int] = []
+    told: list[str] = []
+    left_out: list[int] = []
+
+    async def work(at: int) -> None:
+        if busy_left.get(at, 0) > 0:
+            busy_left[at] -= 1
+            raise CatalogError("unavailable", "busy", busy=True)
+        done.append(at)
+
+    async def main() -> int:
+        return await _each(5, work, busy=lambda: told.append("busy"), left_out=left_out.append)
+
+    assert anyio.run(main) == 1
+    assert sorted(done) == [0, 1, 2, 4] and done.index(1) > done.index(4)
+    assert left_out == [3] and len(told) > 2
+
+    async def failing(at: int) -> None:
+        if at == 2:
+            raise CatalogError("unavailable", "down")
+        await anyio.lowlevel.checkpoint()
+
+    async def ends() -> int:
+        return await _each(4, failing)
+
+    with pytest.raises(CatalogError, match="down"):
+        anyio.run(ends)
+
+
+def test_a_position_that_fails_for_its_request_is_left_out_and_never_asked_again() -> None:
+    """A position the catalog does not answer in time, or answers with the add-on's error
+    (``CatalogError.transient``), after another position was done does not end the others:
+    it is left out at once, never asked again. The same failure before any position was
+    done is the catalog's failure: it ends the rest."""
+    failing = {1: 1, 3: 10_000}  # position 1 fails once, position 3 always
+    tries: dict[int, int] = {}
+    done: list[int] = []
+    told: list[str] = []
+    left_out: list[int] = []
+
+    async def work(at: int) -> None:
+        await anyio.sleep(0.01 * at)  # (position 0 is done first)
+        tries[at] = tries.get(at, 0) + 1
+        if failing.get(at, 0) > 0:
+            failing[at] -= 1
+            raise CatalogError("unavailable", "no answer in time", transient=True)
+        done.append(at)
+
+    async def main() -> int:
+        return await _each(5, work, busy=lambda: told.append("busy"), left_out=left_out.append)
+
+    assert anyio.run(main) == 2
+    assert sorted(done) == [0, 2, 4] and left_out == [1, 3]
+    assert tries == {0: 1, 1: 1, 2: 1, 3: 1, 4: 1} and len(told) == 2
+
+    async def first_fails(at: int) -> None:
+        if at == 0:
+            raise CatalogError("unavailable", "add-on error (HTTP 502)", transient=True)
+        await anyio.sleep(0.05)
+        done.append(at)
+
+    async def ends() -> int:
+        return await _each(3, first_fails)
+
+    done.clear()
+    with pytest.raises(CatalogError, match="HTTP 502"):
+        anyio.run(ends)
+    assert done == []
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [
+        CatalogError("rate_limited", "HTTP 429", retry_after=120.0),
+        CatalogError("unavailable", "not ready yet", retry_after=60.0),
+    ],
+)
+def test_a_rate_limit_ends_the_list_s_lookups_and_keeps_what_was_found(
+    limit: CatalogError,
+) -> None:
+    """A rate limit (or a "not ready yet" longer than busy) after a position was done ends
+    the positions still to do - left out, never asked again - keeps those done and is told
+    to ``limited``; before any position was done it is raised."""
+    asked: list[int] = []
+    done: list[int] = []
+    limited: list[CatalogError] = []
+    left_out: list[int] = []
+    slots = anyio.CapacityLimiter(1)  # (one at a time, in order)
+
+    async def work(at: int) -> None:
+        async with slots:
+            asked.append(at)
+            if at == 2:
+                raise limit
+            await anyio.lowlevel.checkpoint()
+            done.append(at)
+
+    async def main() -> int:
+        return await _each(6, work, left_out=left_out.append, limited=limited.append)
+
+    assert anyio.run(main) == 4
+    # (The next may begin as the limit comes back; after a 429 the add-on's own pace
+    # refuses it unasked: ``AddonCatalog._not_asked``.)
+    assert done == [0, 1] and asked[:3] == [0, 1, 2] and len(asked) <= 4
+    assert left_out == [2, 3, 4, 5]
+    assert limited == [limit]
+
+    async def first(at: int) -> None:
+        raise limit
+
+    async def ends() -> int:
+        return await _each(3, first, limited=limited.append)
+
+    with pytest.raises(CatalogError) as raised:
+        anyio.run(ends)
+    assert raised.value is limit and limited == [limit]
+
+
+def test_radio_rests_from_the_catalog_as_long_as_it_said_to_wait() -> None:
+    """After a rate limit: as long as its Retry-After, ``REST_SECONDS`` at least, and
+    ``RATE_REST`` when it names no time; after another failure, ``REST_SECONDS``."""
+    from shijhon.views.radio import RATE_REST, REST_SECONDS
+
+    now = [100.0]
+
+    class Additions:
+        clock = staticmethod(lambda: now[0])
+
+    radio = Radio(None, cast(CatalogAdditions, Additions()))
+    assert radio._rest(CatalogError("rate_limited", "HTTP 429", retry_after=900.0)) == 900.0
+    assert radio.resting_until == 1000.0 and radio._limited_now()
+    assert radio._rest(CatalogError("rate_limited", "HTTP 429", retry_after=5.0)) == REST_SECONDS
+    assert radio.resting_until == 1000.0  # (never shortened)
+    now[0] = 2000.0
+    assert not radio._limited_now()
+    assert radio._rest(CatalogError("rate_limited", "HTTP 429")) == RATE_REST
+    assert radio._rest(CatalogError("unavailable", "down")) == REST_SECONDS
+    assert radio.resting_until == 2000.0 + RATE_REST
+
+
+def test_a_busy_catalog_halves_radio_s_lookups_for_a_while() -> None:
+    """Each busy answer (at most every ``SLOWER_AFTER`` seconds) halves radio's lookups at
+    once, one at least; ``BUSY_CALM`` seconds with none bring them back."""
+    from shijhon.views.radio import BUSY_CALM, SLOWER_AFTER
+
+    class Declared:
+        async def requests_at_once(self) -> int | None:
+            return 10
+
+    now = [100.0]
+
+    class Additions:
+        clock = staticmethod(lambda: now[0])
+
+    radio = Radio(None, cast(CatalogAdditions, Additions()))
+    catalog = cast(Catalog, Declared())
+
+    async def main() -> None:
+        assert (await radio._slots(catalog)).total == 5
+        radio._slowed()
+        assert (await radio._slots(catalog)).total == 2
+        radio._slowed()  # (at once: not halved again)
+        assert (await radio._slots(catalog)).total == 2
+        now[0] += SLOWER_AFTER
+        radio._slowed()
+        assert (await radio._slots(catalog)).total == 1
+        now[0] += SLOWER_AFTER
+        radio._slowed()
+        assert (await radio._slots(catalog)).total == 1
+        now[0] += BUSY_CALM
+        assert (await radio._slots(catalog)).total == 5
+        assert radio._busy_total is None and radio._slowed_at > -math.inf
+
+    anyio.run(main)

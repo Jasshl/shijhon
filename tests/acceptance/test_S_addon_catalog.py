@@ -15,17 +15,22 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import anyio
+import httpx
 import pytest
 
 from shijhon.catalog.addon import NO_CATALOG, AddonCatalog
 from shijhon.catalog.cache import CachedCatalog
-from shijhon.delivery.addon import addon_key, tagged
+from shijhon.delivery.addon import _NO_KINDS, addon_key, tagged
 from shijhon.delivery.pacing import Limits
+from shijhon.views import radio as radio_module
+from shijhon.views.discographies import STALE_REMAKE_SECONDS
 from tests.acceptance.test_J_contract import problems
 from tests.acceptance.test_J_xml import both
 from tests.conftest import NavidromeFactory
@@ -34,6 +39,7 @@ from tests.harness.collection import prepare_collection, select_catalog
 from tests.harness.dashboard import Browser
 from tests.harness.delivery import DeliveryWorld, delivery_world
 from tests.harness.fake_addon import FakeAddon, FakeTrack
+from tests.harness.fake_listenbrainz import FakeListenBrainz
 from tests.harness.library import Album, Track, write_album
 from tests.harness.logs import collected
 from tests.harness.navidrome import ADMIN_PASSWORD, ADMIN_USER
@@ -118,6 +124,7 @@ def forget(world: DeliveryWorld) -> None:
                      catalog.artist_releases, catalog.top_songs,
                      inner._found, inner._page):  # fmt: skip
             kept.cache_clear()  # type: ignore[attr-defined]
+        inner._whole.clear()
         inner._songs.clear()
         inner._artists.clear()
 
@@ -671,3 +678,478 @@ def test_no_catalog_request_before_the_credentials_are_checked(
     finally:
         stranger.close()
     assert main.requests() == []
+
+
+# --- a busy add-on and radio ---------------------------------------------------------------------
+
+# A song's radio from ListenBrainz (a caller without a Last.fm key): ten songs listened
+# together with Glass Rivers, each a catalog search.
+SIMILAR = [
+    ("Mara Venn", "Salt Meadow"),
+    ("Mara Venn", "Slow Thaw"),
+    ("Mara Venn", "Low Tide"),
+    ("Odile Brandt", "North Window"),
+    ("Odile Brandt", "Ash and Elm"),
+    ("Tobin Aske", "Northern Rooms"),
+    ("Selma Roe", "First Ferry"),
+    ("Selma Roe", "Counting Gulls"),
+    ("Selma Roe", "Last Ferry"),
+    ("Mara Venn", "Harbor Lights"),
+]
+SIMILAR_IDS = ["t102", "t104", "t201", "t301", "t303", "t401", "t1201", "t1202", "t1203", "t103"]
+
+
+@pytest.fixture
+def listening(world: DeliveryWorld) -> Iterator[FakeListenBrainz]:
+    """ListenBrainz knows Glass Rivers and its similar songs, for the test; radio rests
+    nowhere at its start, and keeps no list from before."""
+    service = world.services.listenbrainz
+    radio = world.services.radio
+    assert service is not None and radio is not None
+    fake = FakeListenBrainz()
+    fake.song("Mara Venn", "Glass Rivers", SIMILAR)
+    before = service.http
+
+    async def use(http: httpx.AsyncClient) -> None:
+        service.http = http
+        service.resting_until = 0.0
+        for kept in (service._exact, service._songs, service._artists):
+            kept.clear()
+        for cache in (service._metadata, service._search, service._similar_songs):
+            cache.cache_clear()
+        await world.services.store.execute(
+            "DELETE FROM discographies WHERE key LIKE ?", ["%:radio:%"]
+        )
+
+    world.server.call(lambda: use(httpx.AsyncClient(transport=fake.transport())))
+    radio.resting_until = radio.listening_resting_until = radio.lastfm_resting_until = 0.0
+    radio.varied = False
+    yield fake
+    world.server.call(lambda: use(before))
+    radio.resting_until = radio.listening_resting_until = radio.lastfm_resting_until = 0.0
+    radio.varied = True
+
+
+def radio_of(
+    client: SubsonicClient, world: DeliveryWorld, then: Callable[[], None] = lambda: None
+) -> list[str]:
+    """Glass Rivers' radio, once its list is made: the song IDs shown. ``then``: done once
+    the catalog knows the song, before the radio is asked for."""
+    forget(world)
+    client.ok("search3", {"query": "glass rivers"})  # (the catalog knows the song)
+    then()
+    seed = ident("tr", "t101")
+    client.ok("getSimilarSongs2", {"id": seed})
+    radio = world.services.radio
+    assert radio is not None
+    deadline = time.monotonic() + 20
+    while radio._making and time.monotonic() < deadline:
+        time.sleep(0.05)
+    found = client.ok("getSimilarSongs2", {"id": seed})["similarSongs2"].get("song", [])
+    return [str(s["id"]) for s in found]
+
+
+def test_a_busy_add_on_s_radio_gets_its_catalog_songs_and_nothing_rests(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    held: FakeCatalog,
+    listening: FakeListenBrainz,
+) -> None:
+    """The add-on takes two requests at a time and answers the others "busy" (HTTP 503
+    ``worker_busy`` with ``Retry-After``, as an add-on whose worker is full does): radio's searches
+    are asked again after that time, the list gets every catalog song, and neither radio
+    nor searches rest."""
+    radio, additions = world.services.radio, world.services.additions
+    assert radio is not None and additions is not None
+    held.at_once, held.delay["search"] = 2, 0.2
+    held.busy_answers = held.most_active = 0
+    try:
+        with collected("shijhon") as lines:
+            songs = radio_of(client, world)
+        assert held.busy_answers > 0 and held.most_active <= 2
+        # Every song, in order: as the catalog's (Selma Roe's may be the library's own
+        # entries, added by an earlier test).
+        catalog_only = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
+        assert len(songs) == len(SIMILAR)
+        assert [s for s in songs if s in catalog_only] == catalog_only
+        assert radio.resting_until < radio.clock() and additions.resting_until < additions.clock()
+        assert not any("not ready yet" in line or "unavailable" in line for line in lines)
+    finally:
+        held.at_once = None
+        held.delay.clear()
+
+
+def test_a_long_not_ready_yet_still_rests_radio(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    held: FakeCatalog,
+    listening: FakeListenBrainz,
+) -> None:
+    """A "not ready yet" that names a long time (an add-on warming up) fails the list at
+    once, and radio rests, as before."""
+    radio = world.services.radio
+    assert radio is not None
+    held.busy_answers = 0
+
+    def warming_up() -> None:
+        held.at_once, held.busy_error, held.busy_retry_after = 0, "warming_up", "60"
+
+    try:
+        with collected("shijhon.views.radio") as lines:
+            songs = radio_of(client, world, warming_up)
+        assert not [s for s in songs if s.startswith("sh.")]
+        assert any("not ready yet" in line for line in lines)
+        assert radio.resting_until > radio.clock()
+    finally:
+        held.at_once, held.busy_error, held.busy_retry_after = None, "worker_busy", "1"
+
+
+# --- an add-on that stays busy past a lookup's time --------------------------------------------
+
+
+@pytest.fixture
+def stuck(
+    world: DeliveryWorld, held: FakeCatalog, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[FakeCatalog]:
+    """A catalog request gives up on a busy add-on within a second and a half (its own
+    retries: one), and a list tries its busy lookups again for four seconds at most."""
+    catalog = world.services.catalog
+    radio = world.services.radio
+    assert isinstance(catalog, CachedCatalog) and isinstance(catalog.inner, AddonCatalog)
+    assert radio is not None
+    before = catalog.inner.timeout
+    catalog.inner.timeout = 1.5
+    monkeypatch.setattr(radio_module, "LATER_SECONDS", 4.0)
+    monkeypatch.setattr(radio_module, "LATER_PAUSE", 0.1)
+
+    def calm() -> None:
+        radio._busy_total, radio._calm_at, radio._slowed_at = None, 0.0, -math.inf
+
+    calm()
+    held.busy_answers = 0
+    held.terms.clear()
+    held.kinds.clear()
+    yield held
+    held.busy_terms.clear()
+    held.term_status.clear()
+    held.term_delay.clear()
+    held.status.pop("search", None)
+    catalog.inner.timeout = before
+    calm()
+
+
+def aged(world: DeliveryWorld, seconds: float = STALE_REMAKE_SECONDS) -> None:
+    """Every radio list saved as if ``seconds`` earlier."""
+    world.server.call(
+        lambda: world.services.store.execute(
+            "UPDATE discographies SET fetched_at = fetched_at - ? WHERE key LIKE ?",
+            [seconds, "%:radio:%"],
+        )
+    )
+
+
+def made(world: DeliveryWorld) -> None:
+    """Until no radio list is being made (20 s at most)."""
+    radio = world.services.radio
+    assert radio is not None
+    deadline = time.monotonic() + 20
+    while radio._making and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not radio._making
+
+
+def test_a_list_whose_lookups_stay_busy_is_saved_without_them_and_made_again(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    stuck: FakeCatalog,
+    listening: FakeListenBrainz,
+) -> None:
+    """Two of a radio's ten searches are answered busy past their time, again and again:
+    the list ends all the same with the other eight (and its artist's radio after them) -
+    saved, and shown at once by the next request -, radio's lookups go fewer at once
+    meanwhile, and nothing rests. It is made again only once it is half an hour old, by
+    the next request then, in the background - now with all ten."""
+    radio, additions = world.services.radio, world.services.additions
+    assert radio is not None and additions is not None
+    stuck.busy_terms.update({"low tide": 1000, "harbor lights": 1000})
+    left_out = {ident("tr", "t201"), ident("tr", "t103")}
+    seed = ident("tr", "t101")
+    with collected("shijhon.views.radio") as lines:
+        songs = radio_of(client, world)
+        assert stuck.busy_answers > 0
+        # The other eight in their order (Selma Roe's may be the library's own entries,
+        # added by an earlier test), then the artist's radio fills up a list that short.
+        others = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
+        others = [song for song in others if song not in left_out]
+        first = songs[: len(SIMILAR) - 2]
+        assert not left_out & set(first) and [s for s in first if s in others] == others
+        assert any("lookups left out (the catalog busy" in line for line in lines)
+        assert any("the catalog busy; " in line for line in lines)
+        assert radio.resting_until < radio.clock() and additions.resting_until < additions.clock()
+        # Saved as incomplete: answered at once, and not made again within half an hour.
+        stuck.busy_terms.clear()
+        again = client.ok("getSimilarSongs2", {"id": seed})["similarSongs2"].get("song", [])
+        assert [str(s["id"]) for s in again] == songs
+        assert "; list saved;" in lines[-1] and not radio._making
+        aged(world, STALE_REMAKE_SECONDS - 60)
+        client.ok("getSimilarSongs2", {"id": seed})
+        assert "; list saved;" in lines[-1] and not radio._making
+        aged(world, 61)
+        client.ok("getSimilarSongs2", {"id": seed})
+        assert "list saved (refreshing)" in lines[-1]
+        made(world)
+    found = client.ok("getSimilarSongs2", {"id": seed})["similarSongs2"].get("song", [])
+    ids = [str(s["id"]) for s in found][: len(SIMILAR)]
+    catalog_only = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
+    assert [s for s in ids if s in catalog_only] == catalog_only
+
+
+def test_a_lookup_busy_past_its_time_is_tried_again_once_the_others_are_done(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    stuck: FakeCatalog,
+    listening: FakeListenBrainz,
+) -> None:
+    """A search answered busy until its time runs out, then no longer: it is tried again
+    after the list's other lookups, and the list is whole, in its order, and saved as such
+    (the next request finds it fresh)."""
+    stuck.busy_terms["low tide"] = 2  # (both tries within the catalog's time)
+    with collected("shijhon.views.radio") as lines:
+        songs = radio_of(client, world)
+        assert stuck.busy_terms["low tide"] == 0
+        catalog_only = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
+        assert len(songs) == len(SIMILAR)
+        assert [s for s in songs if s in catalog_only] == catalog_only
+        assert not any("left out" in line or "failed" in line for line in lines)
+        assert any("the catalog busy; " in line for line in lines)  # (and fewer at once)
+        client.ok("getSimilarSongs2", {"id": ident("tr", "t101")})
+        assert lines[-1].split("; list ")[1].startswith("saved;")
+
+
+# --- a lookup the add-on fails or does not answer in time ---------------------------------------
+
+
+@pytest.mark.parametrize("failure", ["no answer in time", "HTTP 502"])
+def test_a_lookup_that_fails_while_the_others_are_answered_is_left_out_and_nothing_rests(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    stuck: FakeCatalog,
+    listening: FakeListenBrainz,
+    failure: str,
+) -> None:
+    """One of a radio's ten searches gets no answer within the catalog's time, or the
+    add-on's HTTP 502, while the others are answered: that is no outage. It is left out at
+    once and not asked again; the list is saved without it as incomplete (shown at once
+    by the next request, made again once it is half an hour old), and neither radio nor
+    searches rest."""
+    radio, additions = world.services.radio, world.services.additions
+    assert radio is not None and additions is not None
+    if failure == "HTTP 502":
+        stuck.term_status["low tide"] = 502
+    else:
+        stuck.term_delay["low tide"] = 3.0  # (the catalog's time here: 1.5 s)
+    seed = ident("tr", "t101")
+    with collected("shijhon.views.radio") as lines:
+        songs = radio_of(client, world)
+        # The other nine in their order (Selma Roe's may be the library's own entries),
+        # then the artist's radio fills up a list that short.
+        others = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
+        others = [song for song in others if song != ident("tr", "t201")]
+        first = songs[: len(SIMILAR) - 1]
+        assert ident("tr", "t201") not in first and [s for s in first if s in others] == others
+        assert any("lookups left out (the catalog busy, failing" in line for line in lines)
+        assert not any("the catalog unavailable" in line for line in lines)
+        assert radio.resting_until < radio.clock() and additions.resting_until < additions.clock()
+        started = time.monotonic()
+        again = client.ok("getSimilarSongs2", {"id": seed})["similarSongs2"].get("song", [])
+        assert time.monotonic() - started < 1.0
+        assert [str(s["id"]) for s in again] == songs
+        assert "; list saved;" in lines[-1] and not radio._making
+        aged(world)
+        client.ok("getSimilarSongs2", {"id": seed})
+        assert "list saved (refreshing)" in lines[-1]
+        made(world)
+    assert radio.resting_until < radio.clock()
+
+
+def test_a_rate_limit_ends_a_list_s_lookups_keeps_what_was_found_and_rests_radio(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    main: FakeAddon,
+    stuck: FakeCatalog,
+    listening: FakeListenBrainz,
+) -> None:
+    """The add-on says "too many requests" (HTTP 429, Retry-After) to a radio's third
+    search: the list's remaining searches are not asked, what was found is saved as
+    incomplete and shown, and radio asks the catalog nothing for a while (a minute at
+    least) - nor makes that list again when it is old enough meanwhile."""
+    radio = world.services.radio
+    assert radio is not None
+    stuck.term_status["low tide"] = 429
+    main.retry_after = "2"
+    try:
+        with collected("shijhon.views.radio") as lines:
+            songs = radio_of(client, world)
+        assert songs[:2] == [ident("tr", "t102"), ident("tr", "t104")]
+        assert ident("tr", "t201") not in songs and len(songs) < len(SIMILAR) - 1
+        assert not stuck.searched("harbor lights")  # (the last search: never asked)
+        assert any("the catalog rate limited" in line for line in lines)
+        assert any("lookups left out" in line for line in lines)
+        assert not any("the catalog unavailable" in line for line in lines)
+        assert radio.resting_until - radio.clock() > 50
+        assert "; list saved;" in lines[-1]
+        aged(world)
+        with collected("shijhon.views.radio") as lines:
+            client.ok("getSimilarSongs2", {"id": ident("tr", "t101")})
+        assert "list skipped: resting after a failure (the saved list)" in lines[-1]
+        assert not radio._making
+    finally:
+        main.retry_after = "1"
+        time.sleep(2.1)  # (the add-on's own pace asks it again after its Retry-After)
+
+
+# --- searches for some kinds of items -------------------------------------------------------
+
+
+def lookups(held: FakeCatalog) -> list[str | None]:
+    """The ``kinds`` the radio's song lookups named, in order."""
+    titles = [title.lower() for _, title in SIMILAR]
+    return [k for t, k in zip(held.terms, held.kinds, strict=True) if any(x in t for x in titles)]
+
+
+def test_radio_s_lookups_ask_for_songs_alone_and_an_app_s_search_for_everything(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    stuck: FakeCatalog,
+    listening: FakeListenBrainz,
+) -> None:
+    """Radio's song lookups name ``kinds=track``: the add-on searches its songs alone for
+    each (one kind instead of three); an app's search still names none, and gets every
+    kind."""
+    stuck.kinds.clear()
+    before = dict(stuck.filters)
+    songs = radio_of(client, world)
+    catalog_only = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
+    assert [s for s in songs if s in catalog_only] == catalog_only
+    found = lookups(stuck)
+    assert len(found) >= len(catalog_only) and set(found) == {"track"}
+    searched = [k for t, k in zip(stuck.terms, stuck.kinds, strict=True) if t == "glass rivers"]
+    assert searched == [None]  # (the app's search)
+    grown = {kind: stuck.filters[kind] - before[kind] for kind in before}
+    assert grown["track"] == len(found) + 1
+    assert grown["album"] == 1  # (the app's search alone)
+    others = [k for k in stuck.kinds if k is not None and k != "track"]
+    assert grown["artist"] == 1 + len(others) and set(others) <= {"artist"}
+
+
+def test_an_add_on_that_refuses_kinds_is_searched_without_it_from_then_on(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    stuck: FakeCatalog,
+    listening: FakeListenBrainz,
+) -> None:
+    """An add-on that answers HTTP 400 to ``kinds``: each search it refused is asked again
+    without it at once, the radio gets every song, and later searches no longer name it."""
+    _NO_KINDS.clear()
+    stuck.kinds.clear()
+    stuck.refuses_kinds = True
+    try:
+        songs = radio_of(client, world)
+        catalog_only = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
+        assert len(songs) == len(SIMILAR)
+        assert [s for s in songs if s in catalog_only] == catalog_only
+        asked = list(zip(stuck.terms, stuck.kinds, strict=True))
+        refused = [(i, term) for i, (term, kinds) in enumerate(asked) if kinds is not None]
+        # (Those already under way when the first was refused, at most.)
+        assert 1 <= len(refused) <= 5
+        for i, term in refused:
+            assert (term, None) in asked[i + 1 :]
+        assert set(lookups(stuck)[-3:]) == {None} and _NO_KINDS
+    finally:
+        stuck.refuses_kinds = None
+        _NO_KINDS.clear()
+
+
+def test_an_add_on_that_ignores_kinds_answers_as_before(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    stuck: FakeCatalog,
+    listening: FakeListenBrainz,
+) -> None:
+    """An add-on that ignores ``kinds`` answers every list: the lists not asked for are left
+    unread, and the radio is the same."""
+    stuck.refuses_kinds = False
+    try:
+        songs = radio_of(client, world)
+        catalog_only = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
+        assert len(songs) == len(SIMILAR)
+        assert [s for s in songs if s in catalog_only] == catalog_only
+        assert set(lookups(stuck)) == {"track"}
+    finally:
+        stuck.refuses_kinds = None
+
+
+def test_a_list_whose_lookups_all_fail_fails_and_rests_radio(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    stuck: FakeCatalog,
+    listening: FakeListenBrainz,
+) -> None:
+    """Every search answered with the add-on's HTTP 502: nothing shows that the catalog
+    answers, so the list fails at its first lookup and radio rests, as before."""
+    radio = world.services.radio
+    assert radio is not None
+
+    def failing() -> None:
+        stuck.status["search"] = 502
+
+    with collected("shijhon.views.radio") as lines:
+        songs = radio_of(client, world, failing)
+    assert not [s for s in songs if s.startswith("sh.")]
+    assert any("the catalog unavailable: add-on error (HTTP 502)" in line for line in lines)
+    assert not any("left out" in line for line in lines)
+    assert radio.resting_until > radio.clock()
+
+
+def test_navidrome_s_own_similar_songs_are_waited_for_within_the_budget(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    listening: FakeListenBrainz,
+) -> None:
+    """A library song whose radio has nothing to show (radio resting) gets Navidrome's own
+    answer - but Navidrome, asking its agents for each similar artist in turn, may take a
+    minute: past the request's budget, the answer is an empty list, in time."""
+    radio, additions = world.services.radio, world.services.additions
+    assert radio is not None and additions is not None
+    found = client.ok("search3", {"query": "First Room"})["searchResult3"].get("song", [])
+    song = next(str(s["id"]) for s in found if not str(s["id"]).startswith("sh."))
+    upstream = additions.upstream
+    send = upstream.send
+
+    async def slow(method: str, raw_path: bytes, *args: Any, **kwargs: Any) -> Any:
+        if raw_path.endswith(b"getSimilarSongs2"):
+            await anyio.sleep(30)
+        return await send(method, raw_path, *args, **kwargs)
+
+    budget = additions.budget
+    try:
+        radio.resting_until = radio.clock() + 60
+        additions.budget = 2.0
+        quick = client.ok("getSimilarSongs2", {"id": song})  # (Navidrome's, in time)
+        assert "similarSongs2" in quick
+        radio._own_kept.clear()  # (remembered: the slow one is asked anew)
+        upstream.send = slow  # type: ignore[method-assign]
+        with collected("shijhon.views.radio") as lines:
+            started = time.monotonic()
+            answer = client.ok("getSimilarSongs2", {"id": song})
+            took = time.monotonic() - started
+        assert took < 5
+        assert answer["similarSongs2"] == {}
+        assert any("Navidrome's own answer not in time: an empty list" in line for line in lines)
+        xml = client.request("getSimilarSongs2", {"id": song}, fmt="xml")
+        assert xml.status_code == 200 and b"<similarSongs2" in xml.content
+    finally:
+        upstream.send = send  # type: ignore[method-assign]
+        additions.budget = budget
+        radio.resting_until = 0.0
+        radio._own_kept.clear()

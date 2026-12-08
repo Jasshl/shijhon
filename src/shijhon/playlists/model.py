@@ -69,6 +69,14 @@ class UpstreamUnavailable(PlaylistError):
     """Native authorization could not be checked due to an upstream failure."""
 
 
+class CatalogRateLimited(UpstreamUnavailable):
+    """The catalog is limiting requests (it answered "too many requests", and its time has
+    not passed)."""
+
+    def __init__(self) -> None:
+        super().__init__("The catalog is limiting requests right now. Try again in a few minutes.")
+
+
 SIGN_IN_AGAIN = (
     "Navidrome no longer accepts your saved sign-in, for example after a password change."
     " Sign in again to continue."

@@ -192,6 +192,33 @@ async def test_catalog_lookups_are_shared_bounded_and_rest_after_failures() -> N
     assert failing.searches == ["a"]  # resting after the failure
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(("named", "rests"), [(120.0, 120.0), (5.0, 60.0), (None, 300.0)])
+async def test_a_rate_limit_rests_every_lookup_for_its_retry_after(
+    named: float | None, rests: float
+) -> None:
+    """The catalog limiting requests: lookups for additions - song-only searches' too - rest
+    for its Retry-After, a minute at least (five without one), and say why."""
+    now = [1000.0]
+    stub = Stub()
+    shared = additions(stub, rest_seconds=30.0, clock=lambda: now[0])
+
+    async def limited() -> Any:
+        raise CatalogError("rate_limited", "HTTP 429", retry_after=named)
+
+    found = await shared._within_budget("a", limited, songs_only=True)
+    assert found == (None, "rate limited")
+    assert shared.resting_until == 1000.0 + rests
+    now[0] += rests - 1
+    assert await shared._within_budget("b", lambda: stub.search("b")) == (
+        None,
+        "skipped: the catalog is rate limited",
+    )
+    now[0] += 1
+    assert (await shared._within_budget("c", lambda: stub.search("c")))[1] == "asked"
+    assert stub.searches == ["c"]
+
+
 def test_a_count_is_read_as_navidrome_reads_it() -> None:
     """Go's ParseInt, base 10, 64 bits - anything else is the
     default (Python's int() also takes spaces, underscores and other scripts' digits)."""

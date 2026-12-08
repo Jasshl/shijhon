@@ -53,7 +53,8 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 
-from shijhon.catalog.base import Catalog, CatalogError, SearchResults
+from shijhon.catalog.base import ALBUMS, TRACKS, Catalog, CatalogError, Kinds, SearchResults
+from shijhon.catalog.base import search as search_only
 from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack, Twins
 from shijhon.matching.normalize import (
     close_duration,
@@ -252,7 +253,7 @@ class Matcher:
             elif ref not in elsewhere:
                 elsewhere.append(ref)
 
-        found = await self._search(f"{owned.artist} {owned.title}")
+        found = await self._search(f"{owned.artist} {owned.title}", ALBUMS)
         for release in found.albums:
             add(release.ref, release.title, release.artist)
         for isrc in [i for s in owned.songs for i in s.isrcs[:1]][:3]:
@@ -264,15 +265,15 @@ class Matcher:
                     raise
         if not titled:
             first = min(owned.songs, key=lambda s: (s.disc, s.number))
-            found = await self._search(f"{owned.artist} {first.title}")
+            found = await self._search(f"{owned.artist} {first.title}", TRACKS)
             for track in found.songs:
                 if same_title(track.title, first.title) and same_artist(track.artist, first.artist):
                     add(track.album, track.album_title or "", track.artist)
         return titled, elsewhere
 
-    async def _search(self, term: str) -> SearchResults:
+    async def _search(self, term: str, kinds: Kinds) -> SearchResults:
         try:
-            return await self.catalog.search(term, SEARCH_LIMIT)
+            return await search_only(self.catalog, term, SEARCH_LIMIT, kinds)
         except CatalogError as exc:
             if exc.kind == "not_found":
                 return SearchResults()

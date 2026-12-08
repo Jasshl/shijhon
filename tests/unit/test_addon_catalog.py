@@ -29,7 +29,8 @@ from shijhon.catalog.addon import (
     artwork_address,
     unmarked,
 )
-from shijhon.catalog.base import CatalogError, SearchResults
+from shijhon.catalog.base import TRACKS, CatalogError, SearchResults
+from shijhon.catalog.base import search as search_only
 from shijhon.catalog.cache import CachedCatalog
 from shijhon.catalog.model import CATALOG_KEY, CatalogRef, ReleaseKind
 from shijhon.catalog.paced import PacedCatalog
@@ -37,6 +38,7 @@ from shijhon.catalog.setup import build_catalog
 from shijhon.config import load_settings
 from shijhon.delivery import pacing
 from shijhon.delivery.addon import (
+    _NO_KINDS,
     Addon,
     addon_key,
     item_id,
@@ -90,7 +92,12 @@ class Server:
                 return httpx.Response(200, content=answer)
             return httpx.Response(200, json=answer)
         if endpoint == "search":
-            return httpx.Response(200, json=self.held.search(request.url.params.get("q", "")))
+            kinds = self.held.asked_kinds(request.url.params.get("kinds"))
+            if isinstance(kinds, int):
+                return httpx.Response(kinds, json={"error": "invalid_kinds"})
+            return httpx.Response(
+                200, json=self.held.search(request.url.params.get("q", ""), kinds)
+            )
         ident = path.split("/", 1)[1] if "/" in path else ""
         answer = self.held.album(ident) if endpoint == "album" else self.held.artist(ident)
         return httpx.Response(404) if answer is None else httpx.Response(200, json=answer)
@@ -185,7 +192,8 @@ def world(
     paces = Paces()
     paces.apply([(BASE, limits)] if limits is not None else [])
     pace = paces.of(BASE) if limits is not None else None
-    http = httpx.AsyncClient(transport=httpx.MockTransport(server.handle))
+    # (Bound late: a test may put another handler in front of the server's.)
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: server.handle(r)))
     registry = Registry([Listed(1, NAME, Addon(BASE, None, http, pace), pace)], paces)
     images = Images()
     covers = httpx.AsyncClient(transport=httpx.MockTransport(images.handle))
@@ -335,6 +343,42 @@ async def test_a_search_is_one_request_cut_to_the_count_asked_for() -> None:
     assert len((await w.catalog.search("a", 5)).songs) == 5  # the same answer, cut again
     assert w.server.count("search") == 1 and w.server.count("manifest.json") == 1
     assert (await w.catalog.search("nothing of that name", 5)).songs == ()
+
+
+@pytest.mark.anyio
+async def test_a_search_for_songs_alone_asks_for_them_and_a_whole_answer_serves_it() -> None:
+    """A search for some kinds of items names them (``kinds``), and its answer is kept
+    apart: it never answers a whole search, while a whole answer kept answers it."""
+    w = world()
+    songs = await w.catalog.search("venn", 5, kinds=TRACKS)
+    assert songs.songs and not songs.albums and not songs.artists
+    assert w.server.held.kinds == ["track"]
+    whole = await w.catalog.search("venn", 5)
+    assert whole.albums and whole.artists and w.server.held.kinds == ["track", None]
+    again = await w.catalog.search("venn", 5, kinds=TRACKS)
+    assert again.songs == whole.songs and w.server.count("search") == 2
+    # Through the catalog's cache, the same; a catalog that cannot be asked so is
+    # searched whole, and only the lists asked for are kept.
+    cached = CachedCatalog(w.catalog, ttl=60)
+    first = await search_only(cached, "harbor", 5, TRACKS)
+    assert await search_only(cached, "harbor", 5, TRACKS) == first
+    assert first.songs and not first.albums and w.server.held.kinds[-1] == "track"
+    assert w.server.count("search") == 3
+    full = await cached.search("harbor", 5)
+    assert full.songs == first.songs and w.server.held.kinds[-1] is None
+
+
+@pytest.mark.anyio
+async def test_an_add_on_that_refuses_kinds_is_searched_without_them_until_a_restart() -> None:
+    w = world()
+    w.server.held.refuses_kinds = True
+    _NO_KINDS.clear()
+    try:
+        assert (await w.catalog.search("venn", 5, kinds=TRACKS)).songs
+        assert (await w.catalog.search("harbor", 5, kinds=TRACKS)).songs
+        assert w.server.held.kinds == ["track", None, None]
+    finally:
+        _NO_KINDS.clear()
 
 
 @pytest.mark.anyio
@@ -930,6 +974,105 @@ async def test_the_add_on_s_failures_are_the_catalog_s() -> None:
         await w.catalog.search("venn", 5)
     del w.server.status["search"]
     assert (await w.catalog.search("venn", 5)).songs
+
+
+def busy_beyond(
+    w: World, at_once: int, retry_after: str = "1", error: str = "worker_busy"
+) -> dict[str, int]:
+    """The add-on answers ``at_once`` requests at a time (after a short delay); the others
+    get HTTP 503 with ``error`` and ``Retry-After``, as an add-on answers when its
+    worker is full. Counts those turned away and the most answered at once."""
+    seen = {"active": 0, "most": 0, "busy": 0}
+    inner = w.server.handle
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if "manifest" in request.url.path:
+            return await inner(request)
+        if seen["active"] >= at_once:
+            seen["busy"] += 1
+            return httpx.Response(503, json={"error": error}, headers={"retry-after": retry_after})
+        seen["active"] += 1
+        seen["most"] = max(seen["most"], seen["active"])
+        try:
+            await anyio.sleep(0.2)
+            return await inner(request)
+        finally:
+            seen["active"] -= 1
+
+    w.server.handle = handle  # type: ignore[method-assign]
+    return seen
+
+
+@pytest.mark.anyio
+async def test_a_busy_add_on_is_asked_again_after_its_retry_after() -> None:
+    """Beyond what the add-on takes at once it answers "busy" (503 ``worker_busy`` with
+    ``Retry-After``): each request turned away is asked again after that time, within the
+    catalog's timeout, and every one gets its answer."""
+    w = world(timeout=5.0)
+    seen = busy_beyond(w, 2)
+    await w.catalog.check()
+    terms = ["venn", "brandt", "calder", "aske", "roe", "glass", "north", "kite"]
+    found: dict[str, int] = {}
+    started = time.monotonic()
+
+    async def search(term: str) -> None:
+        found[term] = len((await w.catalog.search(term, 5)).songs)
+
+    async with anyio.create_task_group() as group:
+        for term in terms:
+            group.start_soon(search, term)
+    took = time.monotonic() - started
+    assert set(found) == set(terms) and all(found.values())
+    assert seen["busy"] > 0 and seen["most"] <= 2
+    assert took < 4.0  # (a few waits of about a second, never the whole timeout)
+
+
+@pytest.mark.anyio
+async def test_a_busy_add_on_still_busy_when_the_time_runs_out_is_busy_not_down() -> None:
+    w = world(timeout=1.6)
+    seen = busy_beyond(w, 0)  # (nothing is taken)
+    await w.catalog.check()
+    started = time.monotonic()
+    with pytest.raises(CatalogError) as failed:
+        await w.catalog.search("venn", 5)
+    assert failed.value.kind == "unavailable" and failed.value.busy
+    assert "busy" in failed.value.reason
+    # Asked again after a second, then not: another wait would pass the timeout.
+    assert seen["busy"] == 2 and time.monotonic() - started < 1.6
+    # A "busy" that names more time than is left is not waited for at all.
+    w2 = world(timeout=1.6)
+    seen2 = busy_beyond(w2, 0, retry_after="5", error="extension_busy")
+    await w2.catalog.check()
+    with pytest.raises(CatalogError) as failed:
+        await w2.catalog.search("venn", 5)
+    assert failed.value.busy and seen2["busy"] == 1
+
+
+@pytest.mark.anyio
+async def test_a_short_not_ready_yet_is_busy_and_a_long_one_fails_at_once_as_before() -> None:
+    w = world(timeout=5.0)
+    await w.catalog.check()
+    # A short "not ready yet" with any body: asked again after it.
+    answers = iter([httpx.Response(503, headers={"retry-after": "1"})])
+    inner = w.server.handle
+
+    async def once(request: httpx.Request) -> httpx.Response:
+        if "search" in request.url.path:
+            answer = next(answers, None)
+            if answer is not None:
+                return answer
+        return await inner(request)
+
+    w.server.handle = once  # type: ignore[method-assign]
+    assert (await w.catalog.search("venn", 5)).songs
+    assert next(answers, None) is None  # (it was answered, then asked again)
+    # A long one (warming up): unavailable at once, no outage of its own kind, not busy.
+    w.server.status["album"] = httpx.Response(503, headers={"retry-after": "30"})
+    asked = len(w.server.asked)
+    with pytest.raises(CatalogError) as failed:
+        await w.catalog.album(T + "al1")
+    assert failed.value.kind == "unavailable" and not failed.value.busy
+    assert "not ready yet" in failed.value.reason and len(w.server.asked) == asked + 1
 
 
 @pytest.mark.anyio

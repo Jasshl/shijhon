@@ -75,7 +75,7 @@ services:
     <<: *hardening
     # The image of this release (the version in pyproject.toml); compose.build.yaml builds
     # one from the checkout in its place.
-    image: &shijhon-image ghcr.io/jasshl/shijhon:0.12.0
+    image: &shijhon-image ghcr.io/jasshl/shijhon:0.12.1
     user: "${PUID:-1000}:${PGID:-1000}"
     read_only: true
     tmpfs: [/tmp]

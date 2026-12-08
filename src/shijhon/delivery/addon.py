@@ -26,10 +26,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
@@ -49,6 +50,8 @@ from shijhon.matching.normalize import (
     version_marker,
 )
 
+log = logging.getLogger(__name__)
+
 BULK_API_GUARD: ContextVar[Callable[[], None] | None] = ContextVar("bulk_api_guard", default=None)
 
 MAX_JSON_BYTES = 1024 * 1024
@@ -57,6 +60,9 @@ TRANSPORTS = {"none": "direct", "hls": "hls", "dash": "dash"}
 CATALOG = ("search", "catalog")
 MAX_ITEM_ID = 190  # ``catalog.model.ITEM_ID``: the longest ID an item can have
 SEARCHED = 100  # a search's tracks compared at most, in its order, when finding a recording
+# The add-ons (by their configured addresses) that answered a search naming ``kinds`` with
+# HTTP 400: searched without it from then on, until Shijhon restarts.
+_NO_KINDS: set[str] = set()
 # The longest title or artist of a resolved or searched track (as the catalog of an add-on
 # reads them): a longer one is no track's, and never goes through the patterns.
 MAX_WORDS = 500
@@ -85,7 +91,8 @@ class AddonError(Exception):
     "too many requests" and its time has not passed). ``retry_after``: the seconds a rate
     limit's or a preparation's ``Retry-After`` named (None: none, or not valid). ``shared``:
     another request's answer, waited for (a manifest read once for several first uses): its
-    failure is counted where it was asked."""
+    failure is counted where it was asked. ``code``: the ``error`` a "not ready yet" answer's
+    JSON body named (``worker_busy``, ``preparing``; None: none) - never shown, only read."""
 
     def __init__(
         self,
@@ -95,6 +102,7 @@ class AddonError(Exception):
         *,
         shared: bool = False,
         url: str | None = None,
+        code: str | None = None,
     ) -> None:
         super().__init__(f"{kind}: {reason}")
         self.kind = kind
@@ -102,6 +110,7 @@ class AddonError(Exception):
         self.retry_after = retry_after
         self.shared = shared
         self.url = url
+        self.code = code
 
 
 SIGN_IN = "needs_sign_in"  # an add-on's answer: its operator must sign in again
@@ -124,6 +133,12 @@ async def sign_in_needed(response: httpx.Response) -> SignIn | None:
     """Whether ``response`` says the add-on needs its operator to sign in: HTTP 503 with a
     JSON object whose ``error`` is ``needs_sign_in`` (``Retry-After`` or not), optionally
     with a ``url``. Reads its body (a small one only). None: another answer."""
+    return _sign_in(await unavailable_body(response))
+
+
+async def unavailable_body(response: httpx.Response) -> dict[str, Any] | None:
+    """The JSON object of an HTTP 503 (a small one only: ``SIGN_IN_BYTES``), read once.
+    None: another status, or no such object."""
     if response.status_code != 503:
         return None
     body = b""
@@ -138,7 +153,11 @@ async def sign_in_needed(response: httpx.Response) -> SignIn | None:
         data = json.loads(body)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(data, dict) or data.get("error") != SIGN_IN:
+    return data if isinstance(data, dict) else None
+
+
+def _sign_in(data: dict[str, Any] | None) -> SignIn | None:
+    if data is None or data.get("error") != SIGN_IN:
         return None
     return SignIn(_page(data.get("url")))
 
@@ -766,11 +785,13 @@ class Addon:
                 if response.status_code in (401, 403):
                     raise AddonError("unavailable", f"refused (HTTP {response.status_code})")
                 if response.status_code == 503:
-                    if (signed_out := await sign_in_needed(response)) is not None:
+                    data = await unavailable_body(response)
+                    if (signed_out := _sign_in(data)) is not None:
                         raise AddonError("sign_in", NEEDS_SIGN_IN, url=signed_out.url)
                     ready_in = pacing.retry_after(response.headers.get("retry-after"))
-                    if ready_in is not None:  # (whatever its body says)
-                        raise AddonError("preparing", PREPARING, ready_in)
+                    if ready_in is not None:  # (whatever its body says; its code kept)
+                        code = text(data.get("error")) if data is not None else None
+                        raise AddonError("preparing", PREPARING, ready_in, code=code)
                 if response.status_code >= 500:
                     raise AddonError("failed", f"add-on error (HTTP {response.status_code})")
                 if response.status_code != 200:
@@ -850,7 +871,12 @@ class Addon:
         if reading.error is not None:
             error = reading.error
             raise AddonError(
-                error.kind, error.reason, error.retry_after, shared=True, url=error.url
+                error.kind,
+                error.reason,
+                error.retry_after,
+                shared=True,
+                url=error.url,
+                code=error.code,
             )
 
     async def _read_manifest(self) -> Manifest:
@@ -922,7 +948,7 @@ class Addon:
             return None
         term = f"{wanted.artist} {wanted.title}".strip()
         try:
-            data = await self._json("search", {"q": term})
+            data = await self.search(term, kinds=("track",))
         except AddonError as exc:
             if exc.kind == "unavailable":
                 return None
@@ -1059,10 +1085,24 @@ class Addon:
         resources = (await self.manifest()).resources
         return all(resource in resources for resource in CATALOG)
 
-    async def search(self, term: str, limit: int | None = None) -> Any:
+    async def search(
+        self, term: str, limit: int | None = None, kinds: Iterable[str] | None = None
+    ) -> Any:
         """The add-on's answer to ``GET /search?q=`` as it sent it (``catalog.addon`` reads
-        it): tracks, albums and artists for ``term``."""
-        return await self._json("search", {"q": term, **({"limit": str(limit)} if limit else {})})
+        it): tracks, albums and artists for ``term`` - ``kinds``: only those (``track``,
+        ``album``, ``artist``), when the add-on takes that. One that answers HTTP 400 to
+        it is asked again without, and never with it again until Shijhon restarts (an
+        add-on that ignores it answers every list, which callers leave unread)."""
+        params = {"q": term, **({"limit": str(limit)} if limit else {})}
+        if kinds is not None and self.base_url not in _NO_KINDS:
+            try:
+                return await self._json("search", {**params, "kinds": ",".join(sorted(kinds))})
+            except AddonError as exc:
+                if exc.kind != "invalid" or "HTTP 400" not in exc.reason:
+                    raise
+                _NO_KINDS.add(self.base_url)
+                log.info("an add-on refused a search for some kinds of items: searched for all")
+        return await self._json("search", params)
 
     async def album(self, album_id: str) -> Any:
         """Its answer to ``GET /album/{id}``: the album with its tracks."""

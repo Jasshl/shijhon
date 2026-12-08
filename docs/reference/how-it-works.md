@@ -112,7 +112,10 @@ that performer's radio, also when it is credited to a curator. A song for which
 fewer than ten
 similar songs are found is filled up with its artist's radio. An artist's similar artists
 are the ones listed: your library's artist where you have one of that name, the catalog's
-artist otherwise.
+artist otherwise. An artist your library names by a joined credit that the catalog has no
+artist of, such as "Lumen Vale, Orrin Pike" kept as one artist, gets the radio and similar
+artists of those of its names the catalog has, and the sources are also asked for its songs
+by its first name.
 
 For a person with Last.fm, ListenBrainz is never waited for. The first radio from an item
 is made of Last.fm's songs alone, and ListenBrainz is asked in the background; its songs
@@ -160,7 +163,8 @@ the person cannot see gets the catalog item's radio.
 For a song, an album or an artist in your library, Navidrome's own answer is still used.
 When the radio has fewer songs than the app asked for, Navidrome's songs follow the
 radio's, none twice and never the song the radio started from. When nothing similar is
-known, Navidrome's answer is the whole answer. A library artist's information is
+known, Navidrome's answer is the whole answer if it comes within `[search] budget_seconds`
+(Navidrome can take a minute to ask its own sources), and an empty list otherwise. A library artist's information is
 Navidrome's, with its similar artists replaced by the listed ones and Navidrome's own
 similar artists after them, up to the number the app asked for; the biography, pictures
 and links stay as Navidrome gives them. An artist Navidrome lists too keeps the entry
@@ -171,7 +175,8 @@ your library has.
 
 Shijhon saves each list and refreshes it in the background once it is older than
 `[search] radio_max_age_days` (a day), so a radio asked for again answers at once and
-follows what is similar now. When an app asks a saved radio for fewer songs than it holds,
+follows what is similar now. A list with nothing in it is not saved, and is made again the
+next time. When an app asks a saved radio for fewer songs than it holds,
 `[search] radio_varied_picks` (on) picks them at random from its top: its first 20 songs,
 or twice as many as the app asked for when that is more. The lists are in order of
 similarity, so the top keeps the picks close to the song or artist the radio is of, while
@@ -199,15 +204,20 @@ half of what the add-on allows at once (its `request_burst`, 10 by default, the 
 rounded down) is left after it. A play or a search at the same add-on so finds a turn at
 once unless listeners themselves have used up that half; an add-on allowed one request at
 a time keeps none back. All radios together look songs up half as
-many at once as that (two for a catalog with no limit of its own). The rest are looked up
-in the background, after the listeners' requests, and the next request has the whole
-list. A radio made again also makes again the similar artists, artist radio or top songs
+many at once as that, five at most (two for a catalog with no limit of its own), since some
+add-ons answer only a few requests at once. The rest are looked up in the background,
+after the listeners' requests, and the next request has the whole
+list. When an add-on says it is busy, radios look songs up half as many at once until a
+minute passes without that. A song still turned away busy is looked up again after the
+others, for up to a minute, and left out if the add-on stays busy. Such a list is saved
+and shown, and made again on its next request. A radio made again also makes again the similar artists, artist radio or top songs
 it is made of when those are past their age, and keeps the old ones when that fails. An artist's page does not wait for its similar artists: the first view
 shows none of them (for an artist in your library, Navidrome's information unchanged), they
 are looked up in the background, and the page has them from the next view on.
 
 A person who chose ListenBrainz, or whose Last.fm key Last.fm refuses (it answers only
-keys whose account has Last.fm Pro), gets ListenBrainz's songs alone. Their lists are saved
+keys whose account has Last.fm Pro), gets ListenBrainz's songs alone, also on the request
+that learns of the refusal. Their lists are saved
 apart from those made with Last.fm, so nobody without a working key is shown Last.fm's
 songs, and a list made without them never stands in for one made with them. With
 ListenBrainz off, those people get Navidrome's own answer (empty for music that is only in

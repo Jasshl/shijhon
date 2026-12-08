@@ -88,6 +88,7 @@ import anyio
 from shijhon.catalog.addon import IDENTITY_CHANGED
 from shijhon.catalog.artwork import ArtworkIndex
 from shijhon.catalog.base import (
+    ARTISTS,
     Catalog,
     CatalogError,
     PartialReleases,
@@ -95,6 +96,7 @@ from shijhon.catalog.base import (
     client_artwork_template,
 )
 from shijhon.catalog.base import scope as catalog_scope
+from shijhon.catalog.base import search as search_only
 from shijhon.catalog.editions import (
     LibraryAlbum,
     dedupe_editions,
@@ -158,6 +160,10 @@ Spawn = Callable[[Callable[[], Coroutine[Any, Any, None]]], None]
 SEARCH_LIMIT = 25  # catalog results per type: one cached answer serves every client
 MAX_COUNT = 500  # larger requested counts are syncs, not searches: no additions
 MAX_PENDING = 4  # catalog lookups for additions running at a time
+# After the catalog's rate limit, additions rest for its Retry-After, this long at least -
+# or, when it named no time, RATE_REST.
+RATE_MIN_REST = 60.0
+RATE_REST = 300.0
 ARTIST_BUDGET = 1.0  # seconds a search answer waits for its entries' artist items
 # Song-only searches' lookups at a time, apart from the others: bursts no longer
 # reach them (their settle and guard), and a typed "Tracks" query's superseded lookups
@@ -331,8 +337,10 @@ class CatalogAdditions:
         # songs, which have no album entries to ask by).
         self.not_completed: Callable[[], Awaitable[list[tuple[str, str]]]] | None = None
         self.clock = clock
-        # After the catalog failed (unavailable, rate limited), additions pause until then.
+        # After the catalog failed (unavailable, rate limited), additions pause until then;
+        # ... and, after its rate limit, until when it limits requests (for the log).
         self.resting_until = 0.0
+        self.limited_until = 0.0
         # Catalog lookups for additions still running, by what they look up; the ones
         # started by song-only searches.
         self._running: dict[str, tuple[anyio.Event, list[Any]]] = {}
@@ -1229,7 +1237,7 @@ class CatalogAdditions:
         async def fetch() -> tuple[CatalogTrack, ...]:
             ref, credit = artist, name
             if ref is None:  # a name not shown: the first exact match of a catalog search
-                results = await catalog.search(term, SEARCH_LIMIT)
+                results = await search_only(catalog, term, SEARCH_LIMIT, ARTISTS)
                 exact = [a for a in results.artists if fold(a.name) == fold(name)]
                 if not exact:
                     return ()
@@ -1412,7 +1420,7 @@ class CatalogAdditions:
         wanted = fold(name)
         artists = [
             a
-            for a in (await catalog.search(_term(name), SEARCH_LIMIT)).artists
+            for a in (await search_only(catalog, _term(name), SEARCH_LIMIT, ARTISTS)).artists
             if fold(a.name) == wanted
         ]
         artists = _unique(artists)
@@ -1452,13 +1460,15 @@ class CatalogAdditions:
         or skipped. Requests for the same ``key`` share one lookup. With a background task
         group (``spawn``) the lookup goes on after the budget, so the catalog's cache has
         the answer for the next request; at most a few run at a time (a client walking
-        every artist page must not queue up catalog work). After the catalog failed,
-        additions rest for a while. ``wait=False`` only starts the lookup (a refresh).
-        Song-only searches (``songs_only``) have one lookup of their own at a time, and
-        their failures do not rest the others. ``budget``: less than the budget (what
-        is left of a request's)."""
+        every artist page must not queue up catalog work). After the catalog failed (not
+        when it was only busy), additions rest for a while. ``wait=False`` only starts the
+        lookup (a refresh). Song-only searches (``songs_only``) have one lookup of their own
+        at a time, and their failures do not rest the others. ``budget``: less than the
+        budget (what is left of a request's)."""
         wait_for = self.budget if budget is None else min(budget, self.budget)
         if self.clock() < self.resting_until:
+            if self.clock() < self.limited_until:
+                return None, "skipped: the catalog is rate limited"
             return None, "skipped: resting after a failure"
         running = self._running.get(key)
         joined = running is not None
@@ -1483,9 +1493,15 @@ class CatalogAdditions:
                     box.append(await work())
                     self._succeeded(key)
                 except CatalogError as exc:
-                    log.info("catalog lookup unavailable: %s", exc.reason)
-                    if exc.kind in ("unavailable", "rate_limited") and not songs_only:
-                        self.resting_until = self.clock() + self.rest_seconds
+                    if exc.kind == "rate_limited":
+                        self._limited(exc)
+                    else:
+                        log.info("catalog lookup unavailable: %s", exc.reason)
+                    # (Not for a catalog that was only busy: ``CatalogError.busy``.)
+                    if exc.kind == "unavailable" and not (songs_only or exc.busy):
+                        self.resting_until = max(
+                            self.resting_until, self.clock() + self.rest_seconds
+                        )
                 except Exception as exc:
                     log.warning("catalog lookup failed: %s", type(exc).__name__)
                 finally:
@@ -1498,7 +1514,9 @@ class CatalogAdditions:
                     await run()
                 if box:
                     return box[0], "cached" if cached else "asked"
-                return None, "failed" if done.is_set() else "timed out"
+                if not done.is_set():
+                    return None, "timed out"
+                return None, "rate limited" if self.clock() < self.limited_until else "failed"
             self.spawn(run)
         if not wait:
             return None, "refreshing"
@@ -1508,10 +1526,26 @@ class CatalogAdditions:
         if box:
             return box[0], "joined" if joined else "cached" if cached else "asked"
         if done.is_set():
-            return None, "failed"
+            return None, "rate limited" if self.clock() < self.limited_until else "failed"
         if stop is not None and stop.is_set():
             return None, "superseded"
         return None, "timed out"
+
+    def _limited(self, exc: CatalogError) -> None:
+        """The catalog is limiting requests: every lookup for additions (song-only searches'
+        too) rests for as long as it said, ``RATE_MIN_REST`` at least (``RATE_REST`` when it
+        named no time). (While the add-on is left alone after a rate limit, its catalog
+        answers this at once, sending nothing.)"""
+        if exc.retry_after is not None:
+            seconds = max(RATE_MIN_REST, self.rest_seconds, exc.retry_after)
+        else:
+            seconds = max(RATE_REST, self.rest_seconds)
+        log.info(
+            "catalog lookup: the catalog is rate limited (%s); resting %.0fs", exc.reason, seconds
+        )
+        until = self.clock() + seconds
+        self.resting_until = max(self.resting_until, until)
+        self.limited_until = max(self.limited_until, until)
 
     def _succeeded(self, key: str) -> None:
         if len(self._answered) > 8192:

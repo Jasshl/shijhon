@@ -60,7 +60,7 @@ Windows suits only a first look ([known issues](docs/known-issues.md#before-you-
 Then:
 
 ```sh
-git clone --branch v0.12.0 https://github.com/Jasshl/shijhon && cd shijhon
+git clone --branch v0.12.1 https://github.com/Jasshl/shijhon && cd shijhon
 ./setup.sh
 ```
 
@@ -131,7 +131,7 @@ without the catalog.
 
 ## Status
 
-Shijhon is in beta (0.12.0), tested with Navidrome 0.65.0. The configuration and the
+Shijhon is in beta (0.12.1), tested with Navidrome 0.65.0. The configuration and the
 database can change between beta versions. At startup the database migrates itself, and
 first saves a snapshot of itself when it can ([upgrades](docs/deployment.md#upgrades)).
 What changed is in [CHANGELOG.md](CHANGELOG.md).

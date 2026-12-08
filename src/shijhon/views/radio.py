@@ -31,10 +31,12 @@ gets Navidrome's answer, for which Shijhon makes no list):
 A song the library has (an owned one, a placeholder) is the library's own entry for the
 caller, the others are catalog songs as a search shows them; none twice, up to the
 requested count. For an item in the library, Navidrome's own answer fills up a radio
-shorter than the count, after its songs (none twice, never the item itself), and is the
-whole answer when nothing is known; a library artist's info is Navidrome's, its similar
-artists the listed ones followed by Navidrome's own (also asked for by an album's or a
-song's ID, or by the catalog ID of an artist the library has). Nothing is made or shown for
+shorter than the count, after its songs (none twice, never the item itself) - waited for
+briefly when the radio has a first page of songs (``OWN_FILL``), asked to its end in the
+background and remembered for a while for the caller (``OWN_SECONDS``) -, and is the whole
+answer when nothing is known; a library artist's info is Navidrome's, its similar artists
+the listed ones followed by Navidrome's own (also asked for by an album's or a song's ID,
+or by the catalog ID of an artist the library has). Nothing is made or shown for
 a library item the caller cannot see: the caller's own request to Navidrome for the item
 (``getSong``, ``getAlbum`` or ``getArtist``; for artist info, Navidrome's answer itself)
 proves it can, each time, before a saved list is read or anything is asked; only the kind
@@ -43,7 +45,8 @@ past the guards.
 
 These are views. A list is saved like discographies and top songs (the same table; its own
 age, ``[search] radio_max_age_days``): a saved one answers at once and is refreshed in the
-background when old. A request for fewer songs than a whole list holds gets them picked at
+background when old. A list of nothing is never saved (``Discographies``): it is made again
+when asked. A request for fewer songs than a whole list holds gets them picked at
 random from its top (``[search] radio_varied_picks``, ``VARIED_TOP``). Only a radio without
 one waits: until the beginning of its list, in the list's order, holds the requested count
 of songs the caller is shown - after ``PAGE_AFTER`` seconds of lookups, a first page
@@ -62,15 +65,29 @@ background work too (also those already waiting there); and they take a turn onl
 half the add-on's burst is left after it (``pacing.Urgency.yields``), so a play or a search
 finds one at once. The catalog requests of all lists go half as many at once as the
 catalog's own limit lets go without waiting (an add-on's request burst; ``LOOKUPS`` for a
-catalog that declares none), a list's in its order. An artist's radio is the same list
-whatever their number. A list made again makes again what it is made of (similar artists,
-an artist's radio, top songs) when that is past its age, keeping the old when that fails.
-Nothing is asked while a client walks artist pages or trips the search guard, for a while
-after the catalog failed, for a while after the sources of a kind of list failed (those
-made with Last.fm and those made without it rest apart), for a caller without a Last.fm
-key while ListenBrainz is off, or for one who chose Navidrome's own similar songs. A key
-Last.fm refuses (its account lacks Last.fm Pro) is no failure: its caller is treated as one
-without a key.
+catalog that declares none), and never more than ``MOST_LOOKUPS``, a list's in its order.
+An artist's radio is the same list whatever their number. A lookup the catalog keeps
+turning away busy does not fail its list: it is done again once the list's others are, and
+left out when still busy then (``LATER_SECONDS``). Once another lookup of the list was
+answered (the catalog answers), one the catalog does not answer in time or answers with
+the add-on's error is left out at once, never asked again; and a rate limit (or a "not
+ready yet" longer than busy) ends the list's remaining lookups, keeps what was found and
+rests radio's catalog lookups for as long as it said (``Radio._limited``). The same
+failure before any lookup was answered, or a refusal, fails the list. Meanwhile all
+radios' lookups go fewer at once (``Radio._slowed``). Such a list is saved as incomplete:
+shown at once, and made again on a request once it is half an hour old
+(``discographies.STALE_REMAKE_SECONDS``), never while radio rests (only over a saved list it
+holds more than). A list made again makes again what it is made of (similar artists, an artist's
+radio, top songs) when that is past its age, keeping the old when that fails. Nothing is
+asked while a client walks artist pages or trips the search guard, for a while after the
+catalog failed (not after it was only busy: an add-on's "not ready yet" that says so, asked
+again within its time by the catalog itself), for a while after the sources of a kind of
+list failed (those made with Last.fm and those made without it rest apart), for a caller
+without a Last.fm key while ListenBrainz is off, or for one who chose Navidrome's own
+similar songs. A key Last.fm refuses (its account lacks Last.fm Pro) is no failure: its
+caller is treated as one without a key, also by the request that learns of the refusal. An
+artist named by a joined credit the catalog has no artist of (``_parts``) is the artists of
+its names that the catalog has.
 
 Three kinds of list are saved for an item, by the ending of their keys. Made with Last.fm
 alone (no ending): for a caller with a key while ListenBrainz is off, and while
@@ -84,9 +101,12 @@ made with both - nothing asked of Last.fm again. Made without Last.fm
 (``WITHOUT_LASTFM``): for a caller without a key, who waits for ListenBrainz (the only
 source) within the request's budget, and is never shown Last.fm's songs. Whenever there is
 nothing to show - and for JSONP and HEAD - the answer is the one from before: Navidrome's
-own answer for similar songs (empty for a catalog item not in the library), and an empty
-list of a catalog artist's similar artists or a library artist's info as Navidrome gives
-it. Nothing is written to the library.
+own answer for similar songs (empty for a catalog item not in the library; for a library
+item the radio was asked for, waited for within the request's budget, else empty:
+Navidrome asks its own agents for each similar artist in turn, which can take a minute;
+remembered for the next request once it comes), and an empty list of a catalog artist's
+similar artists or a library artist's info as Navidrome gives it. Nothing is written to the
+library.
 
 Credentials are checked before any work (a library artist's info asks Navidrome, which
 checks them itself, while they are checked). Every request is logged without the names it
@@ -100,6 +120,7 @@ import logging
 import math
 import random
 import time
+from collections import OrderedDict
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -111,15 +132,18 @@ from collections.abc import (
 )
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Protocol
 
 import anyio
 from pydantic import SecretStr
 
 from shijhon.access import AccessService
+from shijhon.artist_lists.names import maybe_joined
+from shijhon.artist_lists.names import split as split_names
 from shijhon.catalog.addon import IDENTITY_CHANGED
-from shijhon.catalog.base import Catalog, CatalogError, client_artwork_template
+from shijhon.catalog.base import ARTISTS, TRACKS, Catalog, CatalogError, client_artwork_template
 from shijhon.catalog.base import scope as catalog_scope
+from shijhon.catalog.base import search as search_only
 from shijhon.catalog.editions import merge_twins
 from shijhon.catalog.model import CatalogArtist, CatalogRef, CatalogTrack, ReleaseKind, Twins
 from shijhon.delivery import pacing
@@ -135,11 +159,17 @@ from shijhon.navidrome.client import NavidromeError
 from shijhon.playlists.listenbrainz import ListenBrainz, ListeningUnavailable
 from shijhon.playlists.repository import Repository
 from shijhon.playlists.resolve import choose, searched
-from shijhon.playlists.similar import KeyRefused, Similarity, SimilarUnavailable, in_turn
+from shijhon.playlists.similar import (
+    KeyRefused,
+    Listed,
+    Similarity,
+    SimilarUnavailable,
+    in_turn,
+)
 from shijhon.proxy.app import Handler, HandlerResult, Reply, RequestContext
 from shijhon.proxy.auth import Caller, CheckFailed
 from shijhon.proxy.params import RestCall
-from shijhon.proxy.responses import subsonic_ok
+from shijhon.proxy.responses import empty_answer, subsonic_ok
 from shijhon.views.additions import (
     _NOBODY,
     SEARCH_LIMIT,
@@ -172,6 +202,25 @@ THEIR_SONGS = 5  # ... and each similar artist's
 # Catalog requests of one list at a time, for a catalog that declares no limit of its own
 # (an add-on's catalog takes as many as its request limit lets go at once: its burst).
 LOOKUPS = 2
+# ... and at most, whatever its burst: an add-on may answer only so many requests at once
+# (8, say, shared with its preparations; beyond, "busy"), and listeners' plays and searches
+# share them. Five: what the default burst gives, and the count apps often ask for, found
+# in one round of searches.
+MOST_LOOKUPS = 5
+# A lookup the catalog turned away busy (the add-on full, its own retries within the
+# catalog's time run out) does not end its list: it is done again once the list's other
+# lookups are, for ``LATER_SECONDS`` at most together (``LATER_PAUSE`` after each busy
+# answer), and left out when still busy then. One the catalog did not answer in time or
+# answered with the add-on's error, once another of the list's lookups was answered, is
+# left out at once (an add-on failing under load is not asked more). Meanwhile the radios'
+# lookups go half as many at once (one at least), halved again at most every
+# ``SLOWER_AFTER`` seconds, until ``BUSY_CALM`` seconds pass without such an answer: an
+# add-on's search may take several of its calls at once (the extension bridge asks one for
+# each kind of item it searches).
+LATER_SECONDS = 60.0
+LATER_PAUSE = 1.0
+SLOWER_AFTER = 5.0
+BUSY_CALM = 60.0
 # The radios' searches of the library by title at a time (half of what the views send
 # Navidrome at once, ``views/library_songs.py``).
 TITLE_SEARCHES = 2
@@ -199,6 +248,20 @@ INFO_WAIT = 1.0
 # quarter of a smaller budget): a list is waited for until then.
 ENTRY_SECONDS = 2.0
 REST_SECONDS = 60.0  # nothing is asked for this long after the sources or the catalog failed
+# ... and after the catalog's rate limit that names no time: an add-on's provider limits its
+# searches for minutes, and each search tried meanwhile costs it several requests.
+RATE_REST = 300.0
+# Navidrome's own similar songs fill up a radio's list shorter than the count: waited for
+# this long at most when the list has a first page of songs to show (``FIRST_PAGE``; else
+# within the request's budget). Navidrome asks its own agents for each similar artist in
+# turn, which can take a minute: its answer is asked to its end in the background
+# (``OWN_LIMIT`` at most, once for all who wait for it) and remembered for the caller, the
+# item and the request's form for ``OWN_SECONDS`` (``OWN_BYTES`` of answers at most, the
+# oldest forgotten first), so the next request has it at once.
+OWN_FILL = 1.5
+OWN_LIMIT = 90.0
+OWN_SECONDS = 300.0
+OWN_BYTES = 16 * 1024 * 1024
 # The endings of the keys of the lists made without Last.fm (for a caller without a key),
 # and of those made with both (a list made with Last.fm alone has none).
 WITHOUT_LASTFM = ":listenbrainz"
@@ -243,6 +306,14 @@ class Seed:
         return self.song is not None or bool(self.title)
 
 
+class _Save[T](Protocol):
+    """How a list is saved (``Discographies.save_songs``, ``save_artists``)."""
+
+    def __call__(
+        self, key: str, items: tuple[T, ...], /, *, stale: bool = ...
+    ) -> Awaitable[None]: ...
+
+
 class _NotTold(Exception):
     """Navidrome did not say what a library item is (no answer, or an error)."""
 
@@ -272,6 +343,9 @@ class _List[T]:
         # to the others (``pacing.Urgency.yields``).
         self.urgency = pacing.Urgency(pacing.WARM, yields=True)
         self.complete = False  # made to its end (not failed partway)
+        # Lookups left out because the catalog stayed busy, failed them or said to wait: such
+        # a list is saved as incomplete (shown at once, made again once STALE_REMAKE_SECONDS old).
+        self.skipped = 0
         # Known before anything of the list is: shown only when the time is up with nothing
         # else known (a song's radio: its artist's own top songs, ``Radio._early``).
         self.early: tuple[T, ...] = ()
@@ -369,6 +443,26 @@ class _InOrder:
             yield
 
 
+# Whose Navidrome's own answer is, for which item and in which form: the caller, the
+# request's name, the item's library ID, its format and its count.
+type _OwnKey = tuple[str, str, str, str, str]
+
+
+class _OwnAsked:
+    """Navidrome's own answer being asked for: whether it came (None: Navidrome cannot be
+    reached), and when the asking ended."""
+
+    def __init__(self) -> None:
+        self.done = anyio.Event()
+        self.came = False
+        self.answer: LibraryAnswer | None = None
+
+
+def _copied(answer: LibraryAnswer) -> LibraryAnswer:
+    """The answer as it came, read anew (a document read from it may be changed)."""
+    return LibraryAnswer(answer.status, answer.headers, answer.body)
+
+
 class RadioReport:
     """One request for the instance log: never an artist's name or a title."""
 
@@ -381,6 +475,10 @@ class RadioReport:
         self.native = 0  # ... of them the library's own entries
         self.filled = 0  # ... of them Navidrome's own answer's, after the list's
         self.started = time.perf_counter()
+        self.item: str | None = None  # the item's ID in the library, when it has one
+        self.own_asked = False  # Navidrome's own answer asked for (in time or not)
+        # The caller's own request for the item proved it sees it (the item was told).
+        self.seen = False
 
     def __str__(self) -> str:
         return (
@@ -444,10 +542,20 @@ class Radio:
         # lets go without waiting, so that a listener's play or search finds room
         # (``_slots``).
         self._limit = pacing.Turns(LOOKUPS, "waiting for the radio's turn at the catalog")
+        # ... fewer while the catalog answers busy (``_slowed``): how many, until when, and
+        # when they were last halved.
+        self._busy_total: int | None = None
+        self._calm_at = 0.0
+        self._slowed_at = -math.inf
         # The radios' searches of the library by title, a few at a time apart from the views'
         # requests to Navidrome (``LibrarySongs.titled``): those that tell which songs a
         # caller is shown never wait behind them.
         self._title_searches = anyio.CapacityLimiter(TITLE_SEARCHES)
+        # Navidrome's own answers for library items, remembered (until when) and being asked
+        # for (``_own_answer``).
+        self._own_kept: OrderedDict[_OwnKey, tuple[float, LibraryAnswer]] = OrderedDict()
+        self._own_bytes = 0
+        self._own_asking: dict[_OwnKey, _OwnAsked] = {}
 
     def handlers(self, ids: Handler | None = None) -> dict[str, Handler]:
         """``getSimilarSongs`` and ``getSimilarSongs2``; a request left alone goes to ``ids``
@@ -516,11 +624,56 @@ class Radio:
         if not asks:
             return None
         report = RadioReport(call, "a library item")
+        deadline = self.clock() + self.additions.budget  # one budget for the whole request
         try:
             with pacing.urgent(_radio()):  # (its own lookups: the item's, its seed's)
-                return await self._songs(call, catalog, cid, ident, count, caller, key, report)
+                found = await self._songs(
+                    call, catalog, cid, ident, count, caller, key, report, deadline
+                )
+                if found is None and self._refused(key) and self._listening():
+                    # Last.fm refused the key as the list was made: what a caller without a
+                    # key gets, within what is left of the budget.
+                    report.list += "; the key refused, then"
+                    first = report.list
+                    found = await self._songs(
+                        call, catalog, cid, ident, count, caller, None, report, deadline
+                    )
+                    report.list = f"{first} {report.list}"
+                if found is None and report.item is not None:
+                    found = await self._own(call, cid, report, deadline, caller.username)
+                return found
         finally:
             log.info("%s", report)
+
+    async def _own(
+        self,
+        call: RestCall,
+        cid: CatalogId | None,
+        report: RadioReport,
+        deadline: float,
+        user: str,
+    ) -> HandlerResult:
+        """Navidrome's own answer for the library item, when the radio has nothing to show:
+        within what is left of the request's budget (``ENTRY_SECONDS`` at least, unless it
+        was waited for already) - Navidrome asks its own agents for each similar artist in
+        turn, which can take a minute -, else its empty answer (``_own_answer``: remembered
+        for the next request once it comes). None (the request goes to Navidrome as before)
+        when Navidrome cannot be reached."""
+        assert report.item is not None
+        wait = max(0.0, deadline - self.clock())
+        if not report.own_asked:  # (else waited for while the list's songs were told)
+            wait = max(ENTRY_SECONDS, wait)
+        report.own_asked = True
+        own, late = await self._own_answer(
+            call, cid, report.item, user, wait, report, shared=report.seen
+        )
+        if own is not None:
+            return own.reply(compress=accepts_gzip(call))
+        if not late:
+            return None
+        report.list += "; Navidrome's own answer not in time: an empty list"
+        element = "similarSongs2" if call.name == "getSimilarSongs2" else "similarSongs"
+        return empty_answer(call, element, self.server())
 
     async def _songs(
         self,
@@ -532,13 +685,14 @@ class Radio:
         caller: Caller,
         key: SecretStr | None,
         report: RadioReport,
+        deadline: float,
     ) -> HandlerResult:
-        """A radio from the item with this ID (``cid``: a catalog item's). The item's ID in
-        the library (``native``), when it is there and the caller can see it: Navidrome's
-        own answer then fills up a short list, and is the answer when nothing is known. A
-        library item the caller cannot see gets Navidrome's answer, and nothing is asked
-        for it; a catalog item whose library copy it cannot see is a catalog item."""
-        deadline = self.clock() + self.additions.budget  # one budget for the whole request
+        """A radio from the item with this ID (``cid``: a catalog item's), answered by the
+        ``deadline``. The item's ID in the library (``native``), when it is there and the
+        caller can see it: Navidrome's own answer then fills up a short list, and is the
+        answer when nothing is known. A library item the caller cannot see gets Navidrome's
+        answer, and nothing is asked for it; a catalog item whose library copy it cannot see
+        is a catalog item."""
 
         def left() -> float:
             return max(0.0, deadline - self.clock())
@@ -556,9 +710,11 @@ class Radio:
         except _NotTold:  # whether the caller sees the library's copy: as before
             report.list = "the library's copy not told"
             return None
+        report.item = native
         if seed is None:
             report.list = "the item not told"
             return None
+        report.seen = True
         scope = catalog_scope(catalog)
         store = self.additions.discographies
         await self._token_check()
@@ -679,6 +835,8 @@ class Radio:
         # while the library's songs are told (a longer one only when it falls short).
         early = native is not None and len(songs) < count
         theirs: list[LibraryAnswer | None] = []
+        # (Waited for briefly when the list has a first page of songs to show.)
+        fill = OWN_FILL if len(songs) >= FIRST_PAGE else math.inf
 
         async with anyio.create_task_group() as group:
 
@@ -693,8 +851,10 @@ class Radio:
 
             async def ask() -> None:
                 assert native is not None
-                with anyio.move_on_after(left()):
-                    theirs.append(await self._navidrome_s(call, cid, native))
+                report.own_asked = True
+                wait = min(left(), fill)
+                own, _ = await self._own_answer(call, cid, native, caller.username, wait, report)
+                theirs.append(own)
 
             group.start_soon(tell)
             if early:
@@ -711,8 +871,10 @@ class Radio:
         element = "similarSongs2" if call.name == "getSimilarSongs2" else "similarSongs"
         if native is not None and len(added) < count:  # Navidrome's own answer fills it up
             if not early:
-                with anyio.move_on_after(left()):
-                    theirs.append(await self._navidrome_s(call, cid, native))
+                report.own_asked = True
+                wait = min(left(), fill)
+                own, _ = await self._own_answer(call, cid, native, caller.username, wait, report)
+                theirs.append(own)
             own = theirs[0] if theirs else None
             filled = await self._filled(call, own, native, element, added, count, report)
             if filled is not None:
@@ -750,6 +912,87 @@ class Radio:
         if cid is not None:  # the item's own ID, as Navidrome knows it
             asked = call.rewritten(lambda k, v: native if k == "id" else None)
         return await raw_library_answer(self.additions.upstream, asked)
+
+    async def _own_answer(
+        self,
+        call: RestCall,
+        cid: CatalogId | None,
+        native: str,
+        user: str,
+        wait: float,
+        report: RadioReport,
+        *,
+        shared: bool = True,
+    ) -> tuple[LibraryAnswer | None, bool]:
+        """(Navidrome's own answer to the request for the library item, whether it did not
+        come within ``wait`` seconds.) One remembered for the caller, the item and the
+        request's form is had at once; else it is asked for once for all who wait for it -
+        to its end in the background (``OWN_LIMIT`` at most), remembered when it is a
+        successful one (``OWN_SECONDS``). None in time: Navidrome cannot be reached. Each
+        caller gets its own copy (``_filled`` changes the document it reads). ``shared``
+        False - the request did not prove that the caller sees the item -: Navidrome's
+        answer now, for this request alone (an item the caller lost gets Navidrome's error,
+        never an answer from before)."""
+        if not shared:
+            with anyio.move_on_after(wait) as waiting:
+                return await self._navidrome_s(call, cid, native), False
+            return None, waiting.cancelled_caught
+        key: _OwnKey = (user, call.name, native, call.fmt, call.get("count") or "")
+        kept = self._own_kept.get(key)
+        if kept is not None and kept[0] > self.clock():
+            self._own_kept.move_to_end(key)
+            report.list += "; Navidrome's own answer remembered"
+            return _copied(kept[1]), False
+        asking = self._own_asking.get(key)
+        if asking is None:
+            asking = self._own_asking[key] = _OwnAsked()
+            run = self._ask_own(key, asking, call, cid, native)
+            if self.spawn is not None:
+                self.spawn(run)
+            else:  # (no background: asked while the request waits)
+                with anyio.move_on_after(wait):
+                    await run()
+        with anyio.move_on_after(wait):
+            await asking.done.wait()
+        if not asking.came:
+            return None, True
+        return (_copied(asking.answer) if asking.answer is not None else None), False
+
+    def _ask_own(
+        self, key: _OwnKey, asking: _OwnAsked, call: RestCall, cid: CatalogId | None, native: str
+    ) -> Callable[[], Coroutine[Any, Any, None]]:
+        """The asking of Navidrome's own answer (``_own_answer``): remembered when it is a
+        successful one."""
+
+        async def run() -> None:
+            try:
+                with anyio.move_on_after(OWN_LIMIT):
+                    asking.answer = await self._navidrome_s(call, cid, native)
+                    asking.came = True
+                answer = asking.answer
+                if (
+                    answer is not None
+                    and len(answer.body) <= OWN_BYTES
+                    and await _copied(answer).document() is not None  # (no error)
+                ):
+                    self._remember_own(key, answer)
+            finally:
+                self._own_asking.pop(key, None)
+                asking.done.set()
+
+        return run
+
+    def _remember_own(self, key: _OwnKey, answer: LibraryAnswer) -> None:
+        """Navidrome's own answer kept for ``OWN_SECONDS``; the oldest forgotten first while
+        those kept hold more than ``OWN_BYTES``."""
+        old = self._own_kept.pop(key, None)
+        if old is not None:
+            self._own_bytes -= len(old[1].body)
+        self._own_kept[key] = (self.clock() + OWN_SECONDS, answer)
+        self._own_bytes += len(answer.body)
+        while self._own_bytes > OWN_BYTES and self._own_kept:
+            _, (_, gone) = self._own_kept.popitem(last=False)
+            self._own_bytes -= len(gone.body)
 
     async def _filled(
         self,
@@ -1282,7 +1525,7 @@ class Radio:
         key: str,
         saved: tuple[tuple[T, ...], bool] | None,
         make: Callable[[_List[T]], Awaitable[None]],
-        save: Callable[[str, tuple[T, ...]], Awaitable[None]] | None,
+        save: _Save[T] | None,
         wait: float,
         client: Client,
         kind: str,
@@ -1331,7 +1574,8 @@ class Radio:
                 return items, f"skipped: {why}" + (" (the saved list)" if items is not None else "")
             making = self._making[key] = _List()
             self._kinds[key] = kind
-            run = self._run(key, making, make, save, client, kind)
+            known = len(items) if items is not None else 0
+            run = self._run(key, making, make, save, client, kind, known)
             if self.spawn is not None:
                 self.spawn(run)
             elif items is None:  # no background: made while its request waits
@@ -1418,15 +1662,19 @@ class Radio:
         key: str,
         making: _List[T],
         make: Callable[[_List[T]], Awaitable[None]],
-        save: Callable[[str, tuple[T, ...]], Awaitable[None]] | None,
+        save: _Save[T] | None,
         client: Client,
         kind: str,
+        known: int = 0,
     ) -> Callable[[], Coroutine[Any, Any, None]]:
         """The making of a list: saved when it is complete, never after a failure (what
         was found until then is still shown to the requests that wait for it). One made with
         Last.fm alone while ListenBrainz's part is to come is saved under the plain key, the
         list made with both from an older one forgotten, and that part is added for
-        ``client`` in the background."""
+        ``client`` in the background. One complete but for lookups the catalog kept turning
+        away busy is saved as incomplete (shown at once, made again on a request once it is
+        ``STALE_REMAKE_SECONDS`` old), and only when it holds more than the saved list it
+        would replace (``known`` items)."""
         store = self.additions.discographies
 
         async def run() -> None:
@@ -1435,13 +1683,23 @@ class Radio:
                 with pacing.urgent(making.urgency):
                     await make(making)
                 making.complete = True
-                if save is not None and making.kept:
+                stale = making.skipped > 0
+                if stale:
+                    log.info(
+                        "radio: a list made with %d lookups left out (the catalog busy,"
+                        " failing or rate limited);"
+                        " %d items, saved to be made again",
+                        making.skipped,
+                        len(making.so_far()),
+                    )
+                if save is not None and making.kept and (not stale or len(making.so_far()) > known):
                     if making.waiting:
-                        await save(key.removesuffix(WITH_LISTENBRAINZ), making.so_far())
+                        plain = key.removesuffix(WITH_LISTENBRAINZ)
+                        await save(plain, making.so_far(), stale=stale)
                         if store is not None:  # (made from the plain list before this one)
                             await store.forget(key)
                     else:
-                        await save(key, making.so_far())
+                        await save(key, making.so_far(), stale=stale)
                 made = True
             except KeyRefused:
                 # No outage and no rest: the caller is treated as one without a key from now on.
@@ -1454,8 +1712,8 @@ class Radio:
                     self.lastfm_resting_until = self.clock() + REST_SECONDS
             except CatalogError as exc:
                 log.info("radio: the catalog unavailable: %s", exc.reason)
-                if exc.kind in ("unavailable", "rate_limited"):
-                    self.resting_until = self.clock() + REST_SECONDS
+                if exc.kind in ("unavailable", "rate_limited") and not exc.busy:
+                    self._rest(exc)
             except Exception as exc:
                 log.warning("radio: a list failed: %s", type(exc).__name__)
             finally:
@@ -1529,12 +1787,14 @@ class Radio:
                 found.unresolved.discard(at)
                 found.changed()
 
-        await _each(len(pairs), look_up)
+        found.skipped += await self._lookups(len(pairs), look_up)
         songs = _distinct(found.so_far(), seed.track, seed.isrc)
         found.found = list(songs)
         found.unresolved.clear()
         found.changed()
-        if len(songs) < FEW_SONGS:
+        if len(songs) < FEW_SONGS and self._limited_now():
+            found.skipped += 1  # (the artist's radio when the catalog may be asked again)
+        elif len(songs) < FEW_SONGS:
             more: _List[CatalogTrack] = _List()
             store = self.additions.discographies
             saved = None
@@ -1550,10 +1810,18 @@ class Radio:
                 found.changed()
                 try:
                     await self._artist_list(catalog, key, Seed(seed.artist, seed.ref), more)
-                except (SimilarUnavailable, CatalogError):
+                except CatalogError as exc:
+                    if not (_limits(exc) and songs) and saved is None:
+                        raise
+                    if _limits(exc):  # (the songs found are kept: made again later)
+                        self._limited(exc)
+                        more.skipped += 1
+                    more.found = list(saved.songs) if saved is not None else []
+                except SimilarUnavailable:
                     if saved is None:
                         raise
                     more.found = list(saved.songs)
+                found.skipped += more.skipped
             songs = _distinct([*songs, *more.so_far()], seed.track, seed.isrc)
             found.found = list(songs)
             found.changed()
@@ -1652,7 +1920,8 @@ class Radio:
     async def _slots(self, catalog: Catalog) -> pacing.Turns:
         """The catalog requests of all lists at once: half of what the catalog's own limit
         lets go without waiting (an add-on's request burst, ``pacing``) - the rest is left
-        for listeners' plays and searches -, ``LOOKUPS`` for a catalog that declares none.
+        for listeners' plays and searches -, ``MOST_LOOKUPS`` at most, ``LOOKUPS`` for a
+        catalog that declares none.
         Turns go by the lists' urgency (a list a request waits for first), then in order;
         the catalog's request rate still paces them."""
         total = LOOKUPS
@@ -1664,10 +1933,67 @@ class Radio:
                 log.info("radio: the catalog's limit not told (%s)", type(exc).__name__)
                 limit = None
             if limit:
-                total = max(1, int(limit) // 2)
+                total = max(1, min(int(limit) // 2, MOST_LOOKUPS))
+        if self._busy_total is not None:
+            if self.clock() < self._calm_at:
+                total = min(total, self._busy_total)
+            else:
+                self._busy_total = None
         if self._limit.total != total:
             self._limit.total = total
         return self._limit
+
+    async def _lookups(
+        self,
+        count: int,
+        work: Callable[[int], Awaitable[None]],
+        left_out: Callable[[int], None] | None = None,
+    ) -> int:
+        """A list's catalog lookups (``_each``): fewer at once while the catalog is busy
+        (``_slowed``), and none after it said to wait (``_limited``). How many were left
+        out."""
+        return await _each(count, work, busy=self._slowed, left_out=left_out, limited=self._limited)
+
+    def _limited(self, exc: CatalogError) -> None:
+        """The catalog said to wait while a list was being made (a rate limit): the list
+        keeps what was found, and no radio asks the catalog until then (``_rest``)."""
+        seconds = self._rest(exc)
+        log.info(
+            "radio: the catalog rate limited (%s); the list keeps what was found, nothing"
+            " asked for %.0fs",
+            exc.reason,
+            seconds,
+        )
+
+    def _rest(self, exc: CatalogError) -> float:
+        """No list is made for a while after the catalog failed: ``REST_SECONDS``, or as
+        long as it said to wait (``RATE_REST`` after a rate limit that names no time). The
+        seconds."""
+        if exc.retry_after is not None:
+            seconds = max(REST_SECONDS, exc.retry_after)
+        else:
+            seconds = RATE_REST if exc.kind == "rate_limited" else REST_SECONDS
+        self.resting_until = max(self.resting_until, self.clock() + seconds)
+        return seconds
+
+    def _limited_now(self) -> bool:
+        """Whether radio rests from the catalog now (after a failure or a rate limit)."""
+        return self.clock() < self.resting_until
+
+    def _slowed(self) -> None:
+        """The catalog turned a list's lookup away busy, or failed it for that request: the
+        radios' lookups go half as many at once (``SLOWER_AFTER``), until ``BUSY_CALM``
+        seconds pass without such an answer."""
+        now = self.clock()
+        self._calm_at = now + BUSY_CALM
+        if now - self._slowed_at < SLOWER_AFTER:
+            return
+        self._slowed_at = now
+        current = min(self._limit.total, self._busy_total or self._limit.total)
+        self._busy_total = max(1, current // 2)
+        if self._limit.total != self._busy_total:
+            self._limit.total = self._busy_total
+        log.info("radio: the catalog busy; %d lookups at once for a while", self._busy_total)
 
     async def _song(self, catalog: Catalog, artist: str, title: str) -> CatalogTrack | None:
         """The catalog's recording of a song Last.fm names, as a search shows it: the
@@ -1676,7 +2002,7 @@ class Radio:
         if not term:
             return None
         try:
-            results = await catalog.search(term, SEARCH_LIMIT)
+            results = await search_only(catalog, term, SEARCH_LIMIT, TRACKS)
         except CatalogError as exc:
             if exc.kind != "not_found":
                 raise
@@ -1721,19 +2047,23 @@ class Radio:
         """An artist's radio: the artist's top songs in the catalog and those of the
         similar artists, a few of each, in turn - the artist's first, the more similar
         before the less - until there are enough. A compilation's: its leading performers'
-        top songs, then those of the artists similar to them (in turn), a few of each."""
-        performers = [seed.artist, *seed.others]
+        top songs, then those of the artists similar to them (in turn), a few of each. A
+        joined name the catalog has no artist of is its names that it has (``_parts``)."""
+        performers: list[Named] = []
+        for at, name in enumerate([seed.artist, *seed.others]):
+            for part in await self._parts(catalog, name, seed.ref if at == 0 else None):
+                if all(fold(part[0]) != fold(p[0]) for p in performers):
+                    performers.append(part)
         lists_of: list[tuple[Named, ...]] = []
-        for at, name in enumerate(performers):
+        for name, artist in performers:
             named, waiting = await self._similar_of(
-                catalog, key, name, seed.ref if at == 0 else None
+                catalog, key, name, artist.ref if artist is not None else None
             )
             lists_of.append(named)
             found.waiting = found.waiting or waiting
-        folded = {fold(name) for name in performers}
+        folded = {fold(name) for name, _ in performers}
         others = [n for n in in_turn(lists_of, lambda n: fold(n[0])) if fold(n[0]) not in folded]
-        own = CatalogArtist(seed.ref, seed.artist) if seed.ref is not None else None
-        artists: list[Named] = [(seed.artist, own), *((n, None) for n in seed.others), *others]
+        artists: list[Named] = [*performers, *others]
         firsts = len(performers)
         slots = await self._slots(catalog)
         if found.begun is None:
@@ -1771,7 +2101,11 @@ class Radio:
                 tops[at] = await self._top(catalog, artist) if artist is not None else ()
             take()
 
-        await _each(len(artists), top)
+        def left_out(at: int) -> None:  # (still busy: the list goes on without its songs)
+            tops[at] = ()
+            take()
+
+        found.skipped += await self._lookups(len(artists), top, left_out)
         whole: list[CatalogTrack | None] = [*_distinct(_in_turn(lists))[:RADIO_SONGS]]
         found.found = whole
 
@@ -1800,7 +2134,8 @@ class Radio:
             return saved.artists, alone  # (made again the next time)
         named = similar.so_far()
         if store is not None:
-            await store.save_artists(base if similar.waiting else list_key, named)
+            stale = similar.skipped > 0  # (made again the next time)
+            await store.save_artists(base if similar.waiting else list_key, named, stale=stale)
         return named, similar.waiting
 
     async def _top(self, catalog: Catalog, artist: CatalogArtist) -> tuple[CatalogTrack, ...]:
@@ -1836,13 +2171,25 @@ class Radio:
     ) -> None:
         """The artists listed as similar, each with the catalog's artist of that name - not
         asked for an artist the library has: that one is shown as the library's. ``ref``:
-        the artist's catalog item, when known (its top songs tell ListenBrainz who it is)."""
+        the artist's catalog item, when known (its top songs tell ListenBrainz who it is). A
+        joined name the catalog has no artist of: the artists similar to its names that it
+        has (``_parts``), in turn, none of those names among them."""
         assert self.similarity is not None
-        listed = await self.similarity.artists(
-            key, name, SIMILAR_ARTISTS, lambda: self._titles(catalog, name, ref)
-        )
-        found.waiting = listed.waiting
-        found.found = list(await self._named(catalog, name, listed.items))
+        similarity = self.similarity
+        parts = await self._parts(catalog, name, ref)
+
+        async def of(part: str, artist: CatalogArtist | None) -> Listed[str]:
+            known = artist.ref if artist is not None else None
+            return await similarity.artists(
+                key, part, SIMILAR_ARTISTS, lambda: self._titles(catalog, part, known)
+            )
+
+        lists = [await of(part, artist) for part, artist in parts]
+        names = {fold(part) for part, _ in parts}
+        items = [n for n in in_turn([ls.items for ls in lists], fold) if fold(n) not in names]
+        found.waiting = any(ls.waiting for ls in lists)
+        named, found.skipped = await self._named(catalog, name, items[:SIMILAR_ARTISTS])
+        found.found = list(named)
 
     async def _titles(self, catalog: Catalog, name: str, ref: CatalogRef | None) -> list[str]:
         """A few of the artist's top songs in the catalog (they tell ListenBrainz who it is);
@@ -1857,9 +2204,12 @@ class Radio:
             return []
         return [song.title for song in songs[:TITLES]]
 
-    async def _named(self, catalog: Catalog, name: str, others: Sequence[str]) -> tuple[Named, ...]:
-        """Each similar artist once (never the artist itself), with the catalog's artist of
-        its name - not asked for one the library has: that one is shown as the library's."""
+    async def _named(
+        self, catalog: Catalog, name: str, others: Sequence[str]
+    ) -> tuple[tuple[Named, ...], int]:
+        """(Each similar artist once (never the artist itself), with the catalog's artist of
+        its name - not asked for one the library has: that one is shown as the library's -,
+        how many were left out because the catalog stayed busy.)"""
         names: dict[str, str] = {}
         for other in others:
             if _somebody(other) and fold(other) != fold(name):
@@ -1878,8 +2228,8 @@ class Radio:
             if artist is not None:
                 found[at] = (artist.name, artist)
 
-        await _each(len(listed), look_up)
-        return tuple(item for item in found if item is not None)
+        skipped = await self._lookups(len(listed), look_up)
+        return tuple(item for item in found if item is not None), skipped
 
     # --- ListenBrainz's part, added in the background ---------------------------------------
 
@@ -1918,8 +2268,8 @@ class Radio:
                 log.info("radio: ListenBrainz did not answer; its part is added later")
             except CatalogError as exc:
                 log.info("radio: the catalog unavailable: %s", exc.reason)
-                if exc.kind in ("unavailable", "rate_limited"):
-                    self.resting_until = self.clock() + REST_SECONDS
+                if exc.kind in ("unavailable", "rate_limited") and not exc.busy:
+                    self._rest(exc)
             except Exception as exc:
                 log.warning("radio: adding ListenBrainz's part failed: %s", type(exc).__name__)
             finally:
@@ -1996,13 +2346,13 @@ class Radio:
             finally:
                 order.passed(at)
 
-        await _each(len(pairs), look_up)
+        skipped = await self._lookups(len(pairs), look_up)
         theirs = [t for t in found if t is not None]
         merged = _distinct(_in_turn([list(songs), theirs]), seed.track, seed.isrc, seed.song)
         merged = merged[:RADIO_SONGS]
         merged = await self._with_artists(catalog, merged)
         if store is not None:
-            await store.save_songs(key, merged)
+            await store.save_songs(key, merged, stale=skipped > 0)
 
     async def _enrich_similar(
         self,
@@ -2022,11 +2372,13 @@ class Radio:
         )
         known = {fold(n) for n, _ in named}
         self._may_ask_catalog(client, key)
-        theirs = await self._named(catalog, name, [o for o in others if fold(o) not in known])
+        theirs, skipped = await self._named(
+            catalog, name, [o for o in others if fold(o) not in known]
+        )
         merged = tuple(in_turn([list(named), list(theirs)], lambda n: fold(n[0])))
         merged = merged[: max(SIMILAR_ARTISTS, len(named))]
         if store is not None:
-            await store.save_artists(key, merged)
+            await store.save_artists(key, merged, stale=skipped > 0)
         return merged
 
     async def _enrich_artist(
@@ -2053,7 +2405,30 @@ class Radio:
         more: _List[CatalogTrack] = _List()
         await self._artist_list(catalog, key, seed, more)
         if not more.waiting:
-            await store.save_songs(list_key, more.so_far())
+            await store.save_songs(list_key, more.so_far(), stale=more.skipped > 0)
+
+    async def _parts(self, catalog: Catalog, name: str, ref: CatalogRef | None) -> list[Named]:
+        """The artists a radio takes a name for: the artist itself (``ref``: its catalog
+        item, when known). A joined text no catalog artist is named exactly ("Lumen Vale,
+        Orrin Pike" that the library keeps as one artist, no catalog having confirmed its
+        names): those of its names the catalog has an artist of exactly, in the text's
+        order - the sources and the catalog know artists one by one. Only for finding what
+        is similar: nothing is written. The name itself when none is found, or the catalog
+        does not answer."""
+        if ref is not None or not maybe_joined(name):
+            return [(name, CatalogArtist(ref, name) if ref is not None else None)]
+        try:
+            whole = await self._artist(catalog, name)
+            if whole is not None:
+                return [(name, whole)]
+            found: list[Named] = []
+            for part in split_names(name) or ():
+                if _somebody(part) and (artist := await self._artist(catalog, part)):
+                    found.append((artist.name, artist))
+        except CatalogError as exc:
+            log.info("radio: a joined artist's names not told: %s", exc.reason)
+            return [(name, None)]
+        return found or [(name, None)]
 
     async def _artist(self, catalog: Catalog, name: str) -> CatalogArtist | None:
         """The catalog artist of exactly this name: the first one a search for it finds."""
@@ -2061,7 +2436,7 @@ class Radio:
         if not term:
             return None
         try:
-            results = await catalog.search(term, SEARCH_LIMIT)
+            results = await search_only(catalog, term, SEARCH_LIMIT, ARTISTS)
         except CatalogError as exc:
             if exc.kind != "not_found":
                 raise
@@ -2083,6 +2458,10 @@ class Radio:
             return WITHOUT_LASTFM
         return WITH_LISTENBRAINZ if self._listening() else ""
 
+    def _refused(self, key: SecretStr | None) -> bool:
+        """Whether Last.fm refused this key lately (its caller is one without a key)."""
+        return key is not None and self.similarity is not None and self.similarity.refused(key)
+
     async def _choice(self, caller: Caller) -> tuple[SecretStr | None, bool]:
         """The caller's Last.fm key (None without one, when that cannot be told, or when
         Last.fm refuses it: then the caller gets what one without a key gets), and whether
@@ -2094,7 +2473,7 @@ class Radio:
         except Exception as exc:
             log.info("radio: the caller's source not told (%s)", type(exc).__name__)
             source, key = "listenbrainz", None
-        if key is not None and self.similarity is not None and self.similarity.refused(key):
+        if self._refused(key):
             key = None
         return key, source != "navidrome" and (key is not None or self._listening())
 
@@ -2139,10 +2518,16 @@ class CallerKeys:
 
 def _names(seed: Seed) -> list[tuple[str, str]]:
     """A song as the catalog names it; then without its title's qualifiers ("(feat. X)"),
-    and by its first artist alone: a source may know it under either."""
+    and by its first artist alone: a source may know it under either. Last, for a library
+    song's joined credit that no catalog artist confirmed ("Lumen Vale, Orrin Pike" kept as
+    one artist), by the first name of it: tried only when the others are not known."""
     assert seed.title
     titles = dict.fromkeys((seed.title, core_title(seed.title)))
     credits = dict.fromkeys((seed.credit or seed.artist, seed.artist))
+    joined = seed.track is None and seed.ref is None and maybe_joined(seed.artist)
+    first = (split_names(seed.artist) or [""])[0] if joined else ""
+    if _somebody(first):
+        credits.setdefault(first)
     return [(credit, title) for credit in credits for title in titles]
 
 
@@ -2232,25 +2617,89 @@ def _similar_key(catalog: Catalog, name: str) -> str:
     return f"{catalog_scope(catalog)}:radio:similar:{fold(name)}"
 
 
-async def _each(count: int, work: Callable[[int], Awaitable[None]]) -> None:
+async def _each(
+    count: int,
+    work: Callable[[int], Awaitable[None]],
+    *,
+    busy: Callable[[], None] | None = None,
+    left_out: Callable[[int], None] | None = None,
+    limited: Callable[[CatalogError], None] | None = None,
+) -> int:
     """``work`` for each position, begun in order (each takes its turn for the catalog
     itself: ``Radio._slots``). A catalog failure ends the rest and is raised; what was found
-    until then stays."""
+    until then stays. Once a position was done (the catalog answers), not so:
+
+    - a position the catalog failed only for that request (``CatalogError.transient``: no
+      answer in time, the add-on's error) - left out at once, never asked again (an add-on
+      failing under load is not asked more);
+    - a rate limit (``_limits``): the positions still to do are left out, the others kept,
+      and it is told to ``limited``.
+
+    A position the catalog turned away busy (``CatalogError.busy``) is done again once the
+    others are, for ``LATER_SECONDS`` at most together, and left out when still busy then.
+    Each busy or failed answer is told to ``busy``; each position left out to ``left_out``.
+    How many were left out."""
     failed: list[CatalogError] = []
+    stopped: list[CatalogError] = []
+    later: list[int] = []
+    missing: set[int] = set()
+    done: set[int] = set()
 
-    async with anyio.create_task_group() as group:
+    async def each(positions: Iterable[int], again: bool) -> None:
+        async with anyio.create_task_group() as group:
 
-        async def one(at: int) -> None:
-            try:
-                await work(at)
-            except CatalogError as exc:
-                failed.append(exc)
-                group.cancel_scope.cancel()
+            async def one(at: int) -> None:
+                while True:
+                    try:
+                        await work(at)
+                        done.add(at)
+                        return
+                    except CatalogError as exc:
+                        if done and _limits(exc):
+                            stopped.append(exc)
+                            group.cancel_scope.cancel()
+                            return
+                        if done and exc.transient and exc.kind == "unavailable":
+                            missing.add(at)
+                        elif not exc.busy:
+                            failed.append(exc)
+                            group.cancel_scope.cancel()
+                            return
+                    if busy is not None:
+                        busy()
+                    if at in missing:
+                        return
+                    if not again:
+                        later.append(at)
+                        return
+                    await anyio.sleep(LATER_PAUSE)
 
-        for at in range(count):
-            group.start_soon(one, at)
+            for at in positions:
+                group.start_soon(one, at)
+
+    await each(range(count), False)
+    if not failed and not stopped and later:
+        with anyio.move_on_after(LATER_SECONDS):
+            await each(sorted(later), True)
     if failed:
         raise failed[0]
+    if stopped and limited is not None:
+        limited(stopped[0])
+    left = [
+        at for at in range(count) if at not in done and (stopped or at in missing or at in later)
+    ]
+    for at in left:
+        if left_out is not None:
+            left_out(at)
+    return len(left)
+
+
+def _limits(exc: CatalogError) -> bool:
+    """Whether the catalog said to wait: a rate limit, or a "not ready yet" that names a time
+    longer than busy (``CatalogError.retry_after``)."""
+    return exc.kind == "rate_limited" or (
+        exc.kind == "unavailable" and exc.retry_after is not None and not exc.busy
+    )
 
 
 def _radio() -> pacing.Urgency:

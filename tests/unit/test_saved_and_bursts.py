@@ -19,7 +19,7 @@ from shijhon.catalog.model import (
 from shijhon.navidrome.client import NavidromeError
 from shijhon.store import Store
 from shijhon.views.bursts import Burst, Bursts
-from shijhon.views.discographies import Discographies
+from shijhon.views.discographies import STALE_REMAKE_SECONDS, Discographies
 from shijhon.views.library_artists import LibraryArtists
 
 
@@ -213,6 +213,47 @@ async def test_radio_lists_have_their_own_age(tmp_path: Path) -> None:
         now[0] += 6 * 86400  # a week: everything is
         top = await saved.get_songs("demo.xx:top:artist:demo:ar1")
         assert top is not None and not top.fresh
+    finally:
+        await store.close()
+
+
+@pytest.mark.anyio
+async def test_a_stale_radio_list_is_shown_and_made_again_once_half_an_hour_old(
+    tmp_path: Path,
+) -> None:
+    """A radio list saved ``stale`` (lookups left out while the catalog was busy, failing or
+    rate limited) is shown, and made again once it is ``STALE_REMAKE_SECONDS`` old, not on
+    its next request; an empty one is still never saved. A radio age shorter than that is
+    the list's age as for any other."""
+    store = await Store.open(tmp_path / "db.sqlite3")
+    now = [1000.0]
+    saved = Discographies(
+        store, max_age_seconds=7 * 86400, radio_max_age_seconds=86400, clock=lambda: now[0]
+    )
+    song = release_with_tracks().tracks[0]
+    try:
+        await saved.save_songs("demo.xx:radio:song:demo:1", (song,), stale=True)
+        await saved.save_artists("demo.xx:radio:similar:someone", (("Other", None),), stale=True)
+        found = await saved.get_songs("demo.xx:radio:song:demo:1")
+        assert found is not None and found.songs == (song,) and found.fresh
+        now[0] += STALE_REMAKE_SECONDS - 1
+        found = await saved.get_songs("demo.xx:radio:song:demo:1")
+        assert found is not None and found.fresh
+        now[0] += 1
+        found = await saved.get_songs("demo.xx:radio:song:demo:1")
+        assert found is not None and not found.fresh
+        similar = await saved.get_artists("demo.xx:radio:similar:someone")
+        assert similar is not None and not similar.fresh
+        await saved.save_songs("demo.xx:radio:song:demo:2", (), stale=True)
+        assert await saved.get_songs("demo.xx:radio:song:demo:2") is None
+        saved.radio_max_age = 600.0
+        await saved.save_songs("demo.xx:radio:song:demo:3", (song,), stale=True)
+        now[0] += 599
+        found = await saved.get_songs("demo.xx:radio:song:demo:3")
+        assert found is not None and found.fresh
+        now[0] += 1
+        found = await saved.get_songs("demo.xx:radio:song:demo:3")
+        assert found is not None and not found.fresh
     finally:
         await store.close()
 
