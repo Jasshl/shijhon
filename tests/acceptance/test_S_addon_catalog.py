@@ -895,8 +895,10 @@ def test_a_list_whose_lookups_stay_busy_is_saved_without_them_and_made_again(
         client.ok("getSimilarSongs2", {"id": seed})
         assert "; list saved;" in lines[-1] and not radio._making
         aged(world, 61)
+        before = len(lines)
         client.ok("getSimilarSongs2", {"id": seed})
-        assert "list saved (refreshing)" in lines[-1]
+        # (The remake may log its own line before this one is read.)
+        assert any("list saved (refreshing)" in line for line in lines[before:])
         made(world)
     found = client.ok("getSimilarSongs2", {"id": seed})["similarSongs2"].get("song", [])
     ids = [str(s["id"]) for s in found][: len(SIMILAR)]
@@ -966,8 +968,10 @@ def test_a_lookup_that_fails_while_the_others_are_answered_is_left_out_and_nothi
         assert [str(s["id"]) for s in again] == songs
         assert "; list saved;" in lines[-1] and not radio._making
         aged(world)
+        before = len(lines)
         client.ok("getSimilarSongs2", {"id": seed})
-        assert "list saved (refreshing)" in lines[-1]
+        # (The remake may log its own line before this one is read.)
+        assert any("list saved (refreshing)" in line for line in lines[before:])
         made(world)
     assert radio.resting_until < radio.clock()
 

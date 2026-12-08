@@ -28,7 +28,12 @@ def world(
     nd = navidrome_factory()
     nd.create_user(LISTENER, LISTENER_PASSWORD)
     tmp = tmp_path_factory.mktemp("test-song")
-    with delivery_world(nd, tmp, catalog=Replay().catalog(), max_wait_seconds=6.0) as w:
+    # (No warm-ahead: a listener's play in an earlier test would ask the later test's
+    # add-on for the next songs two seconds on, and its remembered miss would be the
+    # listener's own.)
+    with delivery_world(
+        nd, tmp, catalog=Replay().catalog(), max_wait_seconds=6.0, warm_ahead_depth=0
+    ) as w:
         w.app.dashboard.attempts.limit = 10_000
         yield w
 
