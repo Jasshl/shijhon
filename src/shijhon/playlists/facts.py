@@ -118,7 +118,7 @@ class Tags:
         self.pace = AsyncLimiter(CONCURRENCY, 1)
 
     async def cached(
-        self, keys: Iterable[tuple[str, str]], source: TagsSource
+        self, keys: Iterable[tuple[str, str]], source: TagsSource, *, max_age: float = TAG_TTL
     ) -> dict[tuple[str, str], tuple[list[str], bool]]:
         """The cached tags of each key for this source, and whether they are recent enough
         not to be asked again. Old ones are kept for when they cannot be asked again; for
@@ -148,7 +148,7 @@ class Tags:
                 if isinstance(tags, list):
                     tags = [t for t in tags if isinstance(t, str)][:TAGS_KEPT]
                     rows[row["source"]][key] = (tags, float(row["fetched"]))
-        recent = time.time() - TAG_TTL
+        recent = time.time() - max_age
         found: dict[tuple[str, str], tuple[list[str], bool]] = {}
         for key in wanted:
             own = rows[source].get(key)
@@ -251,6 +251,7 @@ class Facts:
         self.tags: dict[tuple[str, str], list[str]] = {}  # recent, or asked now
         self.stale: dict[tuple[str, str], list[str]] = {}  # older: until asked again
         self.song_tags: dict[str, list[str]] = {}
+        self.artist_votes: dict[str, dict[str, int]] = {}
         self.sound: dict[str, SongSound] = {}
         self.sources: dict[str, Source] = {}
         # Library songs the sound analyzer suggested, by how.
@@ -333,7 +334,12 @@ class Facts:
             return None
 
     async def lookup_tags(
-        self, tracks: Sequence[Track], *, cached_only: bool = False, budget: float | None = None
+        self,
+        tracks: Sequence[Track],
+        *,
+        cached_only: bool = False,
+        budget: float | None = None,
+        max_age: float = TAG_TTL,
     ) -> None:
         """Tags for the songs, cached ones first. ``cached_only`` asks the source for
         nothing; ``budget`` is the most seconds the requests may take together. Old cached
@@ -344,7 +350,7 @@ class Facts:
         songs = {t.id: (tag_key(t.artist, t.title), tag_key(t.artist)) for t in tracks}
         wanted = {k for pair in songs.values() for k in pair} - self.tags.keys()
         for key, (tags, recent) in (
-            await self.service.tags.cached(wanted, self.tag_source)
+            await self.service.tags.cached(wanted, self.tag_source, max_age=max_age)
         ).items():
             (self.tags if recent else self.stale)[key] = tags
         fetched: dict[tuple[str, str], list[str]] = {}
@@ -394,8 +400,19 @@ class Facts:
                 own, artists = found.get(at, ([], []))
                 song, artist = songs[track.id]
                 fetched[song] = musicbrainz_tags(own, track.artist)
-                if artists and artist not in self.tags:
-                    fetched.setdefault(artist, musicbrainz_tags(artists, track.artist))
+                if artists:
+                    accepted = musicbrainz_tags(artists, track.artist)
+                    if artist not in self.tags:
+                        fetched.setdefault(artist, accepted)
+                    # Preserve vote counts for the discovery profile. Curation
+                    # still uses the recording's tags before the artist's.
+                    votes: dict[str, int] = {}
+                    for label, count in artists:
+                        name = " ".join(label.split()).casefold()
+                        if name in accepted:
+                            votes.setdefault(fold(name), count)
+                    if votes:
+                        self.artist_votes[track.id] = votes
 
     async def lastfm_tags(
         self,

@@ -419,7 +419,7 @@ def test_transport_errors_do_not_retry_or_echo(
         b'{"state":1,"state":2}',
         b'{"value":1e9999}',
         b"\xff",
-        b"x" * (1024 * 1024 + 1),
+        pytest.param(b"x" * (1024 * 1024 + 1), id="oversized"),
     ],
 )
 def test_invalid_or_oversized_response_body_is_bounded_and_hidden(
@@ -536,7 +536,7 @@ def test_ids_cannot_change_endpoint_or_include_token(
         b'{"prompt":"a","prompt":"b"}',
         b'{"prompt":NaN}',
         b"\xff",
-        b"x" * (256 * 1024 + 1),
+        pytest.param(b"x" * (256 * 1024 + 1), id="oversized"),
     ],
 )
 def test_input_file_is_strict_and_bounded(skill: ModuleType, tmp_path: Path, body: bytes) -> None:
@@ -706,9 +706,9 @@ def test_require_all_is_accepted_only_as_a_boolean_for_explicit_tracks(skill: Mo
             skill.validate_create(bad)
 
 
-def test_explicit_tracks_are_their_own_count_in_the_client(skill: ModuleType) -> None:
+def test_client_keeps_a_larger_explicit_playlist_target(skill: ModuleType) -> None:
     tracks = [{"artist": "A", "title": "One"}, {"artist": "B", "title": "Two"}]
     assert skill.validate_create({"name": "N", "tracks": tracks})["count"] == 2
-    assert skill.validate_create({"name": "N", "tracks": tracks, "count": 30})["count"] == 2
+    assert skill.validate_create({"name": "N", "tracks": tracks, "count": 30})["count"] == 30
     assert skill.validate_create({"name": "N", "tracks": tracks, "count": 2})["count"] == 2
     assert skill.validate_create({"prompt": "quiet"})["count"] == 30

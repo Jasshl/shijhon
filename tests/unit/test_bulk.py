@@ -35,6 +35,7 @@ from shijhon.delivery.traces import Departure
 from shijhon.proxy.params import RestCall
 from shijhon.store import Store
 from tests.harness.library import tone
+from tests.unit.database import open_store
 
 
 class Body(httpx.AsyncByteStream):
@@ -120,7 +121,7 @@ class Server:
 async def world(
     tmp_path: Path, count: int = 1, cached: bool = False
 ) -> AsyncIterator[tuple[BulkAcquisition, list[Source], list[Server]]]:
-    store = await Store.open(tmp_path / "state.sqlite3")
+    store = await open_store(tmp_path / "state.sqlite3")
     registry = SourceRegistry(store, limits=Limits(0, 4, 0))
     servers = [Server() for _ in range(count)]
     for index in range(count):

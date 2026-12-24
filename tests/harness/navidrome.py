@@ -34,7 +34,7 @@ from typing import Any
 import httpx
 
 from tests.harness.paths import cache_dir, file_lock
-from tests.harness.subsonic import SubsonicClient
+from tests.harness.subsonic import TLS, SubsonicClient
 
 PINNED_VERSION = "0.65.0"
 # From navidrome_checksums.txt of the v0.65.0 release.
@@ -312,7 +312,9 @@ class NavidromeInstance:
                 raise RuntimeError(f"navidrome exited:\n{self.log_path.read_text()[-4000:]}")
             try:
                 # (Its heartbeat is at the root, also with a BaseURL.)
-                answered = httpx.get(f"{self.origin}/ping", timeout=1).status_code == 200
+                answered = (
+                    httpx.get(f"{self.origin}/ping", verify=TLS, timeout=1).status_code == 200
+                )
                 if answered and ended(self._alive):
                     continue  # another process answered on its port: the branch above retries
                 if answered:
@@ -375,6 +377,7 @@ class NavidromeInstance:
     def create_admin(self) -> None:
         response = httpx.post(
             f"{self.base_url}/auth/createAdmin",
+            verify=TLS,
             json={"username": self.admin_user, "password": self.admin_password},
             timeout=10,
         )
@@ -383,6 +386,7 @@ class NavidromeInstance:
     def login(self, user: str | None = None, password: str | None = None) -> dict[str, Any]:
         response = httpx.post(
             f"{self.base_url}/auth/login",
+            verify=TLS,
             json={
                 "username": user or self.admin_user,
                 "password": password or self.admin_password,
@@ -399,7 +403,7 @@ class NavidromeInstance:
             self._jwt = self.login()["token"]
         headers = {"x-nd-authorization": f"Bearer {self._jwt}"}
         response = httpx.request(
-            method, f"{self.base_url}/api/{path}", headers=headers, timeout=30, **kwargs
+            method, f"{self.base_url}/api/{path}", verify=TLS, headers=headers, timeout=30, **kwargs
         )
         response.raise_for_status()
         return response
@@ -414,6 +418,7 @@ class NavidromeInstance:
         token = self.login(user, password)["token"]
         response = httpx.post(
             f"{self.base_url}/api/player",
+            verify=TLS,
             headers={"x-nd-authorization": f"Bearer {token}"},
             json={"name": name, "client": name, "apiKey": key},
             timeout=30,
@@ -425,6 +430,7 @@ class NavidromeInstance:
         token = self.login(user, password)["token"]
         response = httpx.delete(
             f"{self.base_url}/api/player/{player_id}",
+            verify=TLS,
             headers={"x-nd-authorization": f"Bearer {token}"},
             timeout=30,
         )

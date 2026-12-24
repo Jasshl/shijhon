@@ -43,6 +43,7 @@ class Saved:
 class SavedSongs:
     songs: tuple[CatalogTrack, ...]
     fresh: bool
+    seed_artist: str = ""  # song radio only, so a saved list needs no seed lookup
 
 
 # A similar artist by name, with the catalog's artist of that name when it has one.
@@ -102,8 +103,16 @@ class Discographies:
         return Saved(*found) if found is not None else None
 
     async def get_songs(self, key: str) -> SavedSongs | None:
-        found = await self._read(key, track_from_data, "song")
-        return SavedSongs(*found) if found is not None else None
+        seed_artist = ""
+
+        def song(item: dict[str, Any]) -> CatalogTrack:
+            nonlocal seed_artist
+            if not seed_artist and isinstance(item.get("seed_artist"), str):
+                seed_artist = item["seed_artist"]
+            return track_from_data(item)
+
+        found = await self._read(key, song, "song")
+        return SavedSongs(*found, seed_artist) if found is not None else None
 
     async def get_artists(self, key: str) -> SavedArtists | None:
         found = await self._read(key, _named, "artist")
@@ -161,7 +170,12 @@ class Discographies:
         await self._write(key, [release_data(r) for r in releases])
 
     async def save_songs(
-        self, key: str, songs: tuple[CatalogTrack, ...], *, stale: bool = False
+        self,
+        key: str,
+        songs: tuple[CatalogTrack, ...],
+        *,
+        stale: bool = False,
+        seed_artist: str = "",
     ) -> None:
         """A list of songs. A radio of none is never saved: nothing known now may be known
         on the next request (what was saved before stays, refreshed as an old list).
@@ -169,7 +183,10 @@ class Discographies:
         ``STALE_REMAKE_SECONDS`` old)."""
         if not songs and self._radio(key):
             return
-        await self._write(key, [track_data(t) for t in songs], stale=stale)
+        data = [track_data(t) for t in songs]
+        if data and seed_artist:
+            data[0]["seed_artist"] = seed_artist
+        await self._write(key, data, stale=stale)
 
     async def save_artists(
         self, key: str, artists: tuple[Named, ...], *, stale: bool = False

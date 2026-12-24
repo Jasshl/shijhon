@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import httpx
 
-from shijhon.delivery import conditions, hls
+from shijhon.delivery import hls
 from shijhon.delivery.addon import AddonError, StreamInfo, Wanted
 from shijhon.delivery.dash import CapacityLease
 from shijhon.delivery.formed import Final
@@ -262,7 +262,7 @@ class Opened:
     # when this request found it: not the add-on's time.
     waited: float = 0.0
     # A DASH link's file served at once (an MP4 of its segments): its audio is copied out
-    # as this ("flac", "aac", "alac", "mp3") for the library (``Dash.copied_out``).
+    # as this ("flac", "aac", "alac", "mp3") for the library (``dash.copy_out``).
     remux: str | None = None
     # Its bytes as they come from the add-on, kept once it goes to a client
     # (``delivery/retain.py``: ``accept``); None: not kept.
@@ -430,11 +430,6 @@ MIN_PREPARING_WAIT = 0.5
 HEAD_BYTES = 4096
 
 
-def _strong(etag: str | None) -> str | None:
-    """A strong entity tag, or None."""
-    return conditions.strong(etag)
-
-
 def _wire(headers: dict[str, str]) -> list[tuple[bytes, bytes]]:
     """A request's headers as they are sent: each value's characters as the bytes they
     were read from (an entity tag passed on is the add-on's own, byte for byte)."""
@@ -447,15 +442,6 @@ def known_of(pin: Pin) -> Known:
         pin.size, pin.etag, pin.source.id, pin.track_id, pin.kind, pin.kbps, pin.info.url,
         pin.content_type, pin.head, pin.final, pin.plain,
     )  # fmt: skip
-
-
-def _closer(body: AsyncIterator[bytes]) -> Callable[[], Awaitable[None]]:
-    async def close() -> None:
-        aclose = getattr(body, "aclose", None)
-        if aclose is not None:
-            await aclose()
-
-    return close
 
 
 async def _link(source: Source, track_id: str, preparing: list[float]) -> StreamInfo:

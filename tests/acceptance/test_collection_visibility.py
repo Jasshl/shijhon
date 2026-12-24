@@ -15,7 +15,7 @@ import pytest
 from defusedxml import ElementTree
 
 import shijhon.collection.native as native_module
-from shijhon.collection.policy import default_profile_id
+from shijhon.collection.policy import library_profile_id
 from shijhon.collection.visibility import Visibility
 from shijhon.proxy.params import RestCall
 from shijhon.views.answers import library_answer
@@ -48,18 +48,22 @@ class World:
                 return response
             time.sleep(0.05)
 
-    def set_mode(self, name: str, mode: str) -> None:
-        selected = {"saved": "shijhon", "all": "all", "original": "original"}[mode]
+    def select(self, name: str, *, everything: bool) -> None:
+        """``name``'s Your library by hand: every song, or only the originals (the other
+        songs removed, as the fixture has it)."""
+        owner = self.users[name]
 
         async def update() -> None:
             await self.app.store.execute(
-                (
-                    "INSERT INTO collection_preferences VALUES (?,?,0) ON "
-                    "CONFLICT(owner_id) DO UPDATE SET "
-                    "active_profile_id=excluded.active_profile_id"
-                ),
-                [self.users[name], selected],
+                "DELETE FROM collection_membership WHERE owner_id=? AND profile_id=?",
+                [owner, library_profile_id(owner)],
             )
+            for song in self.app.songs:
+                if everything or song["id"] not in self.app.originals:
+                    await self.app.store.execute(
+                        "INSERT INTO collection_membership VALUES (?,?,'1',?,?,1,'removed')",
+                        [owner, library_profile_id(owner), "native:" + song["id"], int(everything)],
+                    )
 
         self.proxy.call(update)
 
@@ -129,11 +133,7 @@ def test_native_exact_pages_modes_partial_album_and_direct_playlist(world: World
         expected[0]["id"],
         hidden["id"],
     ]
-    world.set_mode("first", "all")
     assert world.native("first", "song", params).headers["x-total-count"] == str(len(expected))
-    world.set_mode("first", "original")
-    assert world.native("first", "song", params).headers["x-total-count"] == str(len(expected))
-    world.set_mode("first", "all")
 
 
 def test_json_xml_sync_library_lists_random_and_user_isolation(world: World) -> None:
@@ -176,7 +176,7 @@ def test_json_xml_sync_library_lists_random_and_user_isolation(world: World) -> 
     async def save() -> None:
         await world.app.store.execute(
             "INSERT OR REPLACE INTO collection_membership VALUES (?, ?, '1', ?,1,1,'save')",
-            [world.users["first"], default_profile_id(world.users["first"]), "native:" + hidden],
+            [world.users["first"], library_profile_id(world.users["first"]), "native:" + hidden],
         )
 
     world.proxy.call(save)
@@ -456,8 +456,8 @@ def test_selected_list_duration_complete_details_direct_errors_and_xml_parity(wo
     ]
     expected_duration = int(sum(s["duration"] for s in selected_songs))
     assert expected_duration != sum(int(s["duration"]) for s in selected_songs)
-    # Earlier tests may have enabled one catalog candidate; Original remains stable.
-    world.set_mode("first", "original")
+    # Earlier tests may have enabled one catalog candidate; only the originals here.
+    world.select("first", everything=False)
     listed = proxied.ok("getAlbumList2", {"type": "alphabeticalByName", "size": 500})["albumList2"][
         "album"
     ]
@@ -474,20 +474,7 @@ def test_selected_list_duration_complete_details_direct_errors_and_xml_parity(wo
             direct.request("getAlbum", {"id": "unknown-native-fixture"}, fmt=fmt)
         )
 
-    async def enable_all() -> None:
-        for song in world.app.songs:
-            if song["id"] not in world.app.originals:
-                await world.app.store.execute(
-                    "INSERT OR REPLACE INTO collection_membership VALUES (?,?,'1',?,1,1,'parity')",
-                    [
-                        world.users["first"],
-                        default_profile_id(world.users["first"]),
-                        "native:" + song["id"],
-                    ],
-                )
-
-    world.proxy.call(enable_all)
-    world.set_mode("first", "all")
+    world.select("first", everything=True)
     for fmt in ("json", "xml"):
         for method, params in (
             ("getIndexes", {}),
@@ -566,7 +553,7 @@ def test_direct_library_hook_retains_fresh_refusal_without_second_native_login(
 
 def test_direct_partial_details_keep_fresh_caller_annotations(world: World) -> None:
     client = world.nd.client("first", "fixture-password").with_base(world.proxy.base_url)
-    world.set_mode("first", "original")
+    world.select("first", everything=False)
     album_id = next(s["albumId"] for s in world.app.songs if s["id"] in world.app.originals)
     before = client.ok("getAlbum", {"id": album_id})["album"]
     song = before["song"][0]["id"]
@@ -588,13 +575,12 @@ def test_direct_partial_details_keep_fresh_caller_annotations(world: World) -> N
     finally:
         client.ok("setRating", {"id": album_id, "rating": 0})
         client.ok("unstar", {"id": song})
-        world.set_mode("first", "all")
 
 
 def test_random_genre_comparison_matches_navidrome_case_insensitivity(world: World) -> None:
     direct = world.nd.client("first", "fixture-password")
     client = direct.with_base(world.proxy.base_url)
-    world.set_mode("first", "original")
+    world.select("first", everything=False)
     try:
         params = {"genre": "fIcTiOn", "size": 500}
         expected = direct.ok("getRandomSongs", params)["randomSongs"]["song"]
@@ -602,7 +588,7 @@ def test_random_genre_comparison_matches_navidrome_case_insensitivity(world: Wor
         actual = client.ok("getRandomSongs", params)["randomSongs"]["song"]
         assert {s["id"] for s in actual} == {s["id"] for s in expected} & world.app.originals
     finally:
-        world.set_mode("first", "all")
+        world.select("first", everything=False)
 
 
 def test_complete_genre_answers_preserve_native_limit_dependent_order(world: World) -> None:
@@ -611,22 +597,7 @@ def test_complete_genre_answers_preserve_native_limit_dependent_order(world: Wor
     direct = world.nd.client("first", "fixture-password", headers={"host": "music.test"})
     client = direct.with_base(world.proxy.base_url)
 
-    async def enable_all() -> None:
-        for song in world.app.songs:
-            await world.app.store.execute(
-                (
-                    "INSERT OR REPLACE INTO collection_membership "
-                    "VALUES (?,?,'1',?,1,1,'genre-parity')"
-                ),
-                [
-                    world.users["first"],
-                    default_profile_id(world.users["first"]),
-                    "native:" + song["id"],
-                ],
-            )
-
-    world.proxy.call(enable_all)
-    world.set_mode("first", "all")
+    world.select("first", everything=True)
     # Fetching a canonical source of 500
     # must not replace a fully selected request's native LIMIT-dependent tie order.
     for fmt in ("json", "xml"):
@@ -895,7 +866,7 @@ def test_native_artist_roles_maincredit_stats_and_count_sort(
                 [owner],
             )
             await app.store.execute(
-                "INSERT INTO collection_preferences VALUES (?,'roles',1)", [owner]
+                "INSERT INTO collection_preferences VALUES (?,'roles',1,'whole')", [owner]
             )
             for song in selected:
                 await app.store.execute(
@@ -968,7 +939,7 @@ def test_rest_artist_indexes_and_role_counts_match_navidrome_configuration(
                 [owner],
             )
             await app.store.execute(
-                "INSERT INTO collection_preferences VALUES (?,'roles',1)", [owner]
+                "INSERT INTO collection_preferences VALUES (?,'roles',1,'whole')", [owner]
             )
             for song in songs:
                 if song["album"] != "Hidden main credit":

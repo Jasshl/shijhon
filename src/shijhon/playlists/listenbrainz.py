@@ -46,6 +46,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import time
 from collections import Counter, OrderedDict
@@ -61,13 +62,14 @@ from async_lru import alru_cache
 
 from shijhon.config import ListenBrainzSettings
 from shijhon.delivery.netpolicy import USER_AGENT
-from shijhon.matching.normalize import core_title, featured_names, fold
+from shijhon.matching.normalize import core_title, credit_names, featured_names, fold, lead_credit
 from shijhon.playlists.model import is_text
 
 log = logging.getLogger(__name__)
 
 API = "https://api.listenbrainz.org"
 LABS = "https://labs.api.listenbrainz.org"
+MUSICBRAINZ = "https://musicbrainz.org/ws/2"
 # Labs' algorithms (the names it accepts): sessions over about twenty years of listens.
 SONGS_ALGORITHM = "session_based_days_7500_session_300_contribution_5_threshold_15_limit_50_skip_30"
 ARTISTS_ALGORITHM = (
@@ -110,7 +112,7 @@ class ListeningUnavailable(Exception):
 
 
 class _Refused(Exception):
-    """The token was refused (the metadata lookup only)."""
+    """The token was refused for metadata or an artist's top recordings."""
 
 
 class _Missing(Exception):
@@ -214,13 +216,21 @@ def _tagged(rows: Any) -> Tagged:
 def _score(row: dict[str, Any]) -> float:
     try:
         score = float(row.get("score") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
-    return score if score > 0 else 0.0
+    return score if math.isfinite(score) and score > 0 else 0.0
 
 
 def _song_key(artist: str, title: str) -> tuple[str, str]:
     return fold(artist), fold(title)
+
+
+def _top_songs(rows: list[tuple[str, str, int]]) -> list[tuple[str, str, int]]:
+    best: dict[str, tuple[str, str, int]] = {}
+    for artist, title, count in sorted(rows, key=lambda r: (-r[2], r[1])):
+        if artist and title and count >= 0:
+            best.setdefault(core_title(title), (artist, title, count))
+    return list(best.values())[:25]
 
 
 class ListenBrainz:
@@ -305,6 +315,11 @@ class ListenBrainz:
             self._songs.put(wanted, found)
         return found[:limit], keep
 
+    async def lookup_songs(self, songs: Sequence[tuple[str, str]]) -> None:
+        """Prime exact recording IDs so related lookups share a batch request."""
+        for start in range(0, len(songs), LOOKUP_ROWS):
+            await self._lookup(tuple(songs[start : start + LOOKUP_ROWS]))
+
     async def similar_to_many(
         self, songs: Sequence[tuple[str, str]], found: MutableMapping[int, Similar]
     ) -> None:
@@ -313,8 +328,7 @@ class ListenBrainz:
         go in one request. Songs ListenBrainz does not know have none; a failure ends the
         rest."""
         self._token_check()
-        for start in range(0, len(songs), LOOKUP_ROWS):
-            await self._lookup(tuple(songs[start : start + LOOKUP_ROWS]))
+        await self.lookup_songs(songs)
         for at, song in enumerate(songs):
             if similar := await self.similar_songs([song], LOOKUP_ROWS * 2):
                 found[at] = similar
@@ -485,12 +499,7 @@ class ListenBrainz:
                 token=self.settings.api_token(),
             )
         except _Refused:
-            if self._refused != fingerprint:
-                self._refused = fingerprint
-                log.warning(
-                    "listenbrainz: the token was refused; enter a valid one on the"
-                    " ListenBrainz page (songs are looked up without it meanwhile)"
-                )
+            self._token_refused(fingerprint)
             raise
         if not isinstance(data, dict):
             raise self._failed("an unreadable answer")
@@ -564,6 +573,10 @@ class ListenBrainz:
         return votes.most_common(1)[0][0] if votes else None
 
     async def _ask_similar_artists(self, mbid: str) -> tuple[str, ...]:
+        return tuple(name for _, name, _ in await self.neighbors(mbid))
+
+    async def neighbors(self, mbid: str) -> list[tuple[str, str, float]]:
+        """Similar artists with their IDs and scores relative to the strongest match."""
         data = await self._request(
             "GET",
             f"{LABS}/similar-artists/json",
@@ -572,13 +585,182 @@ class ListenBrainz:
         if not isinstance(data, list):
             raise self._failed("an unreadable answer")
         rows = [r for r in data if isinstance(r, dict) and r.get("artist_mbid") != mbid]
-        found: dict[str, str] = {}
+        top = max((_score(r) for r in rows), default=0.0) or 1.0
+        found: dict[str, tuple[str, str, float]] = {}
         for row in sorted(rows, key=lambda r: -_score(r)):
             if name := clean(row.get("name")):
-                found.setdefault(fold(name), name)
-        return tuple(found.values())
+                found.setdefault(
+                    fold(name), (_mbid(row.get("artist_mbid")), name, _score(row) / top)
+                )
+        return list(found.values())
+
+    async def artist_id(self, name: str, titles: Sequence[str]) -> str:
+        """Prefer the credit of a known song. A cold start can give just a name."""
+        if titles and (found := await self._artist_ids(name, tuple(titles[:TITLES]))):
+            return found
+        if titles:  # no recording confirmed this name
+            return ""
+        phrase = name.replace("\\", "\\\\").replace('"', '\\"')
+        data = await self._request(
+            "GET",
+            f"{MUSICBRAINZ}/artist",
+            params={"query": f'artist:"{phrase}"', "limit": "10", "fmt": "json"},
+            rests=False,
+        )
+        artists = data.get("artists") if isinstance(data, dict) else None
+        if not isinstance(artists, list):
+            raise ListeningUnavailable
+        return next(
+            (
+                _mbid(artist.get("id"))
+                for artist in artists
+                if isinstance(artist, dict) and fold(clean(artist.get("name"))) == fold(name)
+            ),
+            "",
+        )
+
+    async def recording_leads(self, names: Names) -> list[tuple[str, str] | None]:
+        """Return the first credited artist and ID from an exact recording lookup."""
+        leads: list[tuple[str, str] | None] = []
+        for row in await self._lookup(names):
+            if not row or not row.artists or not row.credit:
+                leads.append(None)
+                continue
+            names_in_credit = credit_names(row.credit)
+            # A single artist's name can contain a separator.
+            if len(row.artists) == 1:
+                name = row.credit
+            elif len(names_in_credit) == len(row.artists):
+                name = names_in_credit[0]
+            else:
+                leads.append(None)
+                continue
+            leads.append((lead_credit(name), row.artists[0]))
+        return leads
+
+    async def artist_listeners(self, ids: list[str]) -> dict[str, int | None]:
+        """Distinct listeners of each artist. A missing count says nothing about reach."""
+        data = await self._request(
+            "POST", f"{API}/1/popularity/artist", body={"artist_mbids": ids}, rests=False
+        )
+        if not isinstance(data, list):
+            raise ListeningUnavailable
+        result: dict[str, int | None] = {}
+        for row in data:
+            if not isinstance(row, dict) or (artist := _mbid(row.get("artist_mbid"))) not in ids:
+                continue
+            count = row.get("total_user_count")
+            if count is None or (type(count) is int and count >= 0):
+                result[artist] = count
+        return result
+
+    async def popularity(self, names: Sequence[tuple[str, str]]) -> list[int]:
+        """Total listens for a batch of songs. Unknown recordings have no listens."""
+        result: list[int] = []
+        for start in range(0, len(names), LOOKUP_ROWS):
+            rows = await self._lookup(tuple(names[start : start + LOOKUP_ROWS]))
+            ids = sorted({r.mbid for r in rows if r is not None})
+            counts = await self._counts(ids) if ids else {}
+            result.extend(counts.get(row.mbid, 0) if row else 0 for row in rows)
+        return result
+
+    async def _counts(self, ids: list[str]) -> dict[str, int]:
+        data = await self._request(
+            "POST", f"{API}/1/popularity/recording", body={"recording_mbids": ids}, rests=False
+        )
+        if not isinstance(data, list):
+            raise ListeningUnavailable
+        return {
+            _mbid(row.get("recording_mbid")): count
+            for row in data
+            if isinstance(row, dict)
+            and isinstance(count := row.get("total_listen_count"), int)
+            and count >= 0
+        }
+
+    async def top_songs(self, mbid: str) -> list[tuple[str, str, int]]:
+        """An artist's most played recordings, one per title. Without an accepted
+        token, combine official MusicBrainz recordings with public listen counts.
+        Only the ListenBrainz API ever receives a token.
+        """
+        if not _mbid(mbid):
+            return []
+        self._token_check()
+        token = self.settings.api_token()
+        fingerprint = self._token
+        if token and self._refused != fingerprint:
+            try:
+                data = await self._request(
+                    "GET",
+                    f"{API}/1/popularity/top-recordings-for-artist/{mbid}",
+                    token=token,
+                    rests=False,
+                )
+            except _Refused:
+                self._token_refused(fingerprint)
+            except _TooLarge:
+                pass
+            else:
+                if isinstance(data, list):
+                    return _top_songs(
+                        [
+                            (
+                                clean(r.get("artist_name")),
+                                clean(r.get("recording_name")),
+                                count
+                                if isinstance(count := r.get("total_listen_count"), int)
+                                else 0,
+                            )
+                            for r in data
+                            if isinstance(r, dict)
+                        ]
+                    )
+        query = (
+            f"arid:{mbid} AND status:official AND primarytype:(album OR single OR ep)"
+            " AND NOT secondarytype:(live OR compilation OR remix OR demo OR dj-mix"
+            " OR mixtape/street) AND video:false"
+        )
+        songs: list[tuple[str, str, int]] = []
+        for offset in range(0, 400, 100):
+            page = await self._request(
+                "GET",
+                f"{MUSICBRAINZ}/recording",
+                params={"query": query, "limit": "100", "offset": str(offset), "fmt": "json"},
+                rests=False,
+            )
+            rows = page.get("recordings") if isinstance(page, dict) else None
+            if not isinstance(rows, list):
+                raise ListeningUnavailable
+            names: dict[str, tuple[str, str]] = {}
+            for row in rows:
+                if not isinstance(row, dict) or not (ident := _mbid(row.get("id"))):
+                    continue
+                credits = row.get("artist-credit")
+                if isinstance(credits, list):
+                    artist = clean(
+                        "".join(
+                            str(c.get("name") or "") + str(c.get("joinphrase") or "")
+                            for c in credits
+                            if isinstance(c, dict)
+                        )
+                    )
+                    names[ident] = (artist, clean(row.get("title")))
+            if names:
+                counts = await self._counts(list(names))
+                songs.extend((*name, counts.get(key, 0)) for key, name in names.items())
+            if len(rows) < 100 or page.get("count") == offset + len(rows):
+                break
+        return _top_songs(songs)
 
     # --- the token --------------------------------------------------------------------------
+
+    def _token_refused(self, fingerprint: str) -> None:
+        if self._refused != fingerprint:
+            self._refused = fingerprint
+            log.warning(
+                "listenbrainz: the token was refused; enter a valid one on the"
+                " ListenBrainz page (songs are looked up without it meanwhile)"
+            )
 
     def token_fingerprint(self) -> str:
         """Tells tokens apart ("" without one) without being the token: what was saved

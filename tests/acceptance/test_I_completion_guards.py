@@ -40,6 +40,7 @@ from shijhon.cleanup import OldIds
 from shijhon.dashboard import library
 from shijhon.fill.fills import FILES_CHANGED, NOT_COMPLETED, ChoiceRefused, Decision, Fills
 from shijhon.fill.refresh import Refresh
+from shijhon.fill.repair import inspect_album
 from shijhon.fill.track_lists import TrackLists
 from shijhon.matching.matcher import Matcher, clashes, complete_by_tags, confirm
 from shijhon.placeholders.engine import MaterializeError, Removal, Statements
@@ -56,6 +57,7 @@ from tests.harness.engine import (
 )
 from tests.harness.library import Album, Track, write_album
 from tests.harness.navidrome import NavidromeInstance
+from tests.unit.upgrades import before_0052, before_0053
 
 
 @pytest.fixture(scope="module")
@@ -770,6 +772,10 @@ def as_schema_46(database: Path, planned: str, written_ref: str) -> None:
             "INSERT OR REPLACE INTO saved_settings VALUES ('fill', 'library_pass', '\"dry_run\"',"
             " 0, 'admin')"
         )
+        # (Before 0053: no taste tables.)
+        before_0053(conn)
+        # (Before 0052: the earlier built-in libraries.)
+        before_0052(conn)
         # (Before 0051: no album grouping noted.)
         conn.execute("DROP TABLE album_grouping")
         # (Before 0048: no album pass.)
@@ -885,3 +891,101 @@ async def test_the_upgrade_keeps_plans_written_songs_and_unfinished_replacements
         assert await fills.replacements.unfinished(changed_id) is None
         assert (await match(parts, changed_id))["outcome"] == "filled"
         assert await numbers(parts, changed_id) == [1, 2, 3, 4]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("all_gone", [False, True])
+async def test_repair_missing_preserves_the_surviving_album(
+    navidrome: NavidromeInstance,
+    tmp_path: Path,
+    all_gone: bool,
+) -> None:
+    state = tmp_path
+    title = f"I Repair {all_gone}"
+    paths = write_album(
+        navidrome.music,
+        Album(
+            EDITIONS_ARTIST, title, tuple(Track(f"{title} Song {n}", n, seconds=3) for n in (1, 2))
+        ),
+    )
+    navidrome.scan(full=True)
+    ident = owned_album_id(navidrome, title)
+    release = edition(f"repair-{int(all_gone)}", 4, title)
+    async with engine_for(navidrome, state) as parts:
+        fills = fills_for(parts.engine, parts.store, parts.navidrome, release)
+        await shown_with(fills, ident, release)
+        await fills.fill_album(ident, "a test")
+        for path in paths if all_gone else paths[1:]:
+            path.unlink()
+        navidrome.scan(full=True)
+        refresh = Refresh(parts.store, parts.navidrome, parts.engine, Editions(release))
+        lists = TrackLists(parts.store, refresh, fills)
+        now = time.time() + 40 * 86400
+        lists.clock = lambda: now
+        counts = await lists.run(run_seconds=21600)
+        assert counts and counts.get("refused") == 1
+        gaps = await inspect_album(parts.store, parts.navidrome, ident, str(release.ref))
+        assert gaps and not gaps.blocked
+        assert gaps.titles == [
+            t.title for t in (release.tracks[:2] if all_gone else release.tracks[1:2])
+        ]
+        assert not await lists.run(run_seconds=21600)
+        if all_gone:
+            # Previously flagged albums have no fingerprint. Recheck soon, never write yet.
+            await parts.store.execute(
+                "UPDATE release_refreshes SET reason=? WHERE ref=?",
+                [FILES_CHANGED, str(release.ref)],
+            )
+            counts = await lists.run(run_seconds=21600)
+            assert counts and counts.get("refused") == 1
+            assert not await lists.run(run_seconds=21600)
+            now += 7200
+            counts = await lists.run(run_seconds=21600)
+            assert counts and counts.get("added") == 2, counts
+        else:
+            await fills.keep_as_is(ident, reopen=False, expected=None)
+            cleanup = cleanup_for(parts.engine, navidrome, state, fills)
+            cleanup.mode, cleanup.fills, cleanup.unused_days = "on", True, 0
+            cleaned = await cleanup.sweep()
+            assert cleaned.listed and not cleaned.listed.refused
+            assert not cleaned.listed.unused and cleaned.listed.due[0].kept
+            now += 7200
+            counts = await lists.run(run_seconds=21600)
+            assert counts and not counts.get("added")
+            assert gaps == await inspect_album(
+                parts.store, parts.navidrome, ident, str(release.ref)
+            )
+            await fills.keep_as_is(ident, reopen=True, expected=None)
+            one, two, *others = release.tracks
+            for other in (
+                replace(two, title="Another song"),
+                replace(two, number=one.number),
+                replace(two, isrc="XXABC9900001"),
+                replace(two, duration_ms=120000),
+            ):
+                changed = replace(release, tracks=(one, other, *others))
+                assert not gaps.confirms(changed, automatic=False)
+            altered = replace(release, tracks=(one, replace(two, number=5), *others))
+            wrong = Refresh(parts.store, parts.navidrome, parts.engine, Editions(altered))
+            with pytest.raises(ChoiceRefused, match="catalog"):
+                await fills.repair_missing(ident, wrong, snapshot=gaps.state)
+
+            async def fail(step: str) -> None:
+                if step == "verified":
+                    raise MaterializeError("interrupted repair")
+
+            parts.engine.step = fail
+            with pytest.raises(MaterializeError, match="interrupted repair"):
+                await fills.repair_missing(ident, refresh, snapshot=gaps.state)
+            parts.engine.step = None
+            assert not await parts.store.fetchall("SELECT * FROM pending_placeholders")
+            assert gaps == await inspect_album(
+                parts.store, parts.navidrome, ident, str(release.ref)
+            )
+            assert await fills.repair_missing(ident, refresh, snapshot=gaps.state) == 1
+        assert (await match(parts, ident))["outcome"] == "filled"
+        assert await numbers(parts, ident) == [1, 2, 3, 4]
+        assert gaps.present < set(await parts.engine._album_state(ident))
+        assert not await fills.files_changed(ident, str(release.ref))
+        with pytest.raises(ChoiceRefused):
+            await fills.repair_missing(ident, refresh, snapshot=gaps.state)

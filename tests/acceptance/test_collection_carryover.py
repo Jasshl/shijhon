@@ -102,7 +102,7 @@ def test_the_carried_over_albums_go_to_the_account_navidrome_names(
         assert command() == (
             0,
             "carried over at the upgrade: 1 album(s), 2 song(s), in no account's library"
-            " (--account NAME gives them to one account's Shijhon library)\n",
+            " (--account NAME gives them to one account's Your library)\n",
             "",
         )
         assert command("--account", "nobody") == (
@@ -121,10 +121,9 @@ def test_the_carried_over_albums_go_to_the_account_navidrome_names(
         assert owner_row(database) == []
         # The name as Navidrome compares it; the account by its ID.
         code, out, err = command("--account", "OWNER")
-        assert code == 0 and "carry-over: 1 album(s) given to the Shijhon library" in err
+        assert code == 0 and "carry-over: 1 album(s) given to Your library" in err
         assert out == (
-            f"given: 1 album(s), 2 song(s) to owner (user ID {owner}), in its Shijhon library"
-            " and All now\n"
+            f"given: 1 album(s), 2 song(s) to owner (user ID {owner}), now in Your library\n"
         )
         assert owner_row(database) == [(owner, "owner")]
         store = app.services.store

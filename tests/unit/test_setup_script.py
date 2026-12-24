@@ -238,7 +238,7 @@ class Setup:
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
         docker = self.bin / "docker"
-        docker.write_text(f"#!{sys.executable}\n{DOCKER}")
+        docker.write_text(f"#!{sys.executable} -S\n{DOCKER}")
         docker.chmod(0o755)
         self.state_file = tmp_path / "docker-state.json"
         self.set_state(
@@ -311,10 +311,10 @@ class Setup:
             "    sys.exit(1)\n"
         )
         for tool in ("netstat", "ip"):
-            (self.bin / tool).write_text(f"#!{sys.executable}\n{routes}")
+            (self.bin / tool).write_text(f"#!{sys.executable} -S\n{routes}")
             (self.bin / tool).chmod(0o755)
         for tool in ("uname", "route", "ipconfig", "powershell.exe", "wslinfo"):
-            (self.bin / tool).write_text(f"#!{sys.executable}\n{lan}")
+            (self.bin / tool).write_text(f"#!{sys.executable} -S\n{lan}")
             (self.bin / tool).chmod(0o755)
         self.password_file = tmp_path / "own-password"
         self.password_file.write_text(OWN_PASSWORD + "\n")

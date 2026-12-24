@@ -11,7 +11,7 @@ from collections.abc import Iterator
 import pytest
 
 from shijhon.collection.origins import Origins
-from shijhon.collection.policy import default_profile_id, predicate
+from shijhon.collection.policy import library_profile_id, predicate
 from shijhon.dashboard.library_setup import Pages
 from tests.conftest import NavidromeFactory
 from tests.harness.dashboard import Browser, forms
@@ -106,16 +106,17 @@ def test_setup_form_freezes_native_roster_and_preserves_exact_active_music(world
         }
 
         async def select():
-            collection = world.services.collection
-            await collection.profiles.activate(users["listener"], "original")
+            await world.services.collection.profiles.ensure(users["listener"])
             await world.services.store.execute(
                 "INSERT INTO collection_membership VALUES (?,?, '1',?,1,4,'prior')",
-                [users["listener"], default_profile_id(users["listener"]), "catalog:" + catalog],
+                [users["listener"], library_profile_id(users["listener"]), "catalog:" + catalog],
             )
 
         world.server.call(select)
         before = effective(world, users["listener"])
-        assert before == originals and catalog not in before
+        # The shared originals, and the album of the song chosen by hand.
+        catalog_album = {s["id"] for s in tracks if s["album"] == "Catalog songs"}
+        assert before == originals | catalog_album and catalog in before
         page = browser.get(SETUP)
         assert page.status_code == 200
         fields = forms(page.text)[ACTION]

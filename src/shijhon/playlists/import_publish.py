@@ -351,21 +351,19 @@ class Publisher:
         selected: list[Track],
     ) -> None:
         principal = None
-        if self.service.published is not None or self.service.imported is not None:
+        if self.service.published is not None:
             await self.service.client.validate(connection)
             principal = await self.service.client.principal(connection)
         async with self.imports.store.transaction() as db:
             if principal is not None and self.service.published is not None:
                 # Only import entries: the owner's own songs are not attributed here.
                 await self.service.published(principal, selected, data["native_ids"], db)
-            if principal is not None and self.service.imported is not None:
-                # The import's songs bring their albums into the account's Original
-                # imported library.
-                await self.service.imported(principal, mix["id"], data["native_ids"], db)
             await db.execute(
                 "UPDATE playlist_mixes SET playlist_id=?,published=?,due=?,enabled=0 WHERE id=?",
                 [current["id"], fingerprint(current), time.time(), mix["id"]],
             )
+            # Feedback starts at publication. A review can wait days before this point.
+            data["published_at"] = time.time()
             await db.execute(
                 "UPDATE playlist_runs SET state='published',data=?,error=''"
                 " WHERE id=? AND state='publishing'",

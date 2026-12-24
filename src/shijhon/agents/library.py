@@ -5,8 +5,8 @@ What an agent adds is added as the account's own action is: each release goes th
 commits (``views/commits.py``: into the owned album it completes, else as a catalog album,
 with their refusals and, for the account, the daily cap on adding), and once Navidrome
 shows the account the album it is recorded as the account's activity
-(``CollectionRequests.added``), so it joins the account's Shijhon library like a catalog
-album the account rated or put into a playlist.
+(``CollectionRequests.added``) as an explicit add, which keeps the whole album in the
+account's Your library.
 
 A request is accepted once under the agent's idempotency key and kept
 (``library_additions``); a worker adds its releases one after another. Before each
@@ -44,7 +44,7 @@ from mcp.types import CallToolResult, ToolAnnotations
 from shijhon.access import Principal
 from shijhon.catalog.base import ALBUMS_AND_ARTISTS, Catalog, CatalogError, PartialReleases
 from shijhon.catalog.base import search as search_only
-from shijhon.catalog.editions import dedupe_editions
+from shijhon.catalog.editions import dedupe_editions, merge_twins
 from shijhon.catalog.model import CatalogRelease, ReleaseKind, Twins, release_from_data
 from shijhon.matching.normalize import fold
 from shijhon.placeholders.daily_cap import adding_for
@@ -139,7 +139,7 @@ class LibraryAdditions:
     ) -> None:
         self.service, self.store = service, service.repo.store
         self.additions = additions  # the artist page's rules: what the library lacks
-        self.recorder = recorder  # records an added album as the account's activity
+        self.recorder = recorder  # keeps an added album in the account's library
         self.wake = anyio.Event()
         self.added = 0  # releases added by requests since the start (observable in tests)
         # Test hook: called with a boundary's name (``STEPS``) between the worker's steps.
@@ -190,7 +190,9 @@ class LibraryAdditions:
             return RequestError("The catalog has no such item.", 404)
         return UpstreamUnavailable("The catalog did not answer. Try again later.")
 
-    async def search(self, query: str, limit: int) -> dict[str, Any]:
+    async def search(
+        self, query: str, limit: int, *, include_songs: bool = False
+    ) -> dict[str, Any]:
         """Catalog albums (one edition of each, by the edition rules) and artists for a
         term, in the catalog's order."""
         catalog, _ = self.catalog()
@@ -200,18 +202,36 @@ class LibraryAdditions:
                 f"Search with 1 to 200 characters and ask for 1 to {SEARCH_RESULTS} results."
             )
         try:
-            found = await search_only(catalog, term, limit, ALBUMS_AND_ARTISTS)
+            found = (
+                await catalog.search(term, limit)
+                if include_songs
+                else await search_only(catalog, term, limit, ALBUMS_AND_ARTISTS)
+            )
         except CatalogError as exc:
             raise self.unavailable(exc) from None
         twins = self.additions.twins if self.additions is not None else Twins.EXPLICIT
         albums = dedupe_editions(found.albums, twins=twins)
-        return {
+        result: dict[str, Any] = {
             "albums": [release_item(release) for release in albums[:limit]],
             "artists": [
                 {"artist_id": artist_id(artist.ref), "name": artist.name}
                 for artist in found.artists[:limit]
             ],
         }
+        if include_songs:  # the dashboard shows songs alongside albums and artists
+            songs = []
+            seen = set()
+            recordings = set()
+            for track in found.songs[:limit]:
+                code = (track.isrc or "").upper()
+                if track.ref in seen or code in recordings:
+                    continue
+                seen.add(track.ref)
+                if code:
+                    recordings.add(code)
+                songs.append(track)
+            result["songs"] = merge_twins(songs, twins)
+        return result
 
     async def _owned(self, connection: Connection, name: str) -> list[dict[str, Any]]:
         """The library's albums of the artist with this name, as Navidrome shows them to
@@ -632,7 +652,7 @@ class LibraryAdditions:
             refuse("not_shown")
             return
         await self._authorized(request)
-        await self.recorder.added(principal, [str(cid)])
+        await self.recorder.added(principal, str(cid.ref), native)
         await self._at("recorded")
         item.pop("writing", None)
         item["state"] = "added" if new else "already_in_library"
@@ -808,9 +828,9 @@ def register_library_tools(mcp: MCPServer, tools: Tools) -> None:
         when the user asked for exactly that; the answer lists what was added. Without
         preview, send an idempotency_key and keep it and the same input through recovery;
         never repeat an addition under a new key after an uncertain result. Each release
-        is added whole, as placeholders that play from the add-ons, and joins the user's
-        Shijhon library as an album they rated or put into a playlist does; an album they
-        removed from a library by hand stays out of it. The answer waits a few seconds;
+        is added whole, as placeholders that play from the add-ons, and stays in the user's
+        library as an album they added; an album they removed from a library by hand
+        stays out of it. The answer waits a few seconds;
         its `releases` say each one's state (added, already_in_library, not_added with a
         reason, pending), and `next` says what to call while some are pending. When an
         administrator has set a daily limit on adding, `daily_limit` says so, with how

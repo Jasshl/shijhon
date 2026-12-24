@@ -6,14 +6,14 @@
     <div class="page-title">
       <p class="page-back"><a href="{{ prefix }}/collection" class="music-import-back">← Your collection</a></p>
       <h1>Import music</h1>
-      <p class="page-summary">Upload your music files. They join Original imported library and All.</p>
+      <p class="page-summary">Upload your music files. They join Your library.</p>
     </div>
 {% if is_admin|default(false) %}
     <div class="page-actions"><a class="btn" href="{{ prefix }}/collection/import/manage">Manage all imports</a></div>
 {% endif %}
     <details class="page-about"><summary>How importing works</summary>
       <p>You choose files or a folder, they upload and are checked, and you approve which songs to import. Nothing is imported before you approve.</p>
-      <p>Imported songs are added to Original imported library and All. Your apps keep using <strong>{{ active.name }}</strong> on every device.</p>
+      <p>Imported songs are added to Your library. Your apps keep using <strong>{{ active.name }}</strong> on every device.</p>
       <p>To take an import back out of the library, open it from Your imports below and choose Review removal. Removal can be undone with Restore.</p>
     </details>
   </div>
@@ -48,13 +48,13 @@
     <p class="music-import-summary" data-import-summary role="status" aria-live="polite">{% if job %}{{ job.complete_files }} songs imported · {{ job.received_files }} files received{% endif %}</p>
     <progress data-import-progress max="1" value="0" aria-label="Music import progress" hidden></progress>
     <p data-import-helper class="music-import-muted"></p>
-    <p data-import-destination class="music-import-muted">Adds music to <strong>Original imported library</strong> and <strong>All</strong>. Your account-wide library, on every device, stays <strong>{{ active.name }}</strong>.</p>
+    <p data-import-destination class="music-import-muted">Adds music to <strong>Your library</strong>. Your account-wide library, on every device, stays <strong>{{ active.name }}</strong>.</p>
     <div class="music-import-buttons">
       <button class="btn-primary" data-approve hidden>Import ready songs</button>
       <button data-resume hidden>Resume import</button>
       <button data-reselect hidden>Resume upload</button>
       <button data-review hidden>Check uploaded files</button>
-      <a class="btn" data-open-original href="{{ prefix }}/collection?profile_id=original&amp;view=saved" hidden>Open Original imported library</a>
+      <a class="btn" data-open-original href="{{ prefix }}/collection?profile_id=library&amp;view=saved" hidden>Open Your library</a>
       <a class="btn" data-open-all href="{{ prefix }}/collection?profile_id=all&amp;view=saved" hidden>Open All</a>
       <a class="btn btn-quiet" href="{{ prefix }}/collection/import" data-import-more hidden>Import more music</a>
       <button class="btn-danger" data-stop hidden>Discard upload</button>

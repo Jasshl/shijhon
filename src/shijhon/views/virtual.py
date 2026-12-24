@@ -42,7 +42,7 @@ from shijhon.views.entries import (
 )
 from shijhon.views.ids import CatalogId
 from shijhon.views.library_artists import LibraryArtists
-from shijhon.views.shown import ShownArtists
+from shijhon.views.shown import ShownArtists, known_names
 
 log = logging.getLogger(__name__)
 cover_log = logging.getLogger("shijhon.covers")  # one debug line per catalog cover
@@ -170,7 +170,9 @@ class VirtualViews:
             release = await catalog.album(cid.ref.id)
         except CatalogError as exc:
             return catalog_error(call, exc, self.checker.server)
-        entry = album_entry(release, songs=True, library=await self._library())
+        entry = album_entry(
+            release, songs=True, library=await self._library(), names=known_names(self.shown)
+        )
         return self._ok(call, {"album": entry})
 
     async def get_song(self, call: RestCall, ctx: RequestContext) -> HandlerResult:
@@ -195,10 +197,11 @@ class VirtualViews:
             except CatalogError as exc:
                 log.info("album of a catalog song unavailable: %s", exc.reason)
         library = await self._library()
-        entry = song_entry(track, release, library=library)
+        names = known_names(self.shown)
+        entry = song_entry(track, release, library=library, names=names)
         owned = await self._owned_album(str(track.album)) if track.album else None
         if owned is not None and release is not None:  # as its album shows it
-            entry = owned_album_song(track, release, owned, library=library)
+            entry = owned_album_song(track, release, owned, library=library, names=names)
         return self._ok(call, {"song": entry})
 
     async def _owned_album(self, release_ref: str) -> dict[str, Any] | None:
@@ -259,6 +262,7 @@ class VirtualViews:
             releases,
             library=await self._library(),
             addresses=True,
+            names=known_names(self.shown, [artist]),
         )
         # The page asked for, whatever its albums link to.
         entry.update({"id": str(cid), "coverArt": f"ar-{cid}"})
@@ -317,9 +321,12 @@ class VirtualViews:
         try:
             if cid.kind == "al":
                 release = await catalog.album(cid.ref.id)
-                album = album_entry(release, library=library)
+                names = known_names(self.shown)
+                album = album_entry(release, library=library, names=names)
                 songs = each(
-                    release.tracks, lambda t: song_entry(t, release, library=library), "track"
+                    release.tracks,
+                    lambda t: song_entry(t, release, library=library, names=names),
+                    "track",
                 )
                 directory: dict[str, Any] = {
                     "child": songs,
@@ -336,9 +343,10 @@ class VirtualViews:
                 )
                 # Listed in this artist's directory: their parent is it, also where the
                 # artist is not the album's first credit.
+                names = known_names(self.shown, [artist])
                 children = each(
                     releases,
-                    lambda r: album_child(r, library=library, parent=str(cid)),
+                    lambda r: album_child(r, library=library, parent=str(cid), names=names),
                     "album",
                 )
                 directory = {

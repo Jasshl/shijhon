@@ -30,7 +30,10 @@ gets Navidrome's answer, for which Shijhon makes no list):
 
 A song the library has (an owned one, a placeholder) is the library's own entry for the
 caller, the others are catalog songs as a search shows them; none twice, up to the
-requested count. For an item in the library, Navidrome's own answer fills up a radio
+requested count. The saved list is shared. Each caller's hidden songs, albums and artists
+drop out of the suggestions, including one-star ratings when enabled. A song's radio
+allows four songs by its lead artist and two per other lead artist. An artist's or
+album's radio keeps its own spread. For an item in the library, Navidrome's answer fills up a radio
 shorter than the count, after its songs (none twice, never the item itself) - waited for
 briefly when the radio has a first page of songs (``OWN_FILL``), asked to its end in the
 background and remembered for a while for the caller (``OWN_SECONDS``) -, and is the whole
@@ -120,7 +123,7 @@ import logging
 import math
 import random
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -132,12 +135,13 @@ from collections.abc import (
 )
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
+from itertools import islice
 from typing import Any, Protocol
 
 import anyio
 from pydantic import SecretStr
 
-from shijhon.access import AccessService
+from shijhon.access import AccessService, Principal
 from shijhon.artist_lists.names import maybe_joined
 from shijhon.artist_lists.names import split as split_names
 from shijhon.catalog.addon import IDENTITY_CHANGED
@@ -150,6 +154,7 @@ from shijhon.delivery import pacing
 from shijhon.matching.normalize import (
     artist_names,
     core_title,
+    credited_names,
     featured_names,
     fold,
     same_artist,
@@ -170,6 +175,8 @@ from shijhon.proxy.app import Handler, HandlerResult, Reply, RequestContext
 from shijhon.proxy.auth import Caller, CheckFailed
 from shijhon.proxy.params import RestCall
 from shijhon.proxy.responses import empty_answer, subsonic_ok
+from shijhon.taste.logs import Exposure, TasteLogs
+from shijhon.taste.steering import Hidden, Steering
 from shijhon.views.additions import (
     _NOBODY,
     SEARCH_LIMIT,
@@ -183,7 +190,7 @@ from shijhon.views.answers import LibraryAnswer, accepts_gzip, raw_library_answe
 from shijhon.views.bursts import Burst, Bursts, Client
 from shijhon.views.discographies import Named
 from shijhon.views.entries import artist_entry, each, song_entry
-from shijhon.views.ids import CatalogId, song_id
+from shijhon.views.ids import CatalogId, album_id, artist_id, song_id
 from shijhon.views.library_songs import CANDIDATES, NOT_FOUND, Unknown, as_caller, isrcs
 from shijhon.views.shown import ShownArtists
 
@@ -193,6 +200,8 @@ Spawn = Callable[[Callable[[], Coroutine[Any, Any, None]]], None]
 SONG_COUNT = 50  # getSimilarSongs' count when a client names none (Navidrome's default)
 ARTIST_COUNT = 20  # ... getArtistInfo's
 RADIO_SONGS = 50  # the songs of a saved list at most
+SEED_SONGS = 4  # songs by the seed's lead artist in a song radio
+OTHER_SONGS = 2  # ... by each other lead artist
 SIMILAR_TRACKS = 50  # similar songs of a song, of both sources: a catalog search each
 SIMILAR_ARTISTS = 15  # similar artists of an artist, of both sources
 TITLES = 5  # an artist's top songs that tell ListenBrainz who it is
@@ -328,6 +337,7 @@ class _List[T]:
     def __init__(self) -> None:
         self.done = anyio.Event()
         self.found: list[T | None] = []
+        self.seed_artist = ""  # the lead of a song, also for requests joining this build
         # Made with Last.fm alone while ListenBrainz's part is still to come: saved as such,
         # and ``after`` adds that part in the background (for the client that asked).
         self.waiting = False
@@ -463,6 +473,78 @@ def _copied(answer: LibraryAnswer) -> LibraryAnswer:
     return LibraryAnswer(answer.status, answer.headers, answer.body)
 
 
+def _track_lead(track: CatalogTrack) -> str:
+    names = track.artists or credited_names(track.artist, len(track.artist_refs), track.title)
+    return fold(_lead(names[0] if names else track.artist))
+
+
+def _allowance(lead: str, seed: str) -> int:
+    return SEED_SONGS if lead and lead == seed else OTHER_SONGS
+
+
+def _song_pool(songs: tuple[CatalogTrack, ...], artist: str) -> tuple[CatalogTrack, ...]:
+    """When two sources together exceed the saved list size, drop excess repeats first.
+    Keep the source order and any spare songs that could replace hidden ones."""
+    excess = len(songs) - RADIO_SONGS
+    if excess <= 0:
+        return songs
+    seed = fold(artist)
+    counts: Counter[str] = Counter()
+    repeats = []
+    for i, song in enumerate(songs):
+        lead = _track_lead(song)
+        counts[lead] += 1
+        if counts[lead] > _allowance(lead, seed):
+            repeats.append(i)
+    drop = set(repeats[-excess:])
+    return tuple(song for i, song in enumerate(songs) if i not in drop)[:RADIO_SONGS]
+
+
+class _Picks:
+    """A single caller's radio. Only visible songs use an artist's allowance."""
+
+    def __init__(self) -> None:
+        self.hidden = Hidden()
+        self.seed_artist: str | None = None  # folded name, None for artist or album radio
+        self.artists: Counter[str] = Counter()
+        self.excluded: set[str] = set()  # native IDs of hidden catalog songs, for the fill
+
+    def full(self, lead: str) -> bool:
+        return self.seed_artist is not None and self.artists[lead] >= _allowance(
+            lead, self.seed_artist
+        )
+
+    def accepts(self, entry: dict[str, Any]) -> bool:
+        if self.hidden:
+            song = str(entry.get("id") or "")
+            if song in self.excluded or self.hidden.hides(
+                song, str(entry.get("albumId") or ""), (str(entry.get("artistId") or ""),)
+            ):
+                return False
+            for field in ("artists", "albumArtists"):
+                for artist in entry.get(field) or ():
+                    if not isinstance(artist, dict):
+                        continue
+                    if artist.get("id") in self.hidden.artists:
+                        return False
+                    if (
+                        self.hidden.artist_names
+                        and fold(artist.get("name")) in self.hidden.artist_names
+                    ):
+                        return False
+            if (
+                self.hidden.artist_names
+                and artist_names(entry.get("artist")) & self.hidden.artist_names
+            ):
+                return False
+        if self.seed_artist is not None:
+            lead = fold(_lead(_first_named(entry) or str(entry.get("artist") or "")))
+            if self.full(lead):
+                return False
+            self.artists[lead] += 1
+        return True
+
+
 class RadioReport:
     """One request for the instance log: never an artist's name or a title."""
 
@@ -479,6 +561,8 @@ class RadioReport:
         self.own_asked = False  # Navidrome's own answer asked for (in time or not)
         # The caller's own request for the item proved it sees it (the item was told).
         self.seen = False
+        self.exposed: list[str] = []  # the IDs of the songs the radio's list showed
+        self.picks = _Picks()
 
     def __str__(self) -> str:
         return (
@@ -556,6 +640,9 @@ class Radio:
         self._own_kept: OrderedDict[_OwnKey, tuple[float, LibraryAnswer]] = OrderedDict()
         self._own_bytes = 0
         self._own_asking: dict[_OwnKey, _OwnAsked] = {}
+        # The exposure log (``taste/logs.py``): the songs a radio showed, by account.
+        self.exposures: TasteLogs | None = None
+        self.steering: Steering | None = None
 
     def handlers(self, ids: Handler | None = None) -> dict[str, Handler]:
         """``getSimilarSongs`` and ``getSimilarSongs2``; a request left alone goes to ``ids``
@@ -624,6 +711,9 @@ class Radio:
         if not asks:
             return None
         report = RadioReport(call, "a library item")
+        principal = ctx.kept.get("shijhon.principal")
+        if isinstance(principal, Principal) and self.steering is not None:
+            report.picks.hidden = self.steering.hidden_now(principal.user_id)
         deadline = self.clock() + self.additions.budget  # one budget for the whole request
         try:
             with pacing.urgent(_radio()):  # (its own lookups: the item's, its seed's)
@@ -641,6 +731,18 @@ class Radio:
                     report.list = f"{first} {report.list}"
                 if found is None and report.item is not None:
                     found = await self._own(call, cid, report, deadline, caller.username)
+                if (
+                    found is not None
+                    and report.exposed
+                    and self.exposures is not None
+                    and isinstance(principal, Principal)
+                ):
+                    self.exposures.exposed(
+                        principal.user_id,
+                        "radio",
+                        ident,
+                        [Exposure(song, {"position": n}) for n, song in enumerate(report.exposed)],
+                    )
                 return found
         finally:
             log.info("%s", report)
@@ -739,15 +841,23 @@ class Radio:
                 return lambda client: self._enrich_songs(catalog, seed, list_key, songs, client)
             return lambda client: self._enrich_artist(catalog, key, seed, list_key, client)
 
+        built_artist = ""
+
+        async def save(key: str, songs: tuple[CatalogTrack, ...], *, stale: bool = False) -> None:
+            assert store is not None
+            await store.save_songs(key, songs, stale=stale, seed_artist=built_artist)
+
         async def make(found: _List[CatalogTrack]) -> None:
+            nonlocal built_artist
             if seed.of_song:  # (the catalog's song asked for now: past the guards)
                 full = await self._full(catalog, seed)
+                built_artist = found.seed_artist = full.artist
                 await self._song_list(catalog, key, full, found)
                 if seed.song is not None and full.track is None and named is not None:
                     found.kept = False  # (not the catalog item's list)
                     if store is not None and found.so_far():
                         ending = "" if found.waiting else self._ending(key)
-                        await store.save_songs(named + ending, found.so_far())
+                        await save(named + ending, found.so_far())
                     return
             else:
                 await self._artist_list(catalog, key, seed, found)
@@ -757,6 +867,9 @@ class Radio:
         known_list = (saved.songs, saved.fresh) if saved is not None else None
         if known_list is None and stand_in is not None:
             known_list = (stand_in.songs, False)  # (the catalog item's is made meanwhile)
+        if seed.of_song:
+            known = saved or stand_in
+            report.picks.seed_artist = fold((known.seed_artist if known else "") or seed.artist)
 
         def held(head: tuple[CatalogTrack, ...]) -> int:
             return len(_distinct(head, seed.track, seed.isrc, seed.song))
@@ -766,11 +879,12 @@ class Radio:
             list_key,
             known_list,
             make,
-            store.save_songs if store is not None else None,
+            save if store is not None else None,
             max(0.0, left() - reserve),
             client,
             "songs",
             enough=(held, count),
+            picks=report.picks if seed.of_song else None,
         )
         if alone is not None:
             self._enrich_soon(list_key, enrich(alone.songs), client, "songs")
@@ -799,7 +913,9 @@ class Radio:
                 while True:
                     checked = songs
                     try:
-                        shown = await self._entries(call, checked, count, native, left)
+                        shown = await self._entries(
+                            call, checked, count, report.picks, native, left
+                        )
                     except (TimeoutError, Unknown):
                         told.clear()  # (told below, as for any answer)
                         break
@@ -844,7 +960,7 @@ class Radio:
                 if told:  # (told already, for these songs)
                     return
                 try:
-                    told.append(await self._entries(call, songs, count, native, left))
+                    told.append(await self._entries(call, songs, count, report.picks, native, left))
                 except Exception as exc:
                     failed.append(exc)
                     group.cancel_scope.cancel()
@@ -866,7 +982,8 @@ class Radio:
         if failed:
             raise failed[0]
         added, report.native = told[0]
-        if not added:  # Navidrome's own answer (as it came, when it was asked meanwhile)
+        report.exposed = [str(e["id"]) for e in added if isinstance(e, dict) and e.get("id")]
+        if not added and not report.picks.hidden:  # (nothing to filter)
             return theirs[0].reply(compress=accepts_gzip(call)) if theirs and theirs[0] else None
         element = "similarSongs2" if call.name == "getSimilarSongs2" else "similarSongs"
         if native is not None and len(added) < count:  # Navidrome's own answer fills it up
@@ -880,6 +997,8 @@ class Radio:
             if filled is not None:
                 return filled
         report.shown = len(added)
+        if not added:
+            return empty_answer(call, element, self.server())
         return subsonic_ok(call, {element: {"song": added}}, self.server())
 
     async def _item(
@@ -1022,6 +1141,8 @@ class Radio:
                 continue
             if recordings & set(isrcs(entry)):
                 continue  # a recording the radio has
+            if not report.picks.accepts(entry):
+                continue
             held.add(str(entry.get("id")))
             recordings.update(isrcs(entry))
             more.append(entry)
@@ -1228,6 +1349,7 @@ class Radio:
         call: RestCall,
         songs: Sequence[CatalogTrack],
         count: int,
+        picks: _Picks,
         seed: str | None = None,
         left: Callable[[], float] | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -1240,18 +1362,27 @@ class Radio:
         told by then, :class:`TimeoutError` when nothing was. :class:`Unknown` when Navidrome
         cannot say."""
         library = await self._library()
+        # A first page may be told again as more of its songs become known.
+        picks.artists.clear()
+        picks.excluded.clear()
         held: set[str] = {seed} if seed is not None else set()
         recordings: set[str] = set()
         added: list[dict[str, Any]] = []
         natives = 0
-        waiting = merge_twins(songs, self.additions.twins)  # clean/explicit twins
-        # Only as many songs as the answer takes are matched with the library.
-        while waiting and len(added) < count:
-            room = count - len(added)
-            batch, waiting = waiting[:room], waiting[room:]
+        # Match only as many songs as the answer takes, skipping whole runs by artists
+        # already at their limit instead of asking the library about each in turn.
+        waiting = (
+            t
+            for t in merge_twins(songs, self.additions.twins)
+            if not picks.artists or not picks.full(_track_lead(t))
+        )
+        while len(added) < count:
+            batch = list(islice(waiting, count - len(added)))
+            if not batch:
+                break
             told: list[tuple[list[dict[str, Any]], int]] = []
             with anyio.move_on_after(left() if left is not None else math.inf):
-                told.append(await self._batch(call, batch, library, held, recordings))
+                told.append(await self._batch(call, batch, library, held, recordings, picks))
             if not told:
                 if added:
                     break  # (the time is up: what was told by then)
@@ -1267,6 +1398,7 @@ class Radio:
         library: Mapping[str, str],
         held: set[str],
         recordings: set[str],
+        picks: _Picks,
     ) -> tuple[list[dict[str, Any]], int]:
         """``_entries`` of a few songs: (their entries, how many are the library's)."""
         library_songs = self.additions.library_songs
@@ -1288,6 +1420,17 @@ class Radio:
             held |= same
             if isrc is not None:
                 recordings.add(isrc)
+            # A catalog song the library has can be hidden under either identity.
+            if picks.hidden and (
+                same & picks.hidden.songs
+                or picks.hidden.hides(
+                    song_id(track.ref),
+                    album_id(track.album) if track.album else "",
+                    (artist_id(ref) for ref in track.artist_refs),
+                )
+            ):
+                picks.excluded.update(same)
+                continue
             chosen.append((track, song))
         wanted = [song for _, song in chosen if song is not None]
         entries = await library_songs.entries(call, wanted) if wanted else {}
@@ -1295,8 +1438,9 @@ class Radio:
         natives = 0
         for track, song in chosen:
             if song is None:
-                added += each([track], lambda t: song_entry(t, library=library), "song")
-            elif song in entries:  # (else: a song Navidrome does not give this caller)
+                given = each([track], lambda t: song_entry(t, library=library), "song")
+                added.extend(entry for entry in given if picks.accepts(entry))
+            elif song in entries and picks.accepts(entries[song]):
                 natives += 1
                 added.append(entries[song])
         return added, natives
@@ -1532,6 +1676,7 @@ class Radio:
         *,
         waits: bool = True,
         enough: tuple[Callable[[tuple[T, ...]], int], int] | None = None,
+        picks: _Picks | None = None,
     ) -> tuple[tuple[T, ...] | None, str]:
         """(A saved list at once - refreshed in the background when old; without one, what
         is known of it after ``wait`` seconds, the whole list when it was ready by then -
@@ -1600,6 +1745,8 @@ class Radio:
                         await making.first_page(*enough, self.clock)
             finally:
                 making.leave()
+        if picks is not None and making.seed_artist:
+            picks.seed_artist = fold(making.seed_artist)
         found = making.so_far()
         if making.done.is_set() and making.complete:
             return found, "joined" if joined else "asked"
@@ -1825,7 +1972,7 @@ class Radio:
             songs = _distinct([*songs, *more.so_far()], seed.track, seed.isrc)
             found.found = list(songs)
             found.changed()
-        songs = await self._with_artists(catalog, songs[:RADIO_SONGS])
+        songs = await self._with_artists(catalog, _song_pool(songs, seed.artist))
         found.found = list(songs)
 
     async def _listed(
@@ -2349,10 +2496,9 @@ class Radio:
         skipped = await self._lookups(len(pairs), look_up)
         theirs = [t for t in found if t is not None]
         merged = _distinct(_in_turn([list(songs), theirs]), seed.track, seed.isrc, seed.song)
-        merged = merged[:RADIO_SONGS]
-        merged = await self._with_artists(catalog, merged)
+        merged = await self._with_artists(catalog, _song_pool(merged, seed.artist))
         if store is not None:
-            await store.save_songs(key, merged, stale=skipped > 0)
+            await store.save_songs(key, merged, stale=skipped > 0, seed_artist=seed.artist)
 
     async def _enrich_similar(
         self,

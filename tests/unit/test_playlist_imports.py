@@ -54,7 +54,7 @@ def test_parsing_keeps_order_repeats_qualifiers_and_import_specific_limits() -> 
     [
         ("", False),
         ("A — One\nbroken row\nA — One", False),
-        ("x" * (MAX_BYTES + 1), False),
+        pytest.param("x" * (MAX_BYTES + 1), False, id="oversized"),
         ("artist,title\nA,One\nB,\n", True),
         ("artist,title\nA,One,Extra\n", True),
         ("artist,title,title\nA,One,Two\n", True),

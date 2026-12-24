@@ -23,6 +23,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 
 import anyio
@@ -135,18 +136,12 @@ SEED = fixture("song-duo-feat")["body"]
 SEED_ID = f"sh.tr.demo.{SEED['ref']['id']}"
 DUO, FIRST = SEED["artist"], "ÉMILE BRØNN 2"  # the credit, and its first artist
 FIRST_ID = item("artist-diacritic")
-# What Last.fm lists as similar to it, the most similar first.
-BAND_TITLES = (
-    "Distant",
-    "Frozen Rivers",
-    "Frozen Shadows",
-    "Open 3",
-    "Iron Parade",
-    "Copper 2",
-    "Velvet Letters",
-    "Golden Colors",
-)
 A_PLACED = next(s for s in OKAFOR_SONGS.values() if s["ref"]["id"] in PLACED)
+# What Last.fm lists as similar to it, the most similar first.
+# Enough different lead artists to exercise long lists under song radio's cap.
+PEERS = [(f"Radio Trio {n // 2}", f"The Crossing {n}") for n in range(44)]
+NEXT = [(BAND, "Distant"), *PEERS[:7]]
+NEXT_IDS = [sid(BAND_SONGS["Distant"]), *(f"sh.tr.demo.peer{n}" for n in range(7))]
 SIMILAR = [
     (BAND, "Burning Engines"),
     ("Jonah Fairbanks", "Golden Rivers"),  # the library owns it
@@ -154,14 +149,14 @@ SIMILAR = [
     (OKAFOR, A_PLACED["title"]),  # a placeholder in the library
     ("Silas Prescott", "Glass Stones"),
     (BAND, "Burning Engines (Remastered)"),  # the first one's recording again
-    *((BAND, title) for title in BAND_TITLES),
+    *NEXT,
 ]
 EXPECTED = [
     sid(BAND_SONGS["Burning Engines"]),
     "owned",
     "placed",
     sid(PRESCOTT["Glass Stones"]),
-    *(sid(BAND_SONGS[title]) for title in BAND_TITLES),
+    *NEXT_IDS,
 ]
 # Another song, of which Last.fm lists little: its artist's radio fills it up.
 THIN = fixture("song-feat-album-version")["body"]
@@ -175,29 +170,40 @@ OWN_SIMILAR = [
     ("Jonah Fairbanks", "Golden Rivers"),  # the song itself, as the catalog has it
     (OKAFOR, A_PLACED["title"]),  # a placeholder in the library
     ("Silas Prescott", "Glass Stones"),
-    *((BAND, title) for title in BAND_TITLES),
+    *NEXT,
 ]
 OWN_EXPECTED = [
     sid(BAND_SONGS["Burning Engines"]),
     "placed",
     sid(PRESCOTT["Glass Stones"]),
-    *(sid(BAND_SONGS[title]) for title in BAND_TITLES),
+    *NEXT_IDS,
 ]
 PLACED_SIMILAR = [
     (BAND, "Burning Engines"),
     ("Silas Prescott", "Glass Stones"),
-    *((BAND, title) for title in BAND_TITLES),
+    *NEXT,
 ]
 PLACED_EXPECTED = [
     sid(BAND_SONGS["Burning Engines"]),
     sid(PRESCOTT["Glass Stones"]),
-    *(sid(BAND_SONGS[title]) for title in BAND_TITLES),
+    *NEXT_IDS,
 ]
 
 
 @pytest.fixture(scope="module")
 def replay() -> Replay:
     replay = Replay()
+    for n, (artist, title) in enumerate(PEERS):
+        song = {
+            "ref": {"catalog": "demo", "id": f"peer{n}"},
+            "title": title,
+            "artist": artist,
+            "duration_ms": 180000,
+            "album": {"catalog": "demo", "id": f"record{n // 2}"},
+            "album_title": artist,
+            "artist_refs": [{"catalog": "demo", "id": f"trio{n // 2}"}],
+        }
+        replay.searches[f"{artist} {title}".lower()] = {"body": {"songs": [song]}}
     for artist, title in SIMILAR:
         search = {
             BAND: "search-anniversary",
@@ -774,6 +780,65 @@ def expected_ids(world: DeliveryWorld) -> list[str]:
     return [{"owned": native_song(world), "placed": placed_song(world)}.get(e, e) for e in EXPECTED]
 
 
+def test_hidden_items_and_one_star_ratings_apply_only_to_the_caller(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    listenbrainz: FakeListenBrainz,
+    radio: Radio,
+    replay: Replay,
+) -> None:
+    """Two accounts share a cached list, never the choices that filter its answer."""
+    listenbrainz.song(FIRST, "Amber 2", SIMILAR)
+    forget(world, LISTENING_KEY)
+    services = world.services
+    assert services.playlists is not None and services.taste is not None
+    repo, taste = services.playlists.repo, services.taste
+    users = world.nd.native("GET", "user").json()
+    owner = next(u["id"] for u in users if u["userName"] == ADMIN_USER)
+    before = world.server.call(lambda: repo.connection(owner))
+    expected = expected_ids(world)
+    rated = placed_song(world)
+    assert before is not None
+    changes = []
+    try:
+        shared = before.model_copy(update={"similar_source": "listenbrainz"})
+        world.server.call(lambda: repo.connect(shared))
+        assert [s["id"] for s in similar(client, id=SEED_ID)] == expected
+        at = saved_at(world, LISTENING_KEY)
+        assert at is not None
+        # A catalog song the library owns, one catalog artist and a catalog album.
+        for kind, ident in (
+            ("song", sid(OWNED_SONG)),
+            ("artist", f"sh.ar.demo.{BAND_ID}"),
+            ("album", "sh.al.demo.record0"),
+        ):
+            change = world.server.call(
+                partial(taste.steering.steer, owner, "hide", kind, ident, source="dashboard")
+            )
+            changes.append(change.id)
+        client.ok("setRating", {"id": rated, "rating": "1"})
+        world.server.call(taste.logs.flush)
+        sent = replay.api_requests
+        allowed = [sid(PRESCOTT["Glass Stones"]), *NEXT_IDS[3:]]
+        for method, _ in METHODS:
+            assert [s["id"] for s in similar(client, method, id=SEED_ID, count=3)] == allowed[:3]
+        assert [s["id"] for s in as_listener_of(world, SEED_ID)] == expected
+        assert replay.api_requests == sent and saved_at(world, LISTENING_KEY) == at
+        world.server.call(
+            lambda: taste.steering.set_rating_steering(owner, False, source="dashboard")
+        )
+        assert [s["id"] for s in similar(client, id=SEED_ID)] == [rated, *allowed]
+    finally:
+        for change_id in changes:
+            world.server.call(partial(taste.steering.undo, owner, change_id, source="dashboard"))
+        client.ok("setRating", {"id": rated, "rating": "0"})
+        world.server.call(taste.logs.flush)
+        world.server.call(
+            lambda: taste.steering.set_rating_steering(owner, True, source="dashboard")
+        )
+        world.server.call(lambda: repo.connect(before))
+
+
 def test_with_a_key_listenbrainz_is_not_waited_for_and_joins_the_radio_next_time(
     world: DeliveryWorld,
     client: SubsonicClient,
@@ -1209,7 +1274,7 @@ def test_a_song_lastfm_lists_little_for_is_filled_up_with_its_artist_s_radio(
     ]
     assert len({s["isrc"] for s in titled}) == len(titled) > 1
     assert ids[1] == sid(min(titled, key=lambda s: s["release_date"]))
-    assert ids[2:] == band[: radio_module.THEIR_SONGS]  # then the similar artist's top songs
+    assert ids[2:] == band[:2]  # the similar artist's top songs, up to the song radio cap
     assert THIN_ID not in ids
 
 
@@ -1401,12 +1466,13 @@ def test_the_playlists_page_says_when_lastfm_refuses_the_saved_key(
             assert browser.submit("playlists", new, "playlists/connection").status_code == 303
             page = browser.get("playlists").text
             assert note in page and "Last.fm Pro" in page
-            assert "Navidrome's plays or ListenBrainz for listening history" in page
+            choices = "Shijhon's play log, Navidrome's plays or ListenBrainz for listening history"
+            assert choices in page.replace("\u2019", "'")
             assert "MusicBrainz for tags" in page
         finally:
             lastfm.refuse = False
-        # A key Last.fm accepts: no note.
-        assert browser.submit("playlists", form, "playlists/connection").status_code == 303
+            # Restore the shared fixture even if the warning changes.
+            assert browser.submit("playlists", form, "playlists/connection").status_code == 303
         assert note not in browser.get("playlists").text
     finally:
         browser.close()
@@ -1454,6 +1520,20 @@ def navidrome_s(world: DeliveryWorld, ident: str, method: str = "getSimilarSongs
     return {s["id"] for s in similar(direct, method, id=ident)}
 
 
+async def exposed(world: DeliveryWorld, run: str) -> list[tuple[str, int]]:
+    """A radio's songs in the exposure log (each once per seed and day), once what waits
+    is written."""
+    taste = world.services.taste
+    assert taste is not None
+    await taste.logs.flush()
+    rows = await world.services.store.fetchall(
+        "SELECT song_id, numbers FROM taste_exposures WHERE source='radio' AND run=?"
+        " ORDER BY rowid",
+        [run],
+    )
+    return [(str(row[0]), json.loads(row[1])["position"]) for row in rows]
+
+
 def test_a_library_song_s_radio_is_what_lastfm_lists_by_its_own_id(
     world: DeliveryWorld, client: SubsonicClient, lastfm: FakeLastFm, radio_log: list[str]
 ) -> None:
@@ -1485,6 +1565,10 @@ def test_a_library_song_s_radio_is_what_lastfm_lists_by_its_own_id(
     assert lines and "a library song;" in lines[0]
     logged = " ".join(radio_log).lower()
     assert not any(name.lower() in logged for name in ("golden", "fairbanks", BAND))
+    # The account's exposure log has what the radio showed, each song once however often
+    # the radio was asked for that day.
+    shown = [song for song, _ in world.server.call(lambda: exposed(world, ids["owned"]))]
+    assert set(expected) <= set(shown) and len(shown) == len(set(shown))
 
 
 def test_navidrome_s_own_radio_fills_up_a_short_one_and_a_linked_song_shares_the_catalog_s(
@@ -1499,7 +1583,10 @@ def test_navidrome_s_own_radio_fills_up_a_short_one_and_a_linked_song_shares_the
     # The radio's songs first, in Last.fm's order; Navidrome's own after them, none twice
     # and never the song itself.
     assert songs[: len(PLACED_EXPECTED)] == PLACED_EXPECTED
-    assert set(songs[len(PLACED_EXPECTED) :]) == theirs
+    assert set(songs[len(PLACED_EXPECTED) :]) <= theirs
+    # This soundtrack's last song has a joint credit. Navidrome keeps that one whole.
+    joint = linked_song(world, SOUNDTRACK["tracks"][-1]["ref"]["id"])
+    assert joint in songs and len(songs) == len(PLACED_EXPECTED) + 4 + 1
     assert len(set(songs)) == len(songs) and ids["placed"] not in songs
     assert any(re.search(r", [1-9][0-9]* of Navidrome.s own", line) for line in radio_log)
     # A placeholder is its catalog song: the catalog item's radio, saved once for both.
@@ -1507,7 +1594,8 @@ def test_navidrome_s_own_radio_fills_up_a_short_one_and_a_linked_song_shares_the
     assert any("a library song of the catalog's;" in line for line in radio_log)
     by_catalog = [s["id"] for s in similar(client, id=f"sh.tr.demo.{A_PLACED['ref']['id']}")]
     assert by_catalog[: len(PLACED_EXPECTED)] == PLACED_EXPECTED
-    assert set(by_catalog[len(PLACED_EXPECTED) :]) == theirs
+    assert set(by_catalog[len(PLACED_EXPECTED) :]) <= theirs
+    assert len(by_catalog) == len(songs)
     assert len(lastfm.asked("track.getSimilar")) == asked + 1
     # Up to the count: Navidrome's songs only where the radio's do not reach it.
     few = [s["id"] for s in similar(client, id=ids["placed"], count=len(PLACED_EXPECTED) + 2)]
@@ -1518,7 +1606,19 @@ def test_navidrome_s_own_radio_fills_up_a_short_one_and_a_linked_song_shares_the
     assert xml.headers["content-type"] == "application/xml" and xsd.valid(xml.content)
     shown = [e.get("id") for e in ET.fromstring(xml.content).iter() if e.tag.endswith("song")]  # noqa: S314
     assert shown[: len(PLACED_EXPECTED)] == PLACED_EXPECTED
-    assert set(shown[len(PLACED_EXPECTED) :]) == theirs
+    assert set(shown[len(PLACED_EXPECTED) :]) <= theirs
+    assert len(shown) == len(songs)
+    # A cached native fill still honors this caller's current ratings.
+    taste = world.services.taste
+    assert taste is not None
+    try:
+        client.ok("setRating", {"id": joint, "rating": "1"})
+        world.server.call(taste.logs.flush)
+        filtered = [s["id"] for s in similar(client, id=ids["placed"])]
+        assert joint not in filtered and len(filtered) == len(PLACED_EXPECTED) + 4
+    finally:
+        client.ok("setRating", {"id": joint, "rating": "0"})
+        world.server.call(taste.logs.flush)
 
 
 def test_a_library_album_s_and_artist_s_radio(
@@ -1652,7 +1752,8 @@ def test_a_library_song_s_first_radio_waits_within_the_budget_then_answers_what_
         assert took < 3.0 and 0 < len(known) < len(PLACED_EXPECTED)
         # What is known, filled up with Navidrome's own.
         assert first[: len(known)] == PLACED_EXPECTED[: len(known)]
-        assert set(first[len(known) :]) == theirs
+        assert set(first[len(known) :]) <= theirs
+        assert len(first) == len(known) + 4 + 1  # four for the seed, one joint credit
         assert saved_at(world, PLACED_KEY) is None  # still being made
         assert until(lambda: saved_at(world, PLACED_KEY) is not None, 20)
     finally:
@@ -2057,21 +2158,66 @@ LONG_KEY = f"demo.xx:radio:song:demo:{LONG_SEED['ref']['id']}"
 # Fifty songs Last.fm lists as similar to it: those of catalog artists first (a search
 # each), then those of artists the library has (the placeholders' at once).
 LONG_SIMILAR = [
-    *(
-        (artist, title)
-        for songs, artist in ((BAND_SONGS, BAND), (PRESCOTT, "Silas Prescott"))
-        for title in songs
-        if "Remastered" not in title and title != LONG_SEED["title"]
-    ),
-    *(("Jonah Fairbanks", title) for title in FAIRBANKS),
-    *((OKAFOR, title) for title in OKAFOR_SONGS),
-][:50]
+    (BAND, "Distant"),
+    (BAND, "Frozen Rivers"),
+    (BAND, "Frozen Shadows"),
+    (BAND, "Open 3"),
+    *PEERS,
+    ("Jonah Fairbanks", "Golden Rivers"),
+    (OKAFOR, A_PLACED["title"]),
+]
 SEARCHES = {
     BAND: "search-anniversary",
     "Silas Prescott": "search-covers",
     "Jonah Fairbanks": "search-ep",
     OKAFOR: "search-soundtrack",
 }
+
+
+def test_song_radio_keeps_the_first_four_and_two_each_after_hides(
+    world: DeliveryWorld,
+    client: SubsonicClient,
+    replay: Replay,
+    lastfm: FakeLastFm,
+    radio: Radio,
+) -> None:
+    band = ["Distant", "Frozen Rivers", "Frozen Shadows", "Open 3", "Iron Parade", "Copper 2"]
+    guests = ["Glass Stones", "Golden Tides", "Pale Lanterns", "Amber Canyon"]
+    listed = [(BAND, title) for title in band] + [("Silas Prescott", title) for title in guests]
+    for artist, title in listed:
+        replay.aliases[f"{artist} {title}".lower()] = TERMS[SEARCHES[artist]]
+    lastfm.tracks[(BAND, LONG_SEED["title"])] = [*listed, *PEERS[:4]]
+    forget(world, LONG_KEY)
+    taste = world.services.taste
+    assert taste is not None
+    users = world.nd.native("GET", "user").json()
+    owner = next(u["id"] for u in users if u["userName"] == ADMIN_USER)
+    change = None
+    seed = sid(LONG_SEED)
+    tail = [*guests[:2], *(title for _, title in PEERS[:4])]
+    try:
+        assert [s["title"] for s in similar(client, id=seed)] == [*band[:4], *tail]
+        assert len(saved_refs(world, LONG_KEY)) == len(listed) + 4  # replacements remain
+        clear_cache(world)
+        sent = replay.api_requests
+        change = world.server.call(
+            lambda: taste.steering.steer(
+                owner, "hide", "song", sid(BAND_SONGS[band[0]]), source="dashboard"
+            )
+        )
+        assert [s["title"] for s in similar(client, id=seed)] == [*band[1:5], *tail]
+        radio.varied = True
+        shown = similar(client, id=seed)
+        assert len(shown) == 10 and band[0] not in {s["title"] for s in shown}
+        assert sum(s["artist"] == BAND for s in shown) == 4
+        assert sum(s["artist"] == "Silas Prescott" for s in shown) == 2
+        assert replay.api_requests == sent  # the saved list knows the seed's artist
+    finally:
+        radio.varied = False
+        if change is not None:
+            world.server.call(lambda: taste.steering.undo(owner, change.id, source="dashboard"))
+        del lastfm.tracks[(BAND, LONG_SEED["title"])]
+        forget(world, LONG_KEY)
 
 
 class Searches(list[tuple[float, int | None]]):
@@ -2090,7 +2236,8 @@ def slow_catalog(
     at once; Last.fm lists ``LONG_SIMILAR``. Yields each search's (time, urgency), and its
     term."""
     for artist, title in LONG_SIMILAR:
-        replay.aliases[f"{artist} {title}".lower()] = TERMS[SEARCHES[artist]]
+        if artist in SEARCHES:
+            replay.aliases[f"{artist} {title}".lower()] = TERMS[SEARCHES[artist]]
     lastfm.tracks[(BAND, LONG_SEED["title"])] = LONG_SIMILAR
     cache = world.services.catalog
     assert cache is not None
@@ -2180,12 +2327,12 @@ def test_a_library_song_s_linked_similar_songs_answer_without_waiting_for_the_ca
     forget(world, named)
     searched = len(slow_catalog)
     try:
-        songs, took = timed(client, only_ours(world), count=3)
+        songs, took = timed(client, only_ours(world), count=2)
         assert until(lambda: saved_at(world, named) is not None, 30)
     finally:
         del lastfm.tracks[(KESSEL, "Low Ceiling")]
     print(f"radio timing: library song, linked similar songs {took:.2f}s")
-    assert took < SLOW_SEARCH and len(songs) == 3
+    assert took < SLOW_SEARCH and len(songs) == 2
     assert all(not s.startswith("sh.") for s in songs)  # the library's own entries
     refs = saved_refs(world, named)
     assert refs[:3] == [OKAFOR_SONGS[t]["ref"]["id"] for _, t in placed]  # the catalog's
@@ -2195,7 +2342,7 @@ def test_a_library_song_s_linked_similar_songs_answer_without_waiting_for_the_ca
     # start, may search the catalog meanwhile.)
     assert sum(1 for term in slow_catalog.terms[searched:] if term in listed) <= 21
     whole = [s["id"] for s in similar(client, id=only_ours(world), count=4)]
-    assert whole[3] == library_ids(world)["owned"]
+    assert whole[2] == library_ids(world)["owned"]  # third song by the same artist skipped
 
 
 def test_another_recording_under_the_same_title_is_never_the_catalog_s_song(
@@ -2310,7 +2457,8 @@ def long_list(
     """``LONG_SIMILAR``'s radio saved, and its songs as a request is shown them in the
     list's order; varied picks on for the test."""
     for artist, title in LONG_SIMILAR:
-        replay.aliases[f"{artist} {title}".lower()] = TERMS[SEARCHES[artist]]
+        if artist in SEARCHES:
+            replay.aliases[f"{artist} {title}".lower()] = TERMS[SEARCHES[artist]]
     lastfm.tracks[(BAND, LONG_SEED["title"])] = LONG_SIMILAR
     forget(world, LONG_KEY)
     c = world.client(headers=HOST, client="Radio")
@@ -2664,7 +2812,7 @@ def test_a_joined_credit_with_a_refused_key_gets_the_radio_of_its_catalog_artist
     try:
         songs = [s["id"] for s in similar(client, id=seed)]
         assert history.refusals.refused(SecretStr(KEY))
-        assert songs[: len(expected)] == expected
+        assert songs[:4] == expected[:4] and len(songs) == 4  # two per artist
         ending = radio_module.WITHOUT_LASTFM
         assert until(lambda: saved_at(world, song_key + ending) is not None, 15)
         assert saved_at(world, OKAFOR_SIMILAR_KEY + ending) is not None

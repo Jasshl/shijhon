@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% from "_songs.html" import reactions, mix_links, song_player with context %}
+{% set title = track.title if track else "Song unavailable" %}
+{% block main %}
+<div class="page-head"><div class="page-title">
+  <p class="page-back"><a href="{{ prefix }}/discovery">Discovery</a></p>
+  <h1>{{ title }}</h1>
+  {% if track %}<p class="page-summary">{{ track.artist }}{% if track.album %} · {{ track.album }}{% endif %}</p>{% endif %}
+</div></div>
+{% if message %}
+<div class="notice {{ 'notice-error' if error else 'notice-ok' }}" role="{{ 'alert' if error else 'status' }}">
+  {{ message }}
+  {% if undo %}<form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="undo" value="{{ undo }}"><button class="btn-small" name="action" value="undo">Undo</button></form>{% endif %}
+</div>
+{% endif %}
+{% if track %}
+<section class="group song-page" aria-label="Playback and feedback">
+  {{ song_player(track, prefix ~ "/songs/" ~ key ~ "/preview", "Playback is unavailable. You can still choose an action.") }}
+  <form method="post" class="song-reactions">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {{ reactions(true) }}
+  </form>
+  {{ mix_links(track) }}
+</section>
+{% endif %}
+{% endblock %}

@@ -51,13 +51,17 @@
 </section>
 {% endif %}
 <section class="group" id="downloads-progress" aria-labelledby="progress-title" data-live{% if live %} data-running{% endif %}>
-  <div class="group-head"><h2 id="progress-title">Progress</h2><p class="group-meta" data-reload-hint><a href="{{ prefix }}/downloads">Refresh</a></p></div>
+  <div class="group-head"><h2 id="progress-title">Progress</h2><p class="group-meta" data-reload-hint><a href="{{ prefix }}/downloads{% if offset %}?offset={{ offset }}{% endif %}">Refresh</a></p></div>
 {% for batch in batches %}
   <article class="rows music-card downloads-batch" aria-labelledby="batch-{{ batch.id }}">
     <div class="downloads-batch-head"><h3 id="batch-{{ batch.id }}">{{ batch.title }} · {{ batch.state|capitalize }}</h3><p class="field-help">Started {{ batch.created|when }}. {{ batch.total }} songs, {{ batch.unique }} different songs.</p></div>
-    <div class="meter"><div class="meter-head"><p role="status">{{ batch.available }} of {{ batch.total }} songs ready{% if batch.failed %}; {{ batch.failed }} failed{% endif %}.</p></div><progress max="{{ batch.total or 1 }}" value="{{ batch.available }}" aria-label="Songs ready in {{ batch.title }}"></progress></div>
+    <div class="meter"><div class="meter-head"><p role="status">{{ batch.available }} of {{ batch.total }} songs ready. {% if batch.failed %}<a href="{{ prefix }}/downloads/{{ batch.id }}/failed{% if offset %}?start={{ offset }}{% endif %}" aria-label="{{ batch.failed }} failed in {{ batch.title }}">{{ batch.failed }} failed</a>{% endif %}</p></div><progress max="{{ batch.total or 1 }}" value="{{ batch.available }}" aria-label="Songs ready in {{ batch.title }}"></progress></div>
+{% for item in batch.active|default([]) %}
+    <p class="field-help">{{ item.state|capitalize }} · #{{ item.position + 1 }} <strong>{{ item.title }}</strong>{% if item.artist %} · {{ item.artist }}{% endif %}</p>
+{% endfor %}
 {% if batch.error %}<div class="notice notice-warn"><p>{{ batch.error }}</p></div>{% endif %}
-    <details class="form-more"><summary>Songs</summary><ol class="mix-tracks">
+{% if batch.more_active|default(false) %}<p class="field-help">Showing the first 50 songs in progress.</p>{% endif %}
+    <details class="form-more" id="songs-{{ batch.id }}"><summary id="toggle-{{ batch.id }}">Songs</summary><ol class="mix-tracks">
 {% for item in batch['items'][:50] %}<li><div><strong>{{ item.title }}</strong>{% if item.artist %} · {{ item.artist }}{% endif %}</div><p class="field-help">{{ item.state|capitalize }}{% if item.entries > 1 %} · {{ item.entries }} times in playlist{% endif %}{% if item.error %}: {{ item.error }}{% endif %}</p></li>{% endfor %}
     </ol>{% if batch.unique > 50 %}<p class="field-help">Showing the first 50 different songs. Totals include repeats.</p>{% endif %}</details>
     <form class="form-actions" method="post" action="{{ prefix }}/downloads/{{ batch.id }}/action"><input type="hidden" name="csrf" value="{{ csrf }}">
@@ -70,8 +74,14 @@
 {% endif %}</form>
   </article>
 {% else %}
-  <p class="empty">Nothing prepared yet.</p>
+  <p class="empty">{{ 'No more playlists.' if offset else 'Nothing prepared yet.' }}</p>
 {% endfor %}
+{% if previous is number or following is number %}
+  <nav class="form-actions" aria-label="More playlists">
+    {% if previous is number %}<a class="btn" href="{{ prefix }}/downloads?offset={{ previous }}#downloads-progress">Previous</a>{% endif %}
+    {% if following is number %}<a class="btn" href="{{ prefix }}/downloads?offset={{ following }}#downloads-progress">Next</a>{% endif %}
+  </nav>
+{% endif %}
 </section>
 {% if live %}<script src="{{ prefix }}/static/progress.js" defer></script>{% endif %}
 {% endblock %}

@@ -11,7 +11,7 @@ Automatic naming uses the existing final ordering call. The name and selection a
 saved together before preview or publication, so retries, restarts and refreshes keep
 the first title.
 
-Listening history needs a configured profile and application key. The library-context
+Listening history uses the account's chosen source. The library-context
 option shares a bounded sample of up to 100 artist/title/album entries; library
 membership does not establish that you listened to a track. Exact recording lookup still
 checks your accessible library to reuse music; that lookup does not feed unrelated
@@ -24,10 +24,9 @@ publication and recovery. Version text must be evidenced in the resolved title;
 a version that cannot be verified fails rather than accepting a different remaster.
 Ambiguous or unavailable recordings are skipped. There are at most three suggestion
 rounds and at most the configured candidate limit (capped at 300) attempted suggestions.
-The final selection must have the exact count, no repeated recording and the requested
-artist limit. AI also checks the free-text instructions; those semantic judgments depend
-on the model. An invalid or insufficient selection fails clearly instead of silently
-ignoring the instructions. Track selection and release effects are frozen before native
+If too few songs fit after those rounds, the AI orders the available songs. Its answer
+must match the count it was given, without repeats or exceeding the artist limit.
+The model judges whether the music fits the free-text instructions. Track selection and release effects are frozen before native
 publication.
 
 The final call also returns a one-sentence goal and, for each song, a short reason and
@@ -123,8 +122,12 @@ left out.
 
 ### Sources of listening history and similar songs
 
-Each account chooses its sources on the **Playlists** page. Navidrome's plays, the default
-listening history, are read as your account each time they are needed and are not saved.
+The default is the account's [local play log](taste.md#the-logs). Until it covers
+90 days, mixes also use earlier plays from Navidrome. Listening reports and AI context
+use only observed plays from the log within the configured history window. Changing
+the default leaves existing source choices in place.
+
+If you choose Navidrome, Shijhon reads its play counts as your account on each use.
 Navidrome keeps a song's play count and its last play, so the history holds the songs last
 played within `history_days`, each with all its plays. The read covers at most the 300
 most recently played albums and eight seconds, and a mix's details and the agents' answer
@@ -132,7 +135,7 @@ say when it stopped short. ListenBrainz listens are read from
 the public profile of the username you enter, without a token, and imported like Last.fm's.
 An account that used a Last.fm key before these choices existed keeps Last.fm for each of
 them. Last.fm answers only keys whose account has Last.fm Pro. A key it refuses is
-remembered for a day, the **Playlists** page says so, and similar songs come from
+remembered for a day, the Discovery settings show it, and similar songs come from
 ListenBrainz meanwhile, or from Navidrome's own while ListenBrainz is off.
 
 ### The Last.fm connection
@@ -165,6 +168,12 @@ your Last.fm username nor anything about what you listened to.
 
 ### Previews and refreshes
 
+Discovery mixes normally need 80% of the requested songs, described playlists and
+agent track lists 90%, rounded up. You can set each share separately from 1 to 100%.
+A request requiring every track still needs them all. A shorter selection waits for
+manual approval. A scheduled mix can try again at its next refresh. When the catalog
+asks for a wait, the worker saves progress and retries for up to six hours.
+
 With **Review before publishing**, creation, rule saves, manual generation and scheduled
 refreshes stop at a preview. Previewing adds no library files; one waiting preview blocks
 further generations of that mix until published or discarded. **Generate preview** always
@@ -181,17 +190,34 @@ and publishes a new selection, or creates a preview; refreshes wait for that pub
 
 ### Candidates
 
-Later history imports overlap seven days to pick up delayed scrobbles. Your library's
-contents and placeholder files do not count as listening history. Candidates are the
-songs your source of similar songs lists as similar to the twelve songs you played most,
-recently weighing more. Shijhon sends ListenBrainz the artists and titles of those twelve
-songs, without your name or account. With Last.fm, ListenBrainz is asked beside it and
-waited for at most ten seconds after Last.fm's last answer, a song both list scores for
-both and comes first, and when ListenBrainz fails the mix is made from Last.fm's songs.
-With ListenBrainz, Navidrome's own similar songs stand in for the seeds ListenBrainz knows
-none for. Navidrome's own, chosen alone, gives only songs in your library. Shijhon checks
-recording titles, versions, artists and available duration, album and recording
-identifiers. Ambiguous matches are skipped.
+History imports overlap seven days to pick up delayed scrobbles. The [taste
+profile](taste.md#discovery-mixes) guides the mix. It can draw on earlier favorites,
+unplayed tracks from albums you started, more music by your artists, similar artists,
+songs people played together and matches from a connected sound analyzer.
+
+For up to 12 starting artists, Shijhon asks Navidrome for related artists and
+can use the catalog's own recommendations. Choosing Last.fm adds its related
+artists. Each provider earns a share of new-artist picks from what you play.
+If several suggest the same song, it gets one place and each provider gets credit.
+
+To add a recommendation source independently of your catalog, install a trusted
+[discovery adapter](../development.md#discovery-adapters) alongside Shijhon and
+list its entry point in your configuration. You can enable up to four.
+None are enabled by default.
+
+```toml
+[playlists]
+discovery_adapters = ["example"]
+```
+
+Choosing Navidrome for similar songs skips these adapters and the catalog's
+recommendation lists. Shijhon can still look up songs by the artists Navidrome
+suggests. Local previews reuse recent results for the same account and seeds.
+
+Shijhon ranks the candidates before looking up recordings. It checks titles, versions,
+artists and available duration, album and recording identifiers. Ambiguous matches
+are skipped. If the selection falls short, it checks a reserve of half each group's
+places plus two. User exclusions and the per-artist limit still apply.
 
 When a local album has a current match, discovery prefers that edition when the
 recording's ISRC and details agree. The saved selection records the edition that will

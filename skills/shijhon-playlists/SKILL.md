@@ -21,13 +21,16 @@ personal context to work around a missing setting.
   plus album/version where needed as `tracks` to `create_playlist`. Put the user's
   wish and constraints in `prompt`: Shijhon saves it as the playlist's brief, so you
   or another agent later know what the playlist is for. No server model is used.
-  `count` is taken from the tracks. `max_per_artist` defaults to 2; pass a higher value
+  Send the user's requested `count` even if you found fewer tracks.
+  `max_per_artist` defaults to 2. Pass a higher value
   (up to 10) when the user's list repeats an artist.
 - A change's answer waits a few seconds for the work. If it has not finished, the answer
   has a `next` that says what to call. Songs in `published_songs` are live; in an
   unfinished change's answer they are left out.
-- Shijhon publishes the tracks that resolve (the original release when several
-  versions match) and leaves out the rest; status `tracks` gives each one's outcome
+- Check `done_percent` and `minimum`. A `short` preview needs review. Tell the user
+  how many songs you found. Publish fewer only if they agree, or discard the preview
+  before changing the list. An explicitly chosen hidden song stays and is labeled.
+- Shijhon matches the original release when several versions fit. Status `tracks` gives each one's outcome
   and, for a left-out track, its `reason` and `candidates`. Close the gaps with
   `add_playlist_tracks` on the same request, never a new request: send the
   candidate's exact title or album when it is the recording you meant, or a fitting
@@ -62,6 +65,15 @@ yourself in a replacement; editing it needs those permissions too.
 - Read history or library only when the user asks to use that source for this
   task, through `get_listening_history`, `search_library` or `get_native_playlists`.
   Permission alone is not consent. Library membership is not listening evidence.
+- For personal picks, use `get_taste` and `get_suggestions` with history permission.
+  Check `basis.confidence`. Send each pick as `{"ref":"…"}` in `create_playlist`
+  tracks so publication credits the source. Mix refs and named tracks in your order.
+- When asked how any Shijhon playlist went, use `get_playlist_feedback` with status
+  permission. Draw no conclusions from `listened: false` or `maybe_skipped`.
+  Reading star ratings needs the separate Read ratings permission.
+- Only when asked to change personal suggestions, use `steer` with Steer suggestions.
+  Preview with `dry_run` and keep one idempotency key through retries. Changing
+  rating steering leaves the user's ratings untouched.
 - When the user relates a request to a playlist or songs they have ("like my Evening
   mix, but more energetic"), find it with `get_native_playlists` and look at it with
   `get_playlist_profile` before choosing. With a description for server AI, pass its ID
@@ -71,8 +83,8 @@ yourself in a replacement; editing it needs those permissions too.
   Shijhon also does not look up playlist names written in the prompt; with it, a playlist
   the prompt only names is found by name and its songs are not removed.
 
-- `get_new_releases` lists the new releases of the artists the user follows (their
-  favorite and most played artists), the newest first, when the user asks what is new
+- `get_new_releases` lists the new releases of the artists the user follows (those they
+  play and favorite most), best first with a score and a reason, when the user asks what is new
   or wants a playlist of new music. It needs the library and history permissions. Only
   the user can turn following on, on the dashboard's New releases page; when it is off,
   say so instead of guessing. The albums are catalog releases not yet in the library:

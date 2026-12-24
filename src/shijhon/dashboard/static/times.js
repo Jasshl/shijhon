@@ -17,6 +17,7 @@
     switch (element.dataset.time) {
       case 'hm': return hm(at);
       case 'day': return day(at);
+      case 'recorded': return `${day(at)} ${at.getFullYear()}, ${hm(at)}`;
       case 'when':
         return sameDay(at, now) && Math.abs(now - at) < 86400000 ? hm(at) : `${day(at)}, ${hm(at)}`;
       default: return null;

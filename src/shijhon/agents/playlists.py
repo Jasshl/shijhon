@@ -12,6 +12,7 @@ from mcp.server import MCPServer
 from mcp.types import CallToolResult, ToolAnnotations
 from pydantic import Field
 
+from shijhon.agents.taste import visible_reason
 from shijhon.playlists.changes import Changes, DiscoveryMix, Replacement, TrackEdit
 from shijhon.playlists.edits import SHOWN, music, remembered
 from shijhon.playlists.import_completion import missing_entries
@@ -99,9 +100,8 @@ def next_step(ident: str, state: str, *, live: bool) -> str:
         return "This run was discarded and nothing was published."
     if state == "postponed":
         return (
-            "This scheduled refresh was put off because the account's daily limit of added "
-            "releases is reached; error says so. Nothing failed and nothing changed: the "
-            "next scheduled refresh tries again." + stays
+            "This refresh was put off. The error field explains why. "
+            "The next scheduled refresh tries again." + stays
         )
     return ""
 
@@ -257,11 +257,30 @@ class PlaylistTools:
         }
         if step := next_step(ident, status["state"], live=live):
             status["next"] = step
+        if status["state"] == "preview" and status.get("short"):
+            status["next"] = (
+                "This playlist fell short. Tell the user how many songs were found. "
+                "Use review_playlist_preview to publish the shorter list only if they ask, "
+                "or discard the preview before adding tracks or replacing the list."
+                if status["selected"]
+                else "This preview is empty. Discard it before trying a different selection."
+            )
+        if status["state"] == "preview" and status.get("clear_inbox"):
+            status["next"] = (
+                "Publishing would empty this new releases playlist. Use review_playlist_preview "
+                "to publish only if the user confirms clearing it, or discard the preview."
+            )
+        if status.get("preview_revision"):
+            status["next"] += (
+                " Include preview_revision when publishing or discarding this preview."
+            )
         if kind == "discovery":
             status["rules"] = {
                 key: getattr(definition, key)
                 for key in (
+                    "preset",
                     "unfamiliar_percent",
+                    "new_from_artists",
                     "max_per_artist",
                     "exclude_days",
                     "repeat_days",
@@ -300,7 +319,8 @@ class PlaylistTools:
                 "Reading the songs of this playlist that you did not choose needs the "
                 "library permission" + (" and the history permission." if history else ".")
             )
-        if not shown(json.loads(latest["data"]) if latest else {}):
+        data = json.loads(latest["data"]) if latest else {}
+        if not shown(data):
             status.pop("tracks", None)
             status.pop("resolution", None)
             status |= {
@@ -311,6 +331,25 @@ class PlaylistTools:
                 "edits": {},
             }
             return status
+        if kind == "discovery" and allowed:
+            status["rules"].update(
+                seed_artists=definition.seed_artists,
+                seed_songs=[song.model_dump() for song in definition.seed_songs],
+                exclude_genres=definition.exclude_genres,
+            )
+        # A hidden song the agent explicitly chose stays in the playlist. Label the
+        # result without exposing whether the choice came from a rating.
+        if "ratings" not in scopes:
+            for row in status["selected"]:
+                row["reason"] = visible_reason(row["reason"], False)
+        if (
+            (token.claims or {}).get("discovery_consent")
+            and (kind == "agent_curated" or data.get("agent"))
+            and (mine or self.chose(data, grant) or "history" in scopes)
+        ):
+            await self.service.requests.label_hidden(
+                owner, data.get("selected", []), status["selected"]
+            )
         if mine or "library" in scopes:
             status["user_edits"] = await self.user_edits(ident)
         if not mine and "library" not in scopes:
@@ -552,6 +591,7 @@ class PlaylistTools:
         run_id: str,
         action: Literal["publish", "discard"],
         enable: bool | None,
+        preview_revision: str = "",
     ) -> dict[str, Any]:
         await self.tools.auth("create")
         async with self.service.changing():
@@ -565,7 +605,13 @@ class PlaylistTools:
                 # ``Requests.guard`` reads no context for it; an edit asked for it then).
                 await self.changing("create", *context(definition))
             await self.changes.review(
-                owner, ident, run_id, action, enable_refreshes=enable, actor=grant
+                owner,
+                ident,
+                run_id,
+                action,
+                enable_refreshes=enable,
+                preview_revision=preview_revision,
+                actor=grant,
             )
         return {"request": await self.answer(ident)}
 
@@ -700,9 +746,12 @@ def register_playlist_tools(mcp: MCPServer, tools: Tools) -> None:
         run_id: str,
         action: Literal["publish", "discard"],
         enable_refreshes: bool | None = None,
+        preview_revision: str = "",
     ) -> CallToolResult:
         """Publish or discard a playlist's waiting preview (state `preview`; `run` from
-        get_playlist_request) when the user has seen it and asks. Publishing a discovery
+        get_playlist_request) when the user has seen it and asks. If that preview has
+        preview_revision, pass it unchanged with either action. If the preview changed,
+        read it again and let the user review the new songs. Publishing a discovery
         mix, or a description that used history or library, needs that permission too;
         the preview of a replacement (songs an agent sent) does not.
         Discovery mixes: `enable_refreshes` true or false turns their daily/weekly
@@ -710,23 +759,24 @@ def register_playlist_tools(mcp: MCPServer, tools: Tools) -> None:
         when the mix was made. Discarding leaves the published playlist as it was.
         """
         return await tools.guarded(
-            lambda: playlists.review(request_id, run_id, action, enable_refreshes)
+            lambda: playlists.review(request_id, run_id, action, enable_refreshes, preview_revision)
         )
 
     @mcp.tool(annotations=write)
     async def create_discovery_mix(mix: DiscoveryMix, idempotency_key: str) -> CallToolResult:
-        """Create a discovery mix: Shijhon picks songs similar to the user's listening
-        history (from the source they chose: Navidrome's plays, ListenBrainz or Last.fm),
-        mostly ones they have not heard, on the server. Needs history permission and that
-        source set up; `instructions` also need server AI.
+        """Create a discovery mix with history permission and the user's chosen source.
+        Set unfamiliar_percent for the share from new artists, optional seeds and genre
+        exclusions. For a rolling list of new releases, use new_from_artists without
+        seeds or instructions. Instructions require server AI.
         Refreshes only with an explicit user request (`enable_refreshes` and a cadence).
         """
         return await tools.guarded(lambda: playlists.discover(mix, idempotency_key))
 
     @mcp.tool(annotations=replace)
     async def update_discovery_mix(request_id: str, mix: DiscoveryMix) -> CallToolResult:
-        """Save new rules for a discovery mix and make a new selection with them; a
-        selection still waiting is discarded and refreshes stay off unless
+        """Save new rules for a discovery mix and make a new selection with them.
+        The preset stays the same. Review an edited preview before changing the rules.
+        Other pending selections are discarded and refreshes stay off unless
         `enable_refreshes`. Only on the user's request.
         """
         return await tools.guarded(lambda: playlists.rediscover(request_id, mix))

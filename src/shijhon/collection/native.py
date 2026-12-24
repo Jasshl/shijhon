@@ -27,6 +27,7 @@ from shijhon.collection.query_index import (
     IndexPending,
     SetupRequired,
     SourcePage,
+    native_favorites,
 )
 from shijhon.collection.visibility import Visibility, number, query_pairs
 from shijhon.navidrome.client import NavidromeError
@@ -280,8 +281,27 @@ class NativeVisibility:
                 normal.append(("_sort", "id"))
 
             refreshed: list[tuple[bytes, bytes]] = []
+            # The artist list with the albums list ``whole``: also the artists the account
+            # favorited, after Navidrome's own rows (where it does not list them already).
+            favorites = await self.index.favorite_artists(binding) if kind == "artist" else []
+            extra = native_favorites(favorites, values)
+            listed: list[int] = []  # Navidrome's own total, from its first page
 
             async def fetch(offset: int, limit: int) -> SourcePage:
+                if listed and offset >= listed[0]:
+                    at = offset - listed[0]
+                    return SourcePage(extra[at : at + limit], listed[0] + len(extra))
+                page = await native_page(offset, limit)
+                if not extra:
+                    return page
+                if offset == 0:
+                    listed.append(page.total or 0)
+                rows = list(page.rows)
+                if offset + len(rows) >= listed[0]:  # its last page: the first ones join it
+                    rows += extra[: max(0, limit - len(rows))]
+                return SourcePage(rows, listed[0] + len(extra))
+
+            async def native_page(offset: int, limit: int) -> SourcePage:
                 data, response_headers = await self._json(
                     raw, [*normal, ("_start", str(offset)), ("_end", str(offset + limit))], headers
                 )
@@ -303,7 +323,7 @@ class NativeVisibility:
             )
             key = await self.index.ensure(
                 binding,
-                ("native", kind, query_pairs(normal)),
+                ("native", kind, query_pairs(normal), *((tuple(favorites),) if favorites else ())),
                 fetch,
                 validate,
                 lane=lane,
@@ -332,6 +352,7 @@ class NativeVisibility:
                 descending=values.get("_order", "").lower() == "desc",
                 direct_album=album,
                 artist_role=values.get("role", ""),
+                favorite_role=values.get("role", ""),
                 preserve_album_metadata=kind == "album",
             )
             if unbounded and page.total > 5000:
@@ -346,7 +367,9 @@ class NativeVisibility:
                 sending,
                 scope,
                 200,
-                page.rows,
+                [{k: v for k, v in r.items() if k != "__favorite"} for r in page.rows]
+                if kind == "artist"
+                else page.rows,
                 [
                     *refreshed,
                     (b"x-total-count", str(page.total).encode()),

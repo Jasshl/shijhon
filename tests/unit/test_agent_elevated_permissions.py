@@ -55,8 +55,8 @@ def box(page: str, scope: str) -> str | None:
     return page.split(name, 1)[1].split(">", 1)[0] if name in page else None
 
 
-def test_the_elevated_permissions_are_the_two_that_reach_beyond_playlists() -> None:
-    assert ELEVATED == ("add", "admin") and set(ELEVATED) <= set(SCOPES)
+def test_taste_changes_ratings_library_writes_and_administration_require_opt_in() -> None:
+    assert set(ELEVATED) == {"steer", "ratings", "add", "admin"} <= set(SCOPES)
 
 
 def test_consent_offers_them_cleared_and_administration_to_administrators_only(
@@ -102,8 +102,8 @@ def test_consent_offers_them_cleared_and_administration_to_administrators_only(
             for scope in ELEVATED:
                 assert box(page, scope) is not None and "checked" not in (box(page, scope) or "")
             assert "Offered because you are a Navidrome administrator" in page
-            tokens = await finish_signed_in(http, flow, "create status add admin")
-            assert set(tokens["scope"].split()) == {"create", "status", "add", "admin"}
+            tokens = await finish_signed_in(http, flow, "create status add admin steer ratings")
+            assert set(tokens["scope"].split()) == {"create", "status", *ELEVATED}
             flow = await begin(http, "create status", flow["client_id"])
             page = (await signin(http, flow)).text
             for scope in ELEVATED:

@@ -1,18 +1,19 @@
 """Suite M - the cleanup of unused releases and startup checks,
 against a real Navidrome: its own database (read only) says who used what.
 
-- A catalog album nobody used is taken out ``unused_days`` after it was added (whole
-  releases only); anything any user did with it even once keeps it: a favorite (also
-  one taken back), a rating or play of a song or of the album, a playlist entry, a play
-  queue, a bookmark, delivered audio (an offline download), a stream Shijhon served. A
-  dry run takes nothing out; ``shijhon cleanup`` lists the same.
+- A catalog album nobody keeps or uses is taken out ``unused_days`` after it was added
+  (whole releases only). What any user does with it keeps it while it lasts: a favorite,
+  a rating of 2 or more of a song or of the album, a playlist entry, a play queue, a
+  bookmark, delivered audio (an offline download), and a play or a stream Shijhon served
+  within ``unused_days``. A favorite taken back, a one-star rating and a use that ended
+  keep nothing. A dry run takes nothing out; ``shijhon cleanup`` lists the same.
 - Taken out, it is kept as a record: a view of an old ID shows it as it was, its
   cover comes from the record and a plain stream plays from the add-ons, writing nothing;
   a use (what commits a catalog album, or a stream its audio needs converting for) or
   a commit adds it back with the same song IDs, and it plays.
 - A fill taken out leaves its album shown complete, never filled automatically; its
-  next use (an old ID) fills it again with the same song IDs. A favorite of the album
-  given before the fill does not keep it; one given after does.
+  next use (an old ID) fills it again with the same song IDs. A current favorite of the
+  album keeps it, also one given before the fill.
 - A use found once the files are gone, or a failure, puts the release back; so does the
   next start after a stop in the middle.
 - Placeholders are written only while Navidrome keeps missing files (``PurgeMissing``
@@ -140,32 +141,40 @@ def listed(world: DeliveryWorld, release: str) -> Any:
     return next((c for c in cleanup.last.listed.due if c.ref == release), None)
 
 
-def test_unused_catalog_albums_are_taken_out_and_anything_used_keeps_one(
+def test_unused_catalog_albums_are_taken_out_and_what_lasts_keeps_one(
     world: DeliveryWorld,
 ) -> None:
     admin, other = world.client(), listener(world)
     unused, unused_songs, unused_album = made(world, "m-unused")
     uses: dict[str, str] = {}
+    ended: list[str] = []
     release, songs, album = made(world, "m-starred")
     other.ok("star", {"id": songs[1]})  # another user's favorite
     uses[release] = "favorited"
     release, songs, _ = made(world, "m-once")
     admin.ok("star", {"id": songs[0]})
-    admin.ok("unstar", {"id": songs[0]})
-    uses[release] = "favorited, rated or played once"
+    admin.ok("unstar", {"id": songs[0]})  # taken back: keeps nothing
+    ended.append(release)
+    release, songs, _ = made(world, "m-one-star")
+    other.ok("setRating", {"id": songs[0], "rating": 1})  # one star keeps nothing
+    ended.append(release)
     release, songs, _ = made(world, "m-played")
     other.ok("scrobble", {"id": songs[0], "submission": "true"})
+    played = release
     uses[release] = "played"
     release, songs, _ = made(world, "m-listed")
     admin.ok("createPlaylist", {"name": "m-list", "songId": songs[0]})
     uses[release] = "in a playlist"
+    release, songs, _ = made(world, "m-song-rated")
+    other.ok("setRating", {"id": songs[1], "rating": 2})
+    uses[release] = "rated"
     release, _, album = made(world, "m-album-rated")
     other.ok("setRating", {"id": album, "rating": 4})
     uses[release] = "its album rated"
     release, _, album = made(world, "m-album-once")
     other.ok("star", {"albumId": album})
     other.ok("unstar", {"albumId": album})
-    uses[release] = "its album favorited, rated or played once"
+    ended.append(release)
     release, songs, _ = made(world, "m-queued")
     other.ok("savePlayQueue", {"id": songs[0]})
     uses[release] = "in a play queue"
@@ -176,31 +185,34 @@ def test_unused_catalog_albums_are_taken_out_and_anything_used_keeps_one(
     world.add_source(addon)
     try:
         streamed, _, _ = world.placeholder_track("m-streamed", [addon])
-        # A stream Shijhon served (clients that never report plays).
+        # A stream Shijhon served (apps that never report plays).
         assert other.request("stream", {"id": streamed}).status_code == 200
         downloaded, _, _ = world.placeholder_track("m-downloaded", [addon])
         assert admin.request("download", {"id": downloaded}).status_code == 200
     finally:
         world.clear_sources()
+    streamed_release, downloaded_release = (
+        release_of(world, streamed),
+        release_of(world, downloaded),
+    )
     young, _, _ = made(world, "m-young")
-
-    async def younger() -> None:
-        await world.services.store.execute(
-            "UPDATE releases SET created_at = ? WHERE ref = ?", [time.time() + 20 * DAY, young]
-        )
-
-    call(world, younger)
-    done = sweep(world)  # (other tests' unused albums may go too)
+    # All were added 40 days ago (the uses are of today), the young one 10 days ago.
+    aged(world, unused, *uses, *ended, streamed_release, downloaded_release)
+    aged(world, young, days=10)
+    done = sweep(world, days=0)  # (other tests' unused albums may go too)
     assert "Artist m-unused - Album m-unused" in done.removed
     assert done.failed == 0 and done.kept == 0
     assert not in_library(world, unused)
+    for release in ended:
+        assert not in_library(world, release), release
     for release, why in uses.items():
         assert in_library(world, release), release
         assert why in listed(world, release).kept, (release, listed(world, release).kept)
-    for song, why in ((streamed, "streamed or downloaded"), (downloaded, "delivered audio")):
-        row = call(world, lambda s=song: world.services.store.fetchone(
-            "SELECT release_ref FROM placeholders WHERE song_id = ?", [s]))  # fmt: skip
-        assert why in " ".join(listed(world, row["release_ref"]).kept)
+    for release, why in (
+        (streamed_release, "streamed or downloaded lately"),
+        (downloaded_release, "delivered audio in place"),
+    ):
+        assert why in listed(world, release).kept, (release, listed(world, release).kept)
     assert in_library(world, young) and listed(world, young) is None
     # Gone from the library (Navidrome keeps them as missing files) ...
     for song in unused_songs:
@@ -211,6 +223,13 @@ def test_unused_catalog_albums_are_taken_out_and_anything_used_keeps_one(
             "album", []
         )
     }
+    # 31 days on, a play or a stream of today no longer keeps its release; the rest last.
+    with listing_only(world, *uses, streamed_release, downloaded_release):
+        done = sweep(world, days=31)
+    assert done.failed == 0
+    assert not in_library(world, played) and not in_library(world, streamed_release)
+    for release in (*(r for r in uses if r != played), downloaded_release):
+        assert in_library(world, release), release
 
 
 def test_a_dry_run_takes_nothing_out_and_the_command_lists_the_same(
@@ -412,7 +431,6 @@ def test_an_old_copy_of_this_librarys_database_takes_nothing_out(world: Delivery
     aged(world, release, other)
     copy = database_copy(world, "copied-navidrome.db")
     world.client().ok("star", {"id": songs[0]})  # a use the copy does not know of
-    world.client().ok("unstar", {"id": songs[0]})  # (taken back: still a use)
     files = world.placeholder_files()
     with (
         reading(world, copy),
@@ -431,7 +449,7 @@ def test_an_old_copy_of_this_librarys_database_takes_nothing_out(world: Delivery
     row = call(world, lambda: world.services.store.fetchone(
         "SELECT removing_at FROM releases WHERE ref = ?", [release]))  # fmt: skip
     assert row["removing_at"] is None
-    # The current database: the first is kept (its favorite, taken back), the other goes.
+    # The current database: the first is kept (its favorite), the other goes.
     with listing_only(world, release, other):
         done = sweep(world, days=0)
     assert done.refused == "" and done.removed == ["Artist m-copy-other - Album m-copy-other"]
@@ -513,11 +531,11 @@ def seen(world: DeliveryWorld, release: str) -> list[str]:
     return list(call(world, lambda: world.services.engine.seen_uses(release)))
 
 
-def test_a_use_removed_later_still_keeps_its_release(sharing: DeliveryWorld) -> None:
-    """A playlist entry, a play queue, a bookmark or a share that was
-    removed again still counts as a use - Navidrome's database shows only what is there
-    now, so every check records what it sees, in any mode, of releases not due yet too.
-    What begins and ends between two checks is not seen (the limit)."""
+def test_a_use_that_ended_is_noted_and_keeps_nothing(sharing: DeliveryWorld) -> None:
+    """Every check notes the uses it sees (``seen_uses``, in any mode, of releases not due
+    yet too): a playlist entry, a play queue, a bookmark or a share. Once removed again
+    they keep nothing from the daily check; one release taken out on request
+    (``remove_release`` without the cleanup's rule) is still kept by a use seen once."""
     world = sharing
     user = listener(world)
     uses: dict[str, tuple[str, Any]] = {}
@@ -533,18 +551,14 @@ def test_a_use_removed_later_still_keeps_its_release(sharing: DeliveryWorld) -> 
     release, songs, _ = made(world, "m-seen-share")
     share = user.ok("createShare", {"id": songs[0]})["shares"]["share"][0]["id"]
     uses[release] = ("shared", lambda: user.ok("deleteShare", {"id": share}))
-    brief, songs, _ = made(world, "m-seen-brief")
     never, _, _ = made(world, "m-seen-never")
     # A check - off, it lists nothing and takes nothing out, and still notes the uses.
     assert sweep(world, days=0, mode="off").listed is None
     for release, (why, _) in uses.items():
         assert seen(world, release) == [why], release
-    assert seen(world, brief) == [] and seen(world, never) == []
-    # The uses end; one begins and ends with no check between (not seen: the limit).
+    assert seen(world, never) == []
     for _, remove in uses.values():
         remove()
-    user.ok("createBookmark", {"id": songs[0], "position": 1000})
-    user.ok("deleteBookmark", {"id": songs[0]})
     conn = open_read_only(world.nd.data / "navidrome.db")
     try:  # Navidrome shows no trace of them
         for table in ("playlist_tracks", "bookmark", "share"):
@@ -552,18 +566,18 @@ def test_a_use_removed_later_still_keeps_its_release(sharing: DeliveryWorld) -> 
         assert [str(r[0] or "") for r in conn.execute("SELECT items FROM playqueue")] in ([], [""])
     finally:
         conn.close()
-    done = sweep(world, mode="on")  # 31 days on
-    for release, (why, _) in uses.items():
-        assert in_library(world, release), release
-        assert listed(world, release).kept == [f"{why} once"], release
-    assert not in_library(world, brief) and not in_library(world, never)
-    assert len(done.removed) == 2 and done.kept == 0 and done.failed == 0
-    # The engine keeps to it whoever asks (a command, a later caller without a check).
+    # Taken out on request, a use seen once still keeps it.
     engine = world.services.engine
     [kept] = [r for r, (why, _) in uses.items() if why == "shared"]
     removal = call(world, lambda: engine.remove_release(kept))
     assert removal.kept == ["used before (shared)"] and removal.removed == 0
     assert in_library(world, kept)
+    # The daily check takes them all out (31 days on).
+    with listing_only(world, *uses, never):
+        done = sweep(world, mode="on")
+    for release in (*uses, never):
+        assert not in_library(world, release), release
+    assert len(done.removed) == 5 and done.kept == 0 and done.failed == 0
 
 
 def test_a_dry_run_notes_uses_and_one_noted_as_the_files_go_puts_them_back(
@@ -602,7 +616,7 @@ def test_a_dry_run_notes_uses_and_one_noted_as_the_files_go_puts_them_back(
 
 def test_a_use_seen_as_a_release_is_taken_out_is_recorded_too(sharing: DeliveryWorld) -> None:
     """A use that appears between the listing and the removal's own check (its locks held)
-    keeps the release then, and from then on once it is removed again."""
+    keeps the release then; once it ends, the next check takes the release out."""
     world = sharing
     user = listener(world)
     release, songs, _ = made(world, "m-seen-late")
@@ -618,8 +632,10 @@ def test_a_use_seen_as_a_release_is_taken_out_is_recorded_too(sharing: DeliveryW
     assert done.outcomes[release] == "kept: in a playlist" and in_library(world, release)
     assert seen(world, release) == ["in a playlist"]
     user.ok("deletePlaylist", {"id": made_lists[0]})
-    done = sweep(world, mode="on")
-    assert in_library(world, release) and listed(world, release).kept == ["in a playlist once"]
+    with listing_only(world, release):
+        done = sweep(world, mode="on")
+    assert done.removed == ["Artist m-seen-late - Album m-seen-late"]
+    assert not in_library(world, release)
 
 
 def release_of(world: DeliveryWorld, song: str) -> str:
@@ -1361,12 +1377,14 @@ def test_a_fill_taken_out_is_shown_complete_and_filled_again_on_its_next_use(
     # Navidrome's own search: one through Shijhon would queue the album for a match.
     found = world.nd.client().ok("search3", {"query": OWNED.title, "songCount": 0})
     [album] = [a["id"] for a in found["searchResult3"]["album"] if a["name"] == OWNED.title]
-    client.ok("star", {"albumId": album})  # before the fill: no use of it
+    client.ok("star", {"albumId": album})  # before the fill: a favorite all the same
     fills = world.services.fills
     assert fills is not None
     call(world, lambda: fills.fill(album, trigger="a test's use"))
     added = fill_songs(world, album)
     assert len(added) == 15
+    assert sweep(world).removed == [] and fill_songs(world, album) == added
+    client.ok("unstar", {"albumId": album})
     done = sweep(world)
     assert len(done.removed) == 1 and done.placeholders == 15
     assert fill_songs(world, album) == []

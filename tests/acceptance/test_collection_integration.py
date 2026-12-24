@@ -60,7 +60,7 @@ def test_password_sign_in_scans_as_caller_and_keeps_catalog_disabled(navidrome_f
                     action="save",
                     selected=[catalog["track_key"]],
                     request_key="explicit-enable",
-                    profile_id="shijhon",
+                    profile_id="library",
                 )
             )
             for _ in range(5):

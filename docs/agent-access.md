@@ -97,9 +97,8 @@ With the right ones, an agent can:
   follows, once the account turned that on.
 - [prepare a playlist's audio](playlists.md#prepare-a-playlists-audio) on the server.
 - search the catalog and add whole albums from it to the account's library, or a limited
-  number of an artist's releases. They join the account's Shijhon library like an album
-  the account rated or put into a playlist
-  ([what brings music in](collection.md#what-brings-music-in)).
+  number of an artist's releases. They join the account's Your library whole
+  ([your collection](collection.md)).
 - for a Navidrome administrator, act on the albums of the Library page one at a time
   (change a completed album's edition, leave an album with only its own songs, or check
   one again), and read a summary of the server's status without changing anything.
@@ -111,16 +110,19 @@ Permissions are chosen at sign-in and can be changed by connecting again.
 | Permission | What it allows |
 |---|---|
 | Make and change playlists (`create`) | Create playlists and change the account's Shijhon playlists |
-| Check playlists (`status`) | List the account's Shijhon playlists and check their progress |
+| Check playlists (`status`) | List and check all Shijhon playlists for the account, including their songs and listening feedback |
 | Library (`library`) | Read the library and playlists, including the songs of Shijhon playlists the agent didn't make, song facts, and the songs listened together with songs |
-| Listening history (`history`) | Read listening counts from the account's chosen source, which discovery mixes also need. With the library permission, read the new releases of the artists the account follows, which come from its favorites and plays |
+| Listening history (`history`) | Read listening counts, taste and suggestions. Together with Library, read new releases from followed artists |
+| Steer suggestions (`steer`) | Change suggestions, follows and whether ratings guide suggestions |
+| Read ratings (`ratings`) | Include individual ratings in taste and playlist feedback |
 | Downloads (`downloads`) | Prepare playlist audio on the server |
 | AI model (`settings`) | Choose the account's model for [server AI](playlists.md#server-ai) |
 | Add to the library (`add`) | Search the catalog and add albums and artists' releases to the account's library |
 | Server administration (`admin`) | For Navidrome administrators: decide how partly owned albums are completed, as the Library page does, and read the server's status |
 
-Shijhon's instructions tell agents to use history or the library only when a request asks
-for it.
+Steering and reading ratings are off by default. Reconnect an existing agent to
+share taste, suggestions or playlist feedback. In **Discovery → Your taste** you
+can undo an agent's changes together.
 
 Adding to the library and server administration change more than playlists do. Adding
 writes whole albums into the library, which can use the server's disk once their audio is

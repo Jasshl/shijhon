@@ -25,9 +25,9 @@ from shijhon.playlists.prompt import Ordered, Proposals, generate
 from shijhon.playlists.requests import PlaylistRequest, RequestError, digest
 from shijhon.playlists.resolve import choose
 from shijhon.playlists.service import Playlists
-from shijhon.store import Store
 from shijhon.store.db import _bundled_migrations, apply_migrations
 from tests.harness.agents import agent_token
+from tests.unit.database import open_store
 
 
 def connected(owner: str = "owner", **kwargs: Any) -> Connection:
@@ -36,7 +36,7 @@ def connected(owner: str = "owner", **kwargs: Any) -> Connection:
 
 @asynccontextmanager
 async def service_at(path: Path, *, ai: bool = True) -> AsyncIterator[Playlists]:
-    store = await Store.open(path)
+    store = await open_store(path)
     service = Playlists(
         store,
         SimpleNamespace(socket=None, base_url="", library_id=1),
@@ -373,10 +373,10 @@ def test_bearer_isolation_scopes_idempotency_and_revocation(tmp_path: Path) -> N
                     headers=granted,
                     json={"use_history": True, "limit": 1},
                 )
-                assert response.json() == {  # (Navidrome's plays: the default source)
-                    "history": [{"artist": "A", "title": "Heard", "plays": 1}],
-                    "history_source": "navidrome",
-                    "history_format": "recently_played_songs_with_all_time_play_counts",
+                assert response.json() == {
+                    "history": [{"artist": "A", "title": "Heard", "listens": 1}],
+                    "history_source": "shijhon",
+                    "history_format": "recording_listen_counts",
                     "history_complete": True,
                 }
                 service.client.call = AsyncMock(

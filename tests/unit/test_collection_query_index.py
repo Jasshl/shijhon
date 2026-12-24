@@ -26,10 +26,12 @@ from shijhon.collection.query_index import (
 )
 from shijhon.collection.visibility import query_pairs
 from shijhon.store import apply_migrations
+from tests.unit.database import seed_database
 
 
 def seed(path: Path, count: int = 23) -> list[dict[str, object]]:
     rows = []
+    seed_database(path)
     with sqlite3.connect(path) as conn:
         apply_migrations(conn)
         conn.execute("INSERT INTO collection_library_policy VALUES ('1','legacy_shared',1,NULL)")
@@ -43,7 +45,8 @@ def seed(path: Path, count: int = 23) -> list[dict[str, object]]:
                 (owner + "-custom", owner, "Optional fixture"),
             )
             conn.execute(
-                "INSERT INTO collection_preferences VALUES (?,?,0)", (owner, owner + "-custom")
+                "INSERT INTO collection_preferences VALUES (?,?,0,'whole')",
+                (owner, owner + "-custom"),
             )
         conn.execute("INSERT INTO collection_index VALUES ('1','gen','ready',?,1,'')", (count,))
         for i in range(count):
@@ -195,12 +198,7 @@ async def test_exact_pages_membership_modes_and_two_owners(tmp_path: Path) -> No
         assert await index.ensure(one, "songs", fetch, valid) == key
         saved = await index.page(key, one, "song", None, 0, 3)
         assert [i["id"] for i in saved.rows] == ["s00001", "s00003", "s00006"]
-        original = await index.page(key, one, "song", "original", 0, 3)
-        assert original.rows[0]["id"] == "s00000"
-        # Every album holds an original, so All has every album whole (the custom
-        # library's removal of s00000 is not All's).
-        assert (await index.page(key, one, "song", "all", 0, 100)).total == len(rows)
-        assert len(calls) == 5  # membership and mode edits never rescan upstream
+        assert len(calls) == 5  # membership edits never rescan upstream
         other = await index.ensure(two, "songs", fetch, valid)
         assert other != key
         assert (await index.page(other, two, "song", None, 0, 3)).rows[0]["id"] == "s00000"
@@ -208,7 +206,7 @@ async def test_exact_pages_membership_modes_and_two_owners(tmp_path: Path) -> No
             await index.page(key, two, "song", None, 0, 3)
         revoked = replace(one, libraries=frozenset(), generations=())
         with pytest.raises(IndexPending):
-            await index.page(key, revoked, "song", "all", 0, 3)
+            await index.page(key, revoked, "song", None, 0, 3)
         assert (index.path.stat().st_mode & 0o777) == 0o600
         assert (index.path.parent.stat().st_mode & 0o777) == 0o700
 
@@ -346,7 +344,7 @@ async def test_pages_count_each_visible_item_once_with_multiple_selected_songs(
         key = await index.ensure(binding, ("paged", kind), fetch, valid)
         seen = []
         for offset in range(0, len(rows) + 3, 2):
-            page = await index.page(key, binding, kind, "all", offset, 2)
+            page = await index.page(key, binding, kind, None, offset, 2)
             assert page.total == len(rows)
             assert [row["id"] for row in page.rows] == [
                 row["id"] for row in rows[offset : offset + 2]
@@ -1279,7 +1277,7 @@ async def test_a_patient_read_keeps_its_deadline_and_leaves_nothing_queued(
         await index.open()
         monkeypatch.setattr(QueryIndex, "_in_snapshot", snapshot)
         monkeypatch.setattr(
-            QueryIndex, "_write_selection", lambda self, b, m: selections.append("written")
+            QueryIndex, "_write_selection", lambda self, b, m, k=(): selections.append("written")
         )
 
         async def read(work: Any = "read") -> str:

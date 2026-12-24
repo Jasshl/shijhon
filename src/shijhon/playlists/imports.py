@@ -26,7 +26,7 @@ from shijhon.playlists.import_completion import (
 from shijhon.playlists.import_formats import MAX_BYTES, MAX_ROWS, Entry, local_path, parse
 from shijhon.playlists.model import Connection, Definition, PlaylistError, Track, fingerprint
 from shijhon.playlists.requests import digest
-from shijhon.playlists.resolve import listed, same_recording
+from shijhon.playlists.resolve import listed, originals, same_recording
 from shijhon.views.ids import CatalogId
 
 if TYPE_CHECKING:
@@ -554,6 +554,8 @@ class Imports:
             data["unanswered"] = sorted(unanswered)
         if unreadable:
             data["unreadable"] = sorted(unreadable)
+        # The choices to review, the original release first (as an explicit track picks it).
+        ambiguous = originals(ambiguous, wanted.get("artist", ""))
         if found:
             found = await self.service.matched_edition(found)
             if found and not same_recording(wanted, found):

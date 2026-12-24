@@ -72,7 +72,6 @@ COLLECTION = "netlabels"
 MAX_BYTES = 4 * 1024 * 1024  # of one answer
 MAX_FILES = 5000  # files of an item looked at
 MAX_TRACKS = 500
-MAX_IDENTIFIER = 100  # the Archive's own limit
 SEARCH_ROWS = 50
 ARTIST_ROWS = 100
 SEARCH_SECONDS = 900.0
@@ -414,12 +413,7 @@ def read_release(doc: Any) -> Release | None:
         return None
     identifier = doc.get("identifier")
     license = license_of(doc.get("licenseurl"))
-    if (
-        not isinstance(identifier, str)
-        or not _IDENTIFIER.fullmatch(identifier)
-        or "~" in identifier
-        or license is None
-    ):
+    if not isinstance(identifier, str) or not _IDENTIFIER.fullmatch(identifier) or license is None:
         return None
     artists = _names(doc.get("creator")) or ("Unknown artist",)
     title = _title(doc, artists)
@@ -760,7 +754,7 @@ class Archive:
         """One release with its tracks; None when the Archive has none the demo catalog uses
         under this identifier - also one it no longer has, or withdrew (kept as known to
         be gone for a while: nothing is asked for it again meanwhile)."""
-        if not _IDENTIFIER.fullmatch(identifier) or "~" in identifier:
+        if not _IDENTIFIER.fullmatch(identifier):
             return None
         known, kept = self._items.get(identifier)
         if known:

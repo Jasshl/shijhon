@@ -175,7 +175,8 @@ Under `src/shijhon/`:
 | `artist_lists/` | Each artist of files that name several in one text: the exact-names check, the catalogs' lists, the stop-safe write of library files, the background pass ([how it works](how-it-works.md#each-artist-of-a-joined-credit)) |
 | `audiomuse/` | The optional AudioMuse-AI connection ([sound analysis](sound-analysis.md)): its client, the sync of its analysis into `sound_facts`, and the sound-facts interface for playlists |
 | `collection/` | Per-user libraries and hand choices, the favorites, imported playlists and recorded activity that bring albums into them, structural local index (and the songs Shijhon wrote since its last refresh), frozen bulk changes and Undo |
-| `new_releases.py` | Each account's followed artists (its favorites and most played), the daily check of their catalog releases and the list saved for the newest albums ([how it works](how-it-works.md#new-releases)); the list in apps is `views/newest.py` |
+| `new_releases.py` | Each account's followed artists (by their affinity in the taste profile), the daily check of their catalog releases and the list saved for the newest albums ([how it works](how-it-works.md#new-releases)); the list in apps is `views/newest.py` |
+| `taste/` | Each person's taste: the play, now-playing and exposure logs and the skips derived from them, steering with Undo, and the artist profile recomputed in the background ([reference](reference/taste.md)) |
 | `cleanup.py` | Taking unused releases out again |
 | `notifications.py` | Notifications of states that need a person, sent through Apprise: what is sent and when, the states kept across restarts |
 | `dashboard/` | The dashboard, generated from the settings' definitions |
@@ -321,14 +322,51 @@ async def test_the_catalog() -> None:  # built over recorded answers, or live
 ```
 
 It checks the declaration and asks the catalog for a search, an album, a song by ID and
-ISRC, an artist with releases and top songs, a cover and IDs it does not have. Whether the
-adapter reads its catalog right is for its own tests, against its own recorded answers
+ISRC, an artist with releases and top songs, any supported recommendations,
+a cover and IDs it does not have. Check how the adapter reads its catalog
+in its own tests, against its own recorded answers
 (invented names if they are published).
 
 **Running with an adapter** from source: `uv run --with-editable /path/to/the/adapter
 shijhon --config … serve` (the same for `tools/devserver.py` and `pytest -m live`). In
 tests, `plugin.register("name", adapter)`. In an image:
 [deployment.md](deployment.md#catalog-adapters).
+
+### Discovery adapters
+
+A catalog can implement either async method below. Return a tuple of at most
+`limit` items in the catalog's usual format, best match first. Omit the seed
+and return an empty tuple when there are no matches.
+
+- `similar_artists(artist_id, limit)` returns `CatalogArtist` items.
+- `similar_songs(song_id, limit)` returns `CatalogTrack` items.
+
+Catalog add-ons can offer the same [requests over HTTP](reference/add-on-protocol.md#recommendations).
+To supply recommendations independently of the catalog, register an object
+in your package's `pyproject.toml`.
+
+```toml
+[project.entry-points."shijhon.discovery"]
+example = "example:adapter"
+```
+
+```python
+from shijhon.playlists.related import Adapter
+
+
+async def neighbors(http, artist, limit):
+    response = await http.get("https://example.org/related", params={"artist": artist})
+    response.raise_for_status()
+    return response.json()["names"][:limit]
+
+
+adapter = Adapter(similar_artists=neighbors)
+```
+
+You can also supply `similar_songs(http, artist, title, limit)` returning
+`(artist, title)` pairs. Use the supplied public HTTP client and respect the
+source's request limits. Shijhon closes the client after the mix's lookups.
+Only [configured adapters](reference/playlists.md#candidates) run.
 
 ## Maintainer tasks
 

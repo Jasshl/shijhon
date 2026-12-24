@@ -82,7 +82,7 @@ def test_personal_navigation_profiles_and_installation_denials(world: DeliveryWo
     a, b = signed(world, "listener-a"), signed(world, "listener-b")
     blocked = Browser(world.server.base_url)
     try:
-        assert a.get("").headers["location"] == "/shijhon/collection"
+        assert a.get("").headers["location"] == "/shijhon/home"
         page = a.get("playlists")
         assert page.status_code == 200
         assert "Connected as listener-a with your sign-in." in page.text

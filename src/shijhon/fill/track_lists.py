@@ -22,11 +22,9 @@ check, after its albums, reads the lists of the current catalog's releases again
   track that is, or may be, a recording the album already has under another ID;
 - the owner's recordings on other albums are looked for again, for the release's
   placeholders without one, only when a track was added or corrected;
-- an owned album whose own files no longer fit the songs added to it (a song of its own
-  they were matched with is gone from it) is not read: it needs a look on the Library
-  page, its added songs staying as they are, until its files fit them again; looked at
-  again once the catalog answered, under the release's lock: one that changed meanwhile
-  gets nothing written, and needs a look too;
+- when original files disappear, the first check records the gap for review. A later
+  check can replace just those tracks if the same gaps remain and the catalog still
+  confirms the entire edition. Keeping the album as is stops replacement;
 - a catalog that fails is left alone (it rests, as after a failed match) and the run
   ends there: nothing changes, the release it failed for is asked again a day later, the
   others at the next run. A release the catalog no longer has stays as it is. One whose
@@ -51,12 +49,18 @@ import anyio
 
 from shijhon.catalog.base import CatalogError
 from shijhon.delivery.addon import NEEDS_SIGN_IN
-from shijhon.fill.fills import FILES_CHANGED, Fills
+from shijhon.fill.fills import FILES_CHANGED, ChoiceRefused, Fills
 from shijhon.fill.refresh import Refresh, Refreshed
+from shijhon.fill.repair import inspect_album
 from shijhon.navidrome.client import NavidromeError
+from shijhon.placeholders.engine import MaterializeError
 from shijhon.store import Store
 
 log = logging.getLogger(__name__)
+
+# A different set of missing files must get its own observation period.
+_REVIEW = FILES_CHANGED + " "
+
 
 DAY = 86400.0
 OLD_SECONDS = 30 * DAY  # a release is read again this long after its last reading
@@ -79,6 +83,7 @@ class Entry:
     checked_at: float | None = None
     outcome: str | None = None
     owned: bool = False  # it completes an owned album (``album_id``)
+    review: str = ""  # fingerprint of a previously observed gap
 
 
 def is_new(release_date: str | None, now: float) -> bool:
@@ -101,6 +106,11 @@ def due_at(entry: Entry, now: float) -> float:
     """When the release's list is to be read next."""
     if entry.checked_at is None:
         return entry.added_at + (NEW_SECONDS if is_new(entry.release_date, now) else OLD_SECONDS)
+    if entry.review == FILES_CHANGED:  # no fingerprint yet, including earlier reviews
+        return entry.checked_at
+    if entry.review:
+        # Give a scan or temporary absence a chance to resolve first.
+        return entry.checked_at + 3600
     if entry.outcome == "failed":
         return entry.checked_at + RETRY_SECONDS
     if entry.outcome == "unwritten":
@@ -153,7 +163,7 @@ class TrackLists:
                 "SELECT r.ref, COALESCE(r.owned_album_id, r.album_id) AS album_id,"
                 " r.owned_album_id IS NOT NULL AS owned,"
                 " r.created_at, json_extract(r.data, '$.release_date') AS release_date,"
-                " f.checked_at, f.outcome FROM releases r"
+                " f.checked_at, f.outcome, f.reason FROM releases r"
                 " LEFT JOIN release_refreshes f ON f.ref = r.ref"
                 " WHERE r.removing_at IS NULL AND substr(r.ref, 1, ?) = ?",
                 [len(prefix), prefix],
@@ -169,6 +179,11 @@ class TrackLists:
                 float(row["checked_at"]) if row["checked_at"] is not None else None,
                 str(row["outcome"]) if row["outcome"] else None,
                 bool(row["owned"]),
+                str(row["reason"])[len(_REVIEW) :]
+                if str(row["reason"]).startswith(_REVIEW)
+                else FILES_CHANGED
+                if row["reason"] == FILES_CHANGED
+                else "",
             )
             for row in rows
         ]
@@ -197,22 +212,13 @@ class TrackLists:
             await self.fills.wait_idle()  # opened and shown albums first; a rest waited out
             if not self.enabled:  # switched off meanwhile
                 break
-            if entry.owned:
-                # An owned album whose own files no longer fit the songs added to it needs
-                # a look: nothing is read or written for it (nor is it held as a failure).
-                try:
-                    changed = await self.fills.files_changed(entry.album_id, entry.ref)
-                    looked = await self.fills.note_files(entry.album_id, entry.ref, changed)
-                except NavidromeError as exc:
-                    log.warning("%s stopped: Navidrome unavailable (%s)", name, exc)
-                    return None
-                if looked:
-                    await self._note(entry.ref, "refused", reason=FILES_CHANGED)
-                    counts["read"] += 1
-                    counts["refused"] += 1
-                    continue
             try:
+                if entry.owned and await self._check_files(entry, counts, pause_seconds):
+                    continue
                 fresh = await self.refresh.read(entry.ref)
+            except NavidromeError as exc:
+                log.warning("%s stopped: Navidrome unavailable (%s)", name, exc)
+                return None
             except CatalogError as exc:
                 if exc.kind == "not_found":
                     await self._note(entry.ref, "gone", reason="the catalog no longer has it")
@@ -284,6 +290,39 @@ class TrackLists:
             more,
         )
         return self.last
+
+    async def _check_files(self, entry: Entry, counts: Counter[str], pause: float) -> bool:
+        """A missing original blocks ordinary refresh. Only repair a stable gap."""
+        changed = await self.fills.files_changed(entry.album_id, entry.ref)
+        if not await self.fills.note_files(entry.album_id, entry.ref, changed):
+            return False
+        gaps = await inspect_album(self.store, self.fills.navidrome, entry.album_id, entry.ref)
+        if gaps is None or gaps.blocked or entry.review != gaps.state:
+            reason = (
+                _REVIEW + gaps.state
+                if gaps and not gaps.blocked
+                else (gaps.blocked if gaps else "no saved track list")
+            )
+            await self._note(entry.ref, "refused", reason=reason)
+            counts["refused"] += 1
+        else:
+            try:
+                added = await self.fills.repair_missing(
+                    entry.album_id, self.refresh, snapshot=entry.review, automatic=True
+                )
+            except ChoiceRefused as exc:
+                await self._note(entry.ref, "refused", reason=exc.reason)
+                counts["refused"] += 1
+            except MaterializeError as exc:
+                await self._note(entry.ref, "failed", reason=exc.reason)
+                counts["failed"] += 1
+            else:
+                await self._note(entry.ref, "changed", Refreshed(entry.ref, added=added))
+                counts["changed"] += 1
+                counts["added"] += added
+                await anyio.sleep(pause)
+        counts["read"] += 1
+        return True
 
     async def _note(
         self, ref: str, outcome: str, result: Refreshed | None = None, *, reason: str | None = None

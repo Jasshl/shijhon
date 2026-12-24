@@ -11,7 +11,7 @@ import time
 
 from markupsafe import Markup
 
-STYLES = ("hm", "day", "when")
+STYLES = ("hm", "day", "when", "recorded")
 
 
 def hm_text(at: float) -> str:
@@ -29,6 +29,14 @@ def when_text(at: float) -> str:
     """14:05 today, else 12 September, 14:05."""
     today = time.localtime().tm_yday == time.localtime(at).tm_yday and abs(time.time() - at) < 86400
     return hm_text(at) if today else f"{day_text(at)}, {hm_text(at)}"
+
+
+def recorded_text(at: float) -> str:
+    return f"{day_text(at)} {time.localtime(at).tm_year}, {hm_text(at)}"
+
+
+def recorded(at: float) -> Markup:
+    return _element(at, "recorded", recorded_text(at))
 
 
 def instant(at: float) -> str:

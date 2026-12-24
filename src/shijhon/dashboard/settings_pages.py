@@ -118,9 +118,6 @@ SETTINGS_PAGES = (
 )
 
 
-FIND_RESULTS = 8  # results the sidebar's field lists; the page of results has them all
-
-
 def _own_page(path: str, target: str) -> str:
     """A dashboard page's path as given (where to go after a restart); Diagnostics for
     anything else."""

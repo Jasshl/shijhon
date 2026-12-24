@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% from "_home_songs.html" import suggestions with context %}
+{% set title = "Suggested for you" %}
+{% block main %}
+<link rel="stylesheet" href="{{ prefix }}/static/discovery.css">
+<p class="page-back"><a href="{{ prefix }}/home">← Home</a></p>
+<h1>{{ title }}</h1>
+{{ suggestions() }}
+{% endblock %}

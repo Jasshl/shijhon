@@ -440,6 +440,7 @@ async def web(service: Playlists, pages: type = Pages) -> AsyncIterator[httpx.As
     host._form = MethodType(dashboard_app.Dashboard._form, host)
     host._checked_form = MethodType(dashboard_app.Dashboard._checked_form, host)
     host._personal_page = MethodType(dashboard_app.Dashboard._personal_page, host)
+    host._personal_api = MethodType(dashboard_app.Dashboard._personal_api, host)
     app = Starlette(routes=[Mount("/shijhon", routes=pages(host).routes())])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as c:
         yield c
@@ -803,5 +804,35 @@ def test_the_mix_page_shows_a_refresh_the_daily_cap_put_off_as_that(tmp_path: Pa
                 assert "Put off until the next refresh" in text and POSTPONED in text
                 assert "notice-error" not in html and "Needs attention" not in text
                 assert "Retry publication" not in text
+
+    anyio.run(run)
+
+
+def test_short_described_playlist_waits_for_confirmation_of_its_length(tmp_path: Path) -> None:
+    async def run() -> None:
+        async with service_at(tmp_path / "db") as service:
+            ident, _ = await service.requests.create(
+                "owner", "short-review", PlaylistRequest(prompt="quiet", count=3)
+            )
+            held = (await service.repo.runs(ident))[0]
+            data = {
+                **held["data"],
+                "selected": [selected(1)],
+                "short": True,
+                "minimum": 3,
+                "releases": [],
+            }
+            await service.repo.update(held["id"], "preview", data)
+            url = f"/shijhon/playlists/describe/{ident}"
+            async with web(service) as client:
+                shown = await client.get(url)
+                assert "Publish 1 song" in shown.text and "Found 1 of 3 songs" in shown.text
+                form = {"action": "publish", "run": held["id"], "csrf": "csrf"}
+                refused = await client.post(url, data=form)
+                assert "Check the shorter selection" in refused.text
+                assert (await service.repo.run(held["id"]))["state"] == "preview"
+                result = await client.post(url, data={**form, "confirm_count": "1"})
+                assert result.status_code == 303
+                assert (await service.repo.run(held["id"]))["data"]["confirm_short"] is True
 
     anyio.run(run)

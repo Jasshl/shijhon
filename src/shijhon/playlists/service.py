@@ -24,6 +24,7 @@ from shijhon.locks import Pause, fenced
 from shijhon.navidrome.client import NavidromeError, NavidromeService
 from shijhon.placeholders.daily_cap import CATEGORY, adding_for
 from shijhon.placeholders.engine import MaterializeError
+from shijhon.playlists import editions, preview_edits, refresh
 from shijhon.playlists.ai import Curator, validate
 from shijhon.playlists.client import OwnerClient
 from shijhon.playlists.edits import Edits, removed_by_agent
@@ -37,21 +38,25 @@ from shijhon.playlists.model import (
     NO_SAVED_SIGN_IN,
     AIModels,
     AIPreferences,
+    CatalogRateLimited,
     Connection,
     Definition,
     PlaylistError,
     Track,
     fingerprint,
-    music_key,
 )
 from shijhon.playlists.navidrome import is_complete
 from shijhon.playlists.prompt import Unresolved
 from shijhon.playlists.prompt import generate as generate_prompt
 from shijhon.playlists.references import entries
+from shijhon.playlists.related import RelatedCache
 from shijhon.playlists.repository import AI_FIELDS, Repository
 from shijhon.playlists.requests import Busy, Requests, SetupRequired
 from shijhon.playlists.resolve import Resolver, listed, native_track, same_recording
 from shijhon.store import Store
+from shijhon.taste.logs import Exposure, TasteLogs
+from shijhon.taste.steering import Settings
+from shijhon.taste.tuning import MAX_CATALOG_WAIT
 from shijhon.views.commits import CommitError, Commits
 from shijhon.views.ids import CatalogId, song_id
 
@@ -61,7 +66,9 @@ BUSY_SECONDS = 10.0
 if TYPE_CHECKING:
     from shijhon.agents.oauth import OAuth
     from shijhon.catalog.addon import AddonCatalogs
+    from shijhon.new_releases import NewReleases
     from shijhon.playlists.sound import Sound
+    from shijhon.taste import Taste
 
 _PREPARATION_ERRORS = {
     "owned_decision": (
@@ -158,6 +165,7 @@ def without_refused(
                 "detail": _PREPARATION_ERRORS.get(category, COLLISION),
             }
     data["selected"] = [s.model_dump() for s in kept]
+    preview_edits.after_refusals(data, selected, refused)
     return kept
 
 
@@ -199,6 +207,7 @@ class Playlists:
         self.fence: Pause | None = None
         self.client = OwnerClient(native)
         self.history = History(store, settings)
+        self.related = RelatedCache()
         self.history.client = self.client
         self.tags = Tags(store, self.history)
         self.curator = Curator(settings, authorize=self.ai_connection)
@@ -215,10 +224,11 @@ class Playlists:
             Callable[[Principal, list[Track], list[str], aiosqlite.Connection], Awaitable[None]]
             | None
         ) = None
-        # An import's publication: (account, import, its songs' native IDs, transaction).
-        self.imported: (
-            Callable[[Principal, str, list[str], aiosqlite.Connection], Awaitable[None]] | None
-        ) = None
+        # The exposure log (``taste/logs.py``): each published song, in the publication's
+        # transaction.
+        self.exposures: TasteLogs | None = None
+        self.taste: Taste | None = None
+        self.new_releases: NewReleases | None = None
         self.changes = anyio.Lock()
         self.worker = anyio.Lock()
         self.wake = anyio.Event()
@@ -303,6 +313,8 @@ class Playlists:
         if configure_host and connection.use_shared_ai:
             raise PlaylistError("Configure a host connection before sharing it.")
         await self.repo.connect(connection, also=also)
+        if self.taste is not None and old is None:
+            self.taste.profiles.soon(connection.user_id)
         if configure_host:
             await self.repo.save_shared_ai(connection, allowed_models=allowed_models)
 
@@ -459,6 +471,25 @@ class Playlists:
         finally:
             self.working = False
 
+    async def preferences(self, owner: str) -> Settings:
+        return await self.taste.steering.settings(owner) if self.taste else Settings()
+
+    async def loosen(self, owner: str, ident: str) -> None:
+        await refresh.loosen(self, owner, ident)
+
+    async def check_new_music(self, owner: str, new_music: str) -> None:
+        """A frozen selection keeps the schedule it was made for. Caller holds changes."""
+        if (await self.preferences(owner)).new_music == new_music:
+            return
+        pending = await self.repo.store.fetchone(
+            "SELECT 1 FROM playlist_runs r JOIN playlist_mixes m ON m.id=r.mix"
+            " WHERE m.owner=? AND json_extract(m.definition,'$.new_from_artists')=1"
+            " AND r.state IN ('generating','publishing','preview','uncertain') LIMIT 1",
+            [owner],
+        )
+        if pending:
+            raise PlaylistError("Finish the current release mix before changing its schedule.")
+
     async def tick(self) -> None:
         # The application writer lock excludes another process; a single worker excludes
         # competing playlist writes. A missed interval causes one refresh, never a backlog.
@@ -472,6 +503,14 @@ class Playlists:
                     definition = Definition.model_validate_json(row["definition"])
                     if not definition.interval:
                         continue
+                    # A scheduled shortfall holds the last publication until the next
+                    # refresh. A preview requested by the person always waits for them.
+                    await self.repo.store.execute(
+                        "UPDATE playlist_runs SET state='discarded' WHERE mix=? AND automatic=1"
+                        " AND state='preview' AND json_extract(data,'$.short')=1"
+                        " AND json_extract(data,'$.publish_after_generation')=1",
+                        [row["id"]],
+                    )
                     try:
                         await self.repo.enqueue(row["id"], automatic=True)
                     except PlaylistError:
@@ -482,7 +521,8 @@ class Playlists:
                     )
             pending = await self.repo.store.fetchall(
                 "SELECT id FROM playlist_runs WHERE state IN ('queued','publishing')"
-                " ORDER BY created"
+                " AND COALESCE(json_extract(data,'$.retry_at'), 0) <= ? ORDER BY created",
+                [time.time()],
             )
             if not pending:
                 break
@@ -505,6 +545,7 @@ class Playlists:
         mix = dict(mix_row)
         data = run["data"]
         stage = "authorization"
+        progress: dict[str, Any] = {}
         try:
             with anyio.fail_after(self.settings.run_seconds):
                 connection = await self.connection(mix["owner"])
@@ -529,7 +570,8 @@ class Playlists:
                             await self.imports.requeue(ident)
                             return
                     else:
-                        data = await self.generate(connection, mix)
+                        progress = data.get("progress", {})
+                        data = await self.generate(connection, {**mix, "progress": progress})
                     async with self.changes:
                         current = await self.repo.run(ident)
                         connected = await self.repo.connection(connection.user_id)
@@ -542,7 +584,7 @@ class Playlists:
                                 )
                             return
                         # Who asked for the run (``Requests.guard``) stays known with it.
-                        for key in ("actor", "agent"):
+                        for key in ("actor", "agent", "target_count", "suggestions"):
                             if key in current["data"] and key not in data:
                                 data[key] = current["data"][key]
                         # Also the grants the new selection relied on, before it is saved.
@@ -556,6 +598,41 @@ class Playlists:
                         publish = current["data"].get("publish_after_generation") is True
                         data["publish_after_generation"] = publish
                         data["enable_after"] = current["data"].get("enable_after", False)
+                        rules = self.rules(Definition.model_validate(data["definition"]), data)
+                        settings = await self.preferences(mix["owner"])
+                        postponed = ""
+                        if (
+                            rules.new_from_artists
+                            and not data["selected"]
+                            and not data.get("clear_inbox")
+                        ):
+                            postponed = "No new songs from your artists yet."
+                        elif reason := refresh.empty_reason(data, rules, settings):
+                            data["empty_reason"] = reason
+                            if (
+                                publish
+                                and rules.interval
+                                and not rules.review_before_publishing
+                                and (run["automatic"] or data["enable_after"])
+                            ):
+                                postponed = f"{reason} This mix will check again on schedule."
+                        if postponed:
+                            # Keep the last edition. Save a newly requested schedule and
+                            # release the empty run together, so the next check can run.
+                            async with self.repo.store.transaction() as db:
+                                if data["enable_after"] and rules.interval:
+                                    await db.execute(
+                                        "UPDATE playlist_mixes SET enabled=1,due=? WHERE id=?",
+                                        [time.time() + rules.interval, mix["id"]],
+                                    )
+                                await db.execute(
+                                    "UPDATE playlist_runs SET state='postponed',data=?,error=?"
+                                    " WHERE id=?",
+                                    [json.dumps(data), postponed, ident],
+                                )
+                            return
+                        if refresh.completion(data, rules, settings):
+                            publish = False
                         if "addition" in current["data"]:  # added tracks: its key stays known
                             data["addition"] = current["data"]["addition"]
                         if run["automatic"] and "publish_after_generation" not in current["data"]:
@@ -595,7 +672,6 @@ class Playlists:
                     await self.requests.guard(mix, data)
                     await self.publish(connection, mix, ident, data)
         except Exception as exc:
-            log.warning("playlist run failed: stage=%s error=%s", stage, type(exc).__name__)
             # A stored intent may have reached Navidrome. Do not describe that as an
             # unchanged playlist or issue a fresh creation after an ambiguous answer.
             async with self.changes:
@@ -606,10 +682,40 @@ class Playlists:
                 if current["state"] not in ("generating", "publishing", "queued"):
                     return
                 data = current["data"]
+                limited = isinstance(exc, (CatalogRateLimited, refresh.WaitingForReleases)) or (
+                    isinstance(exc, CatalogError) and exc.kind == "rate_limited"
+                )
+                if (
+                    limited
+                    and not data.get("intent")
+                    and current["state"] in ("generating", "publishing")
+                ):
+                    now = time.time()
+                    delay = (exc.retry_after if isinstance(exc, CatalogError) else None) or 60
+                    until = data.setdefault("retry_until", now + MAX_CATALOG_WAIT)
+                    retry = now + max(30, delay)
+                    if retry <= until:
+                        if progress and current["state"] == "generating":
+                            data["progress"] = progress
+                        data["retry_at"] = retry
+                        state = "queued" if current["state"] == "generating" else "publishing"
+                        await self.repo.update(ident, state, data)
+                        return
+                log.warning("playlist run failed: stage=%s error=%s", stage, type(exc).__name__)
+                for key in ("progress", "retry_at", "retry_until"):
+                    data.pop(key, None)
                 if isinstance(exc, Unresolved):
                     # Each explicit track's outcome, for the caller to replace the others.
                     data = {**data, "curation": {"tracks": exc.tracks}}
                 uncertain = bool(data.get("intent"))
+                if limited and not uncertain and run["automatic"]:
+                    await self.repo.update(
+                        ident,
+                        "postponed",
+                        data,
+                        "The catalog is unavailable. The mix will try again next time.",
+                    )
+                    return
                 if isinstance(exc, DailyLimit) and not uncertain:
                     # The account's daily cap on adding left nothing to publish: no
                     # failure. The playlist and its schedule stay as they are; a scheduled
@@ -651,6 +757,7 @@ class Playlists:
             [mix["id"]],
         )
         run: dict[str, Any] = json.loads(working["data"]) if working else {}
+        progress = mix.get("progress")
         definition = Definition.model_validate_json(mix["definition"])
         agent = run.get("agent")
         rules = self.rules(definition, run)
@@ -698,6 +805,7 @@ class Playlists:
                 self,
                 connection,
                 rules,
+                progress=progress,
                 authorize=authorize,
                 own=mix["playlist_id"] or "",
                 edits=edits,
@@ -706,6 +814,8 @@ class Playlists:
                 if definition.mode == "tracks" and not agent
                 else None,
             )
+            if rules.mode == "tracks":
+                self.requests.credit_suggestions(run, curated.selected, curated.curation)
             if definition.auto_name and not agent:
                 definition = definition.model_copy(
                     update={"name": curated.name, "auto_name": False}
@@ -724,59 +834,36 @@ class Playlists:
             if edits is not None:
                 data["edits"] = edits.summary()
             return data
-        listens, first = await self.history.sync(connection)
-        heard = {music_key(s["artist"], s["title"]) for s in listens}
-        recent = {
-            music_key(s["artist"], s["title"])
-            for s in listens
-            if s["at"] >= time.time() - definition.exclude_days * 86400
-        }
-        previous = (
-            await self.repo.store.fetchall(
-                "SELECT data FROM playlist_runs WHERE mix=? AND state='published' AND created>=?",
-                [mix["id"], time.time() - definition.repeat_days * 86400],
+        if definition.new_from_artists:
+            picks, rolling = await refresh.from_artists(self, connection, definition, edits)
+            data = await self.freeze(
+                definition,
+                picks,
+                baseline,
+                original_name,
+                history_from=0,
+                history_count=0,
+                skipped=0,
             )
-            if definition.repeat_days
-            else []
+            if rolling and not picks and playlist.get("entry") and baseline == mix["published"]:
+                data["clear_inbox"] = True
+            return data
+        from shijhon.playlists.discovery import discover, history_inputs
+
+        listens, first, recent, repeats = await history_inputs(
+            self, connection, definition, mix["id"]
         )
-        repeats = {
-            Track.model_validate(s).key
-            for row in previous
-            for s in json.loads(row["data"]).get("selected", [])
-        }
-        candidates = await self.history.candidates(connection, listens)
-        pool: dict[str, Track] = {}
-        skipped = 0
-        for wanted in candidates:
-            key = music_key(wanted["artist"], wanted["title"])
-            if key in recent or key in repeats:
-                continue
-            if edits is not None and edits.leaves_out(key):
-                continue
-            detailed = wanted
-            if self.history.lastfm_key(connection) is not None:
-                try:
-                    detailed = await self.history.info(connection, wanted)
-                except PlaylistError:
-                    if wanted.get("lastfm", True):
-                        raise
-                    # (Listed by another source: Last.fm may not know it.)
-            found = await self.resolver.resolve(connection, detailed)
-            if found is not None:
-                found = await self.matched_edition(found)
-            if found is None or found.key in recent or found.key in repeats:
-                skipped += 1
-                continue
-            if edits is not None and edits.leaves_out(found.key, found.id):
-                continue
-            found = found.model_copy(update={"unfamiliar": found.key not in heard})
-            if found.key not in pool or pool[found.key].score < found.score:
-                pool[found.key] = found
-        selected = await self.curator.select(
+        excluded: dict[str, int] = {}
+        selected, skipped = await discover(
+            self,
             connection,
             definition,
-            sorted(pool.values(), key=lambda s: -s.score),
-            edits=edits.shown() if edits is not None else {},
+            listens,
+            recent=recent,
+            repeats=repeats,
+            edits=edits,
+            diagnostics=excluded,
+            progress=progress,
         )
         data = await self.freeze(
             definition,
@@ -789,6 +876,10 @@ class Playlists:
         )
         data["history_source"] = connection.listens_source
         data["history_complete"] = is_complete(listens)
+        if "eligible_count" in excluded:
+            data["eligible_count"] = excluded.pop("eligible_count")
+        if excluded:
+            data["excluded"] = excluded
         if edits is not None:
             data["edits"] = edits.summary()
         return data
@@ -1036,7 +1127,9 @@ class Playlists:
                             raise CatalogError("not_found", "the release does not list it")
                         track = answer[0]
                         others[catalog.key] = catalog
-                except CatalogError:
+                except CatalogError as exc:
+                    if exc.kind == "rate_limited" and not addons:
+                        raise
                     log.warning("playlist preparation failed: category=recording_unavailable")
                     raise PlaylistError(
                         _with_track(
@@ -1290,7 +1383,14 @@ class Playlists:
         edit = (data.get("agent") or {}).get("kind") == "edit"
         # (an addition keeps the repeats an edit kept: ``explicit_tracks``)
         kept = bool(data.get("curation", {}).get("kept_repeats"))
-        validate(selected, rules, repeats=edit or kept)
+        clear = not selected and rules.new_from_artists and data.get("clear_inbox") is True
+        if data.get("restored_from"):
+            await editions.verify_restore(self, mix, data, selected)
+        elif not (clear and mix["playlist_id"]):
+            validate(selected, rules, repeats=edit or kept, partial=True)
+        if not data.get("intent") and data.get("short") and not data.get("confirm_short"):
+            await self.repo.update(ident, "preview", data)
+            return
         target = data.get("created_id") or mix["playlist_id"]
         current: dict[str, Any] | None = None
         if target:
@@ -1364,6 +1464,11 @@ class Playlists:
             if refused:
                 # Before any intent: the selection published is the one recovery keeps.
                 selected = without_refused(data, selected, refused)
+                if refresh.completion(data, rules, await self.preferences(mix["owner"])):
+                    data.pop("confirm_short", None)
+                    data["native_ids"] = ids
+                    await self.repo.update(ident, "preview", data)
+                    return
             data["native_ids"] = ids
             await self.repo.update(ident, "publishing", data)
         else:
@@ -1389,9 +1494,19 @@ class Playlists:
             params = [("name", data["provisional"])]
         # Intent is durable BEFORE the remote mutation. Recovery never chooses new music.
         await self.repo.update(ident, "publishing", data)
-        reply = await self.client.call(
-            connection, "createPlaylist", [*params, *(("songId", i) for i in ids)]
-        )
+        if clear:
+            assert current is not None
+            # An empty createPlaylist request is not a portable way to clear a list.
+            await self.client.call(
+                connection,
+                "updatePlaylist",
+                [*params, *(("songIndexToRemove", str(i)) for i in range(len(current["entry"])))],
+            )
+            reply = {}
+        else:
+            reply = await self.client.call(
+                connection, "createPlaylist", [*params, *(("songId", i) for i in ids)]
+            )
         if not target:
             target = reply["playlist"]["id"]
             data["created_id"] = target
@@ -1422,7 +1537,9 @@ class Playlists:
             )
             if not same_recording(song.model_dump(), native):
                 raise PlaylistError("A saved playlist track is no longer the selected recording.")
-        expected = data["definition"]["name"]
+        expected = (
+            data["original_name"] if data.get("restored_from") else data["definition"]["name"]
+        )
         if current["name"] != expected:
             original = (
                 data.get("provisional") if data["intent"] == "create" else data.get("original_name")
@@ -1447,6 +1564,41 @@ class Playlists:
         async with self.repo.store.transaction() as db:
             if principal is not None and self.published is not None:
                 await self.published(principal, selected, data["native_ids"], db)
+            # Reconciliation can verify the same publication again after a restart.
+            first_publication = "published_at" not in data
+            data.setdefault("published_at", time.time())
+            if (
+                rules.mode == "discovery"
+                and not rules.new_from_artists
+                and not data.get("agent")
+                and not data.get("restored_from")
+            ):
+                from shijhon.taste.feedback import mark_loves
+
+                await mark_loves(
+                    db, mix["owner"], selected, data["native_ids"], data["published_at"]
+                )
+            if self.exposures is not None and first_publication:
+                await self.exposures.expose(
+                    db,
+                    str(mix["owner"]),
+                    _exposure_source(definition, data),
+                    ident,
+                    [
+                        Exposure(
+                            native_id,
+                            {
+                                **song.numbers,
+                                **({"source": song.source} if song.source else {}),
+                                "score": song.score,
+                                "unfamiliar": song.unfamiliar,
+                            },
+                            song.reason,
+                            catalog_id=song.id if song.id != native_id else "",
+                        )
+                        for song, native_id in zip(selected, data["native_ids"], strict=True)
+                    ],
+                )
             agent = data.get("agent", {})
             if removed := agent.get("removed_tracks"):
                 await removed_by_agent(
@@ -1466,12 +1618,21 @@ class Playlists:
                 [
                     current["id"],
                     fingerprint(current),
-                    time.time() + definition.interval,
+                    mix["due"] if data.get("restored_from") else time.time() + definition.interval,
                     bool(data.get("enable_after")) and bool(definition.interval),
                     mix["id"],
                 ],
             )
+            preview_edits.published(data)
             await db.execute(
                 "UPDATE playlist_runs SET state='published',data=?,error='' WHERE id=?",
                 [json.dumps(data), ident],
             )
+
+
+def _exposure_source(definition: Definition, data: dict[str, Any]) -> str:
+    """What kind of publication the exposure log records: an agent's playlist, a
+    described playlist or a discovery mix."""
+    if data.get("agent") or definition.mode == "tracks":
+        return "agent"
+    return "described" if definition.mode == "prompt" else "mix"

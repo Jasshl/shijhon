@@ -16,8 +16,9 @@ from shijhon.collection.contracts import Actor, CollectionError
 from shijhon.collection.origins import Origins
 from shijhon.collection.service import Collection
 from shijhon.dashboard.auth import Session
-from shijhon.dashboard.collection import Pages
+from shijhon.dashboard.collection import Pages, parse_query
 from shijhon.store import Store
+from tests.unit.database import open_store
 
 pytestmark = pytest.mark.anyio
 
@@ -122,7 +123,7 @@ class Dashboard:
 
 @pytest.fixture
 async def workspace(tmp_path):
-    store = await Store.open(tmp_path / "state.db")
+    store = await open_store(tmp_path / "state.db")
     access = Access()
     service = Collection(store, access)
     await Origins(store).initialize_legacy("1")
@@ -140,16 +141,17 @@ async def test_builtin_picker_grid_and_credential_free_artwork(workspace):
     response = await client.get("/shijhon/collection?view=all")
     assert response.status_code == 200
     text = response.text
-    # One line says what the apps show; Change lists All first, marked as the library the
-    # apps use, then the other two built-in ones, each with Use in my apps.
-    assert "Your apps show <strong>All</strong>." in text
+    # One line says what the apps show; Change lists the one built-in library, Your
+    # library, marked as the library the apps use, with the account's album-list setting.
+    assert "Your apps show <strong>Your library</strong>." in text
     assert '<details class="collection-switch" data-smooth>' in text  # folded
-    positions = [
-        text.index(f'<span class="collection-library-name">{label}</span>')
-        for label in ("All", "Original imported library", "Shijhon library")
-    ]
-    assert positions == sorted(positions)
-    assert text.count("Used in my apps") == 1 and text.count(">Use in my apps</button>") == 2
+    assert text.count('<span class="collection-library-name">') == 1
+    assert '<span class="collection-library-name">Your library</span>' in text
+    for gone in ("Original imported library", "Shijhon library", ">All<"):
+        assert gone not in text
+    assert text.count("Used in my apps") == 1 and text.count(">Use in my apps</button>") == 0
+    assert 'name="album_list"' in text and '<option value="whole" selected>' in text
+    assert '<option value="played">Recently played</option>' in text
     assert '<option value="__create">' not in text
     assert '<details id="collection-create" data-smooth><summary>Create custom library' in text
     assert "collection-grid" in text and "12 songs" in text
@@ -211,14 +213,14 @@ async def test_custom_creation_and_direct_whole_album_action_do_not_activate(wor
     assert 'placeholder="e.g. Workout" required autofocus' in form.text
     assert 'name="layout" value="list"' in form.text
     assert await service.list_profiles("one") == []
-    assert (await service.profile("one"))["selection_id"] == "all"
+    assert (await service.profile("one"))["selection_id"] == "library"
     created = await client.post(
         "/shijhon/collection",
         data={"action": "create_profile", "name": "Workout", "start": "empty"},
     )
     assert created.status_code == 303
     custom = (await service.list_profiles("one"))[0]["id"]
-    assert (await service.profile("one"))["selection_id"] == "all"
+    assert (await service.profile("one"))["selection_id"] == "library"
     # An empty library opens on the music you collected that it does not hold yet.
     assert dict(parse_qsl(created.headers["location"].split("?", 1)[1]))["view"] == "unsaved"
     page = await client.get(created.headers["location"])
@@ -238,18 +240,17 @@ async def test_custom_creation_and_direct_whole_album_action_do_not_activate(wor
     await service.tick()
     detail = await client.get(action.headers["location"])
     assert "12 songs processed; 12 changed" in detail.text and "Undo this change" in detail.text
-    assert (await service.profile("one"))["selection_id"] == "all"
+    assert (await service.profile("one"))["selection_id"] == "library"
     await client.post("/shijhon/collection", data={"action": "activate", "profile_id": custom})
     assert (await service.profile("one"))["selection_id"] == custom
-    # Browsing another library (here the empty Original) leaves the active one in place.
-    original = await client.get("/shijhon/collection?profile_id=original&scope=song")
-    assert "collection-list" in original.text
-    assert "Choose music for this library" in original.text
-    assert "Your apps show <strong>Workout</strong>." in original.text
-    assert "You are looking at Original imported library." in original.text
+    # Browsing another library (here Your library) leaves the active one in place.
+    library = await client.get("/shijhon/collection?profile_id=library&scope=song")
+    assert "collection-list" in library.text
+    assert "Your apps show <strong>Workout</strong>." in library.text
+    assert "You are looking at Your library." in library.text
     # Looking at another library keeps Change open, with its Use in my apps.
-    assert '<details class="collection-switch" data-smooth open>' in original.text
-    assert 'aria-label="Use Original imported library in my apps"' in original.text
+    assert '<details class="collection-switch" data-smooth open>' in library.text
+    assert 'aria-label="Use Your library in my apps"' in library.text
     assert (await service.profile("one"))["selection_id"] == custom
 
 
@@ -355,10 +356,10 @@ async def test_song_drilldown_keeps_preferred_layout_and_names_versions(mixed_wo
     assert "Select Echo by Glass Orchard from Second Pressing" in versions.text
 
 
-@pytest.mark.parametrize("public_profile", ["all", "shijhon", "original"])
 async def test_single_change_and_undo_preserve_browse_context_not_mutation_filter(
-    mixed_workspace, public_profile
+    mixed_workspace,
 ):
+    public_profile = "library"
     service, _access, client = mixed_workspace
     data = {
         "profile_id": public_profile,
@@ -400,13 +401,7 @@ async def test_single_change_and_undo_preserve_browse_context_not_mutation_filte
     page = await client.get(location)
     assert f'value="{public_profile}" selected' in page.text
     assert "collection-list" in page.text and "Cloud House" in page.text
-    assert (
-        "This library is used in your apps."
-        if public_profile == "all"
-        else "Your apps use All, which holds "
-        + ("Shijhon library" if public_profile == "shijhon" else "Original imported library")
-        + " as you leave it."
-    ) in page.text
+    assert "This library is used in your apps." in page.text
     browse = next(row["href"] for row in links(page.text) if row.get("class") == "collection-back")
     # This deliberately out-of-range page is clamped without changing its filters.
     assert dict(parse_qsl(urlsplit(browse).query)) == {**context, "offset": "0"}
@@ -414,7 +409,7 @@ async def test_single_change_and_undo_preserve_browse_context_not_mutation_filte
     assert dict(parse_qsl(urlsplit(undo.headers["location"]).query)) == context
     await service.tick()
     assert "Undo complete" in (await client.get(undo.headers["location"])).text
-    assert (await service.profile("one"))["selection_id"] == "all"
+    assert (await service.profile("one"))["selection_id"] == "library"
     assert not await service.store.fetchone("SELECT 1 FROM collection_membership WHERE saved=1")
 
 
@@ -455,12 +450,12 @@ async def test_return_context_cannot_change_operation_target_or_review_scope(wor
 @pytest.mark.parametrize(
     "params",
     [
-        {"profile_id": "original"},
-        {"profile_id": "all", "origin": "imported"},
+        {"profile_id": "library"},
+        {"profile_id": "library", "origin": "imported"},
     ],
 )
 async def test_original_and_imported_music_can_be_chosen_like_any_other(mixed_workspace, params):
-    """Every library, Original imported library too, takes hand choices, also of the
+    """Every library, Your library too, takes hand choices, also of the
     account's own imports: a removal wins over every reason that brings them in."""
     _service, _access, client = mixed_workspace
     page = await client.get("/shijhon/collection", params={**params, "scope": "song"})
@@ -503,19 +498,14 @@ async def test_filtered_whole_actions_are_explicit_and_reset_clears_all_filters(
     )
 
 
-@pytest.mark.parametrize("active", ["original", "custom"])
-async def test_builtin_operation_names_the_actual_active_library(workspace, active):
+async def test_builtin_operation_names_the_actual_active_library(workspace):
     service, _access, client = workspace
-    ident = (
-        await service.create_profile("one", "Quiet Mornings", start="empty")
-        if active == "custom"
-        else active
-    )
+    ident = await service.create_profile("one", "Quiet Mornings", start="empty")
     await service.activate_profile("one", ident)
     saved = await client.post(
         "/shijhon/collection",
         data={
-            "profile_id": "shijhon",
+            "profile_id": "library",
             "scope": "album",
             "single_save": "a1",
             "request_key": "inactive-builtin",
@@ -523,20 +513,18 @@ async def test_builtin_operation_names_the_actual_active_library(workspace, acti
     )
     await service.tick()
     text = (await client.get(saved.headers["location"])).text
-    name = "Quiet Mornings" if active == "custom" else "Original imported library"
-    assert f"Your apps use {name}. Choose Use in my apps to use Shijhon library." in text
+    assert "Your apps use Quiet Mornings. Choose Use in my apps to use Your library." in text
     assert "which holds" not in text and "catalog choices" not in text
-    if active == "custom":
-        assert "Your apps use Original imported library" not in text
     assert (await service.profile("one"))["selection_id"] == ident
 
 
-async def test_each_built_in_library_lists_its_own_recent_changes(workspace):
+async def test_each_library_lists_its_own_recent_changes(workspace):
     service, _access, client = workspace
+    custom = await service.create_profile("one", "Quiet Mornings", start="empty")
     saved = await client.post(
         "/shijhon/collection",
         data={
-            "profile_id": "all",
+            "profile_id": "library",
             "scope": "album",
             "show": "server",
             "single_save": "a1",
@@ -544,25 +532,24 @@ async def test_each_built_in_library_lists_its_own_recent_changes(workspace):
         },
     )
     await service.tick()
-    assert "Recent changes" in (await client.get("/shijhon/collection?profile_id=all")).text
-    for other in ("shijhon", "original"):
-        page = await client.get(f"/shijhon/collection?profile_id={other}")
-        assert "Recent changes" not in page.text
-    original = await client.post(
+    assert "Recent changes" in (await client.get("/shijhon/collection?profile_id=library")).text
+    page = await client.get(f"/shijhon/collection?profile_id={custom}")
+    assert "Recent changes" not in page.text
+    other = await client.post(
         "/shijhon/collection",
         data={
-            "profile_id": "original",
+            "profile_id": custom,
             "scope": "album",
             "show": "server",
             "single_save": "a1",
-            "request_key": "original-history",
+            "request_key": "custom-history",
         },
     )
     await service.tick()
-    page = await client.get("/shijhon/collection?profile_id=original")
-    assert "Recent changes" in page.text and "Add · Original imported library" in page.text
+    page = await client.get(f"/shijhon/collection?profile_id={custom}")
+    assert "Recent changes" in page.text and "Add · Quiet Mornings" in page.text
     # A change opens only under its own library.
-    wrong = original.headers["location"].replace("profile_id=original", "profile_id=all")
+    wrong = other.headers["location"].replace(f"profile_id={custom}", "profile_id=library")
     assert "different library" in (await client.get(wrong)).text
     # Existing direct bookmarks remain usable under their actual target.
     assert "Songs added" in (await client.get(saved.headers["location"].split("?")[0])).text
@@ -601,7 +588,7 @@ async def test_collection_asset_urls_change_when_shipped_assets_change(
 
 
 async def enable_catalog_song(
-    service, client, title="Song 3", *, action="single_save", profile="all"
+    service, client, title="Song 3", *, action="single_save", profile="library"
 ):
     from shijhon.collection.contracts import Query
 
@@ -636,19 +623,19 @@ async def collect(service, owner="one"):
 async def test_missing_filter_counts_partial_groups_and_preserves_song_drilldown(mixed_workspace):
     service, _access, client = mixed_workspace
     await enable_catalog_song(service, client)
-    # Cloud House holds originals, so it is whole in All: the songs it misses there are
+    # Cloud House holds originals, so it is whole in Your library: the songs it misses there are
     # the ones explicitly removed.
     for title in ("Song 4", "Song 5"):
         await enable_catalog_song(service, client, title, action="single_remove")
-    page = await client.get("/shijhon/collection?view=unsaved&profile_id=all&layout=grid")
+    page = await client.get("/shijhon/collection?view=unsaved&profile_id=library&layout=grid")
     assert 'value="unsaved" selected' in page.text
     assert "Not in this library" in page.text
     assert "2 matching songs · 6 in album" in page.text
     # Only the music the account collected: Second Pressing has nothing of it.
     assert "<h2>1 album</h2>" in page.text and "Second Pressing" not in page.text
-    assert "Only music you collected that is not in All is shown" in page.text
-    assert "4 songs in All · 2 more you collected" in page.text
-    server = await client.get("/shijhon/collection?show=server&profile_id=all")
+    assert "Only music you collected that is not in Your library is shown" in page.text
+    assert "4 songs in Your library · 2 more you collected" in page.text
+    server = await client.get("/shijhon/collection?show=server&profile_id=library")
     assert "<h2>2 albums</h2>" in server.text and "Second Pressing" in server.text
     assert 'name="action" value="remove" data-bulk-action' not in page.text
     assert "Add whole album" in page.text
@@ -671,19 +658,17 @@ async def test_missing_bulk_review_only_contains_unsaved_songs_and_return_view(m
     from shijhon.collection.contracts import Query
 
     service, _access, client = mixed_workspace
-    # Original imported library holds Cloud House whole (it has imports): its songs 4 and
+    # Your library holds Cloud House whole (it has imports): its songs 4 and
     # 5 are out of it only when removed by hand; song 3 is chosen there by hand too.
-    await enable_catalog_song(service, client, profile="original")
+    await enable_catalog_song(service, client, profile="library")
     for title in ("Song 4", "Song 5"):
-        await enable_catalog_song(
-            service, client, title, action="single_remove", profile="original"
-        )
+        await enable_catalog_song(service, client, title, action="single_remove", profile="library")
     already = await service.store.fetchall("SELECT * FROM collection_membership WHERE saved=1")
     assert len(already) == 1
     response = await client.post(
         "/shijhon/collection",
         data={
-            "profile_id": "original",
+            "profile_id": "library",
             "view": "unsaved",
             "scope": "album",
             "search": "Cloud House",
@@ -702,11 +687,11 @@ async def test_missing_bulk_review_only_contains_unsaved_songs_and_return_view(m
     approved = await client.post(location, data={"action": "approve"})
     await service.tick()
     done = await client.get(approved.headers["location"])
-    assert 'value="original" selected' in done.text and 'value="unsaved" selected' in done.text
+    assert 'value="library" selected' in done.text and 'value="unsaved" selected' in done.text
     assert "2 songs processed; 2 changed" in done.text
     assert (
         await service.browse(
-            "one", "1", Query(view="unsaved", search="Cloud House"), profile_id="original"
+            "one", "1", Query(view="unsaved", search="Cloud House"), profile_id="library"
         )
     )["total"] == 0
     # The neighboring song was not rewritten merely because its album was selected.
@@ -719,15 +704,15 @@ async def test_missing_bulk_review_only_contains_unsaved_songs_and_return_view(m
     assert "view=unsaved" in undone.headers["location"]
     returned = await client.get(undone.headers["location"])
     assert "2 matching songs · 6 in album" in returned.text
-    assert (await service.profile("one"))["selection_id"] == "all"
+    assert (await service.profile("one"))["selection_id"] == "library"
 
 
 async def test_missing_filter_empty_original_and_custom_libraries(mixed_workspace):
     service, _access, client = mixed_workspace
-    original = await client.get("/shijhon/collection?profile_id=original&view=unsaved")
+    original = await client.get("/shijhon/collection?profile_id=library&view=unsaved")
     assert "<h2>0 albums</h2>" in original.text
     assert "<h3>Nothing more to add</h3>" in original.text
-    assert "Everything you collected is in Original imported library." in original.text
+    assert "Everything you collected is in Your library." in original.text
     assert "data-row-select" not in original.text
     custom = await service.create_profile("one", "Quiet Mornings", start="empty")
     page = await client.get(
@@ -738,34 +723,34 @@ async def test_missing_filter_empty_original_and_custom_libraries(mixed_workspac
     assert "Select Echo by Glass Orchard from Cloud House" in page.text
     assert "Add song" in page.text
     assert 'name="action" value="remove" data-bulk-action' not in page.text
-    assert (await service.profile("one"))["selection_id"] == "all"
+    assert (await service.profile("one"))["selection_id"] == "library"
 
 
 async def test_missing_music_of_an_empty_source_is_filtered_empty_not_complete(workspace):
     service, _access, client = workspace
     await collect(service)
     page = await client.get(
-        "/shijhon/collection?profile_id=shijhon&view=unsaved&scope=song&origin=imported"
+        "/shijhon/collection?profile_id=library&view=unsaved&scope=song&origin=imported"
     )
     assert "<h2>0 songs</h2>" in page.text
-    assert "No matching music outside Shijhon library." in page.text
+    assert "No matching music outside Your library." in page.text
     assert "Everything you collected is in" not in page.text
     available = await client.get(
-        "/shijhon/collection?profile_id=shijhon&view=unsaved&scope=song&origin=catalog"
+        "/shijhon/collection?profile_id=library&view=unsaved&scope=song&origin=catalog"
     )
     assert "<h2>12 songs</h2>" in available.text
     await client.post(
         "/shijhon/collection",
         data={
-            "profile_id": "shijhon",
+            "profile_id": "library",
             "show": "unsaved",
             "single_save": "a1",
             "request_key": "source-empty",
         },
     )
     await service.tick()
-    complete = await client.get("/shijhon/collection?profile_id=shijhon&view=unsaved")
-    assert "Everything you collected is in Shijhon library." in complete.text
+    complete = await client.get("/shijhon/collection?profile_id=library&view=unsaved")
+    assert "Everything you collected is in Your library." in complete.text
 
 
 @pytest.mark.parametrize("offset", [0, 40])
@@ -774,7 +759,7 @@ async def test_missing_filter_empty_state_distinguishes_filtered_results(workspa
     saved = await client.post(
         "/shijhon/collection",
         data={
-            "profile_id": "all",
+            "profile_id": "library",
             "scope": "album",
             "show": "server",
             "single_save": "a1",
@@ -784,15 +769,15 @@ async def test_missing_filter_empty_state_distinguishes_filtered_results(workspa
     assert saved.status_code == 303
     await service.tick()
     complete = await client.get(
-        "/shijhon/collection", params={"profile_id": "all", "view": "unsaved", "offset": offset}
+        "/shijhon/collection", params={"profile_id": "library", "view": "unsaved", "offset": offset}
     )
-    assert "Everything you collected is in All." in complete.text
+    assert "Everything you collected is in Your library." in complete.text
     assert "Page 1 of 1" in complete.text and "← Previous" not in complete.text
     assert 'name="offset" value="0"' in complete.text
     filtered = await client.get(
-        "/shijhon/collection?profile_id=all&view=unsaved&search=NoSuchAlbum"
+        "/shijhon/collection?profile_id=library&view=unsaved&search=NoSuchAlbum"
     )
-    assert "No matching music outside All." in filtered.text
+    assert "No matching music outside Your library." in filtered.text
     assert "Everything you collected is in" not in filtered.text
     reset = next(
         row["href"]
@@ -837,7 +822,7 @@ async def test_missing_filter_failed_first_browse_does_not_claim_completeness(
     assert "Try loading this view again." in page.text
     assert "Everything you collected is in" not in page.text
     assert "Nothing more to add" not in page.text
-    assert "0 songs in All" not in page.text
+    assert "0 songs in Your library" not in page.text
     assert "<h2>0 songs</h2>" not in page.text
     assert "data-bulk-action" not in page.text and "Collection pages" not in page.text
     retry = next(row["href"] for row in links(page.text) if "data-retry-library" in row)
@@ -891,13 +876,13 @@ async def test_missing_last_page_add_returns_to_a_valid_page_with_filters_preser
         "one",
         "1",
         Query(view="unsaved", scope="song", offset=40, pool="personal"),
-        profile_id="all",
+        profile_id="library",
     )
     assert last["total"] == 45 and len(last["rows"]) == 5
     result = await client.post(
         "/shijhon/collection",
         data={
-            "profile_id": "all",
+            "profile_id": "library",
             "view": "unsaved",
             "scope": "song",
             "sort": "title",
@@ -926,7 +911,7 @@ async def test_missing_last_page_add_returns_to_a_valid_page_with_filters_preser
     assert {k: context[k] for k in ("view", "scope", "profile_id", "offset", "sort", "layout")} == {
         "view": "unsaved",
         "scope": "song",
-        "profile_id": "all",
+        "profile_id": "library",
         "offset": "0",
         "sort": "title",
         "layout": "grid",
@@ -973,24 +958,24 @@ async def test_new_personal_default_brings_music_and_every_library_is_editable(
     # Another account's imports are choices on the server.
     shared = await client.get("/shijhon/collection?view=all&origin=imported&scope=song")
     assert '<option value="imported" selected>Imported</option>' in shared.text
-    assert "data-row-select" in shared.text and "Add to All" in shared.text
+    assert "data-row-select" in shared.text and "Add to Your library" in shared.text
     assert "Select Song 1 by Glass Orchard" in shared.text
     assert "Select Echo by Glass Orchard from Cloud House" in shared.text
     assert "from Second Pressing" not in shared.text
     # Removed source names are refused rather than mapped to another filter.
     physical = await client.get("/shijhon/collection?view=original&origin=original&scope=song")
     assert "Choose a valid collection filter and page." in physical.text
-    # The account's own import brings its album into All whole (the album's other imported
+    # The account's own import brings its album into Your library whole (the album's other imported
     # files too), and can be removed by hand.
     own = await client.get("/shijhon/collection?origin=imported&scope=song")
     assert "data-row-select" in own.text and "<h2>3 songs</h2>" in own.text
     assert f'name="single_remove" value="{track["track_key"]}"' in own.text
-    original = await client.get("/shijhon/collection?profile_id=original&scope=song")
+    original = await client.get("/shijhon/collection?profile_id=library&scope=song")
     assert "data-row-select" in original.text and "<h2>6 songs</h2>" in original.text
-    catalog = await client.get("/shijhon/collection?profile_id=shijhon&show=server&scope=song")
+    catalog = await client.get("/shijhon/collection?profile_id=library&show=server&scope=song")
     assert "<h2>12 songs</h2>" in catalog.text and "Select Song 1 by Glass Orchard" in catalog.text
-    assert "0 songs in Shijhon library · 12 on the server" in catalog.text
-    assert (await service.profile("one"))["selection_id"] == "all"
+    assert "6 songs in Your library · 12 on the server" in catalog.text
+    assert (await service.profile("one"))["selection_id"] == "library"
 
 
 async def test_change_notes_name_the_library_your_apps_use(mixed_workspace):
@@ -998,10 +983,8 @@ async def test_change_notes_name_the_library_your_apps_use(mixed_workspace):
     await service.store.execute("UPDATE collection_library_policy SET mode='personal'")
     custom = await service.create_profile("one", "Quiet Mornings", start="empty")
     for profile, note in (
-        ("all", "This library is used in your apps."),
-        ("original", "Your apps use All, which holds Original imported library as you leave it."),
-        ("shijhon", "Your apps use All, which holds Shijhon library as you leave it."),
-        (custom, "Your apps use All. Choose Use in my apps to use Quiet Mornings."),
+        ("library", "This library is used in your apps."),
+        (custom, "Your apps use Your library. Choose Use in my apps to use Quiet Mornings."),
     ):
         result = await client.post(
             "/shijhon/collection",
@@ -1023,7 +1006,7 @@ async def test_change_notes_name_the_library_your_apps_use(mixed_workspace):
     only_shared = await client.post(
         "/shijhon/collection",
         data={
-            "profile_id": "all",
+            "profile_id": "library",
             "show": "server",
             "scope": "song",
             "single_remove": shared["track_key"],
@@ -1035,7 +1018,7 @@ async def test_change_notes_name_the_library_your_apps_use(mixed_workspace):
     assert "Songs removed" in text and "This library is used in your apps." in text
 
 
-async def choose_personal_tracks(service, owner, song_ids, *, action="save", profile_id="all"):
+async def choose_personal_tracks(service, owner, song_ids, *, action="save", profile_id="library"):
     from shijhon.collection.contracts import Query
 
     keys = [
@@ -1088,7 +1071,7 @@ async def test_personal_default_and_explicit_server_pool_keep_other_accounts_sep
     assert "<h2>1 song</h2>" in personal.text
     assert '<h3 id="collection-item-1">Song 0</h3>' in personal.text
     assert ">Song 1</h3>" not in personal.text
-    # What the account collected outside All: nothing (the other account's choice is not).
+    # What the account collected outside Your library: nothing (the other account's choice is not).
     missing = await client.get("/shijhon/collection?show=unsaved&scope=song")
     assert "<h2>0 songs</h2>" in missing.text and ">Song 1</h3>" not in missing.text
     # Existing query-bearing bookmarks of all music open everything on the server.
@@ -1110,7 +1093,7 @@ async def test_personal_default_and_explicit_server_pool_keep_other_accounts_sep
     assert ">Song 1</h3>" in other.text and ">Song 0</h3>" not in other.text
     assert "<h2>11 songs</h2>" in other.text  # its hand-added song's whole album
     assert ">Song 0</h3>" not in other_missing.text
-    assert (await service.profile("one"))["selection_id"] == "all"
+    assert (await service.profile("one"))["selection_id"] == "library"
 
 
 async def test_disabled_music_is_available_when_creating_another_empty_library(workspace):
@@ -1122,7 +1105,10 @@ async def test_disabled_music_is_available_when_creating_another_empty_library(w
     await choose_personal_tracks(service, "one", ["s0"], action="remove")
     saved_view = await client.get("/shijhon/collection?scope=song")
     assert "Choose music for this library" in saved_view.text
-    assert "Choose Show Not in this library to add music you collected to All." in saved_view.text
+    assert (
+        "Choose Show Not in this library to add music you collected to Your library."
+        in saved_view.text
+    )
     missing = next(row["href"] for row in links(saved_view.text) if "view=unsaved" in row["href"])
     assert "1 more you collected" in saved_view.text
     assert ">Song 0</h3>" in (await client.get(missing)).text
@@ -1149,7 +1135,7 @@ async def test_disabled_music_is_available_when_creating_another_empty_library(w
     assert "<h2>1 song</h2>" in page.text and ">Song 0</h3>" in page.text
     assert "0 songs in Second selection · 1 more you collected" in page.text
     assert "Not in Second selection" in page.text and "Use in my apps" in page.text
-    assert (await service.profile("one"))["selection_id"] == "all"
+    assert (await service.profile("one"))["selection_id"] == "library"
 
 
 @pytest.mark.parametrize("pool", ["personal", "server"])
@@ -1191,7 +1177,7 @@ async def test_pool_survives_drilldown_filters_creation_and_whole_group_actions(
     assert f'value="{custom}" selected' in creation
     # Each library's link keeps what is being browsed and starts at its first page.
     library_link = next(
-        row["href"] for row in links(page.text) if "profile_id=shijhon" in row.get("href", "")
+        row["href"] for row in links(page.text) if "profile_id=library" in row.get("href", "")
     )
     opened = dict(parse_qsl(urlsplit(library_link).query))
     assert (opened["pool"], opened["layout"], opened["offset"]) == (pool, layout, "0")
@@ -1288,7 +1274,7 @@ async def test_personal_page_stays_bounded_with_a_hundred_thousand_shared_tracks
     page = await client.get("/shijhon/collection?show=unsaved&scope=song")
     assert "<h2>85 songs</h2>" in page.text
     assert page.text.count('<article class="collection-row"') == 40
-    assert "0 songs in All · 85 more you collected" in page.text
+    assert "0 songs in Your library · 85 more you collected" in page.text
     assert "Page 1 of 3" in page.text
     assert len(page.content) < 150_000
     next_page = next(row["href"] for row in links(page.text) if "offset=40" in row.get("href", ""))
@@ -1297,7 +1283,7 @@ async def test_personal_page_stays_bounded_with_a_hundred_thousand_shared_tracks
     global_page = await client.get("/shijhon/collection?show=server&scope=song")
     assert "<h2>100,012 songs</h2>" in global_page.text
     assert global_page.text.count('<article class="collection-row"') == 40
-    assert "0 songs in All · 100,012 on the server" in global_page.text
+    assert "0 songs in Your library · 100,012 on the server" in global_page.text
     assert len(global_page.content) < 150_000
 
 
@@ -1327,7 +1313,10 @@ async def test_unavailable_personal_catalog_history_offers_explicit_restoration(
     page = await client.get("/shijhon/collection?show=unsaved&scope=song")
     assert "Retained Song" in page.text and "1 song needs preparation" in page.text
     assert "Prepare and add song" in page.text
-    assert "Not in All" in page.text and "0 songs in All · 1 more you collected" in page.text
+    assert (
+        "Not in Your library" in page.text
+        and "0 songs in Your library · 1 more you collected" in page.text
+    )
     assert (
         "Retained Song" not in (await client.get("/shijhon/collection?show=server&scope=song")).text
     )
@@ -1361,7 +1350,7 @@ async def test_legacy_personal_pool_explains_existing_shared_originals(mixed_wor
         "Existing shared originals count as everyone's imports until personal ownership is"
         " reviewed." in page.text
     )
-    # The shared originals bring their album into All whole; the album without one stays
+    # The shared originals bring their album into Your library whole; the album without one stays
     # out of the account's music.
     assert "<h2>1 album</h2>" in page.text
     assert "Imported: 3 · From the catalog: 3" in page.text
@@ -1468,7 +1457,8 @@ async def test_head_collection_query_never_performs_actions(workspace, monkeypat
         writes[method] = AsyncMock(side_effect=AssertionError("HEAD performed an action"))
         monkeypatch.setattr(service, method, writes[method])
     response = await client.head(
-        "/shijhon/collection", params={"action": action, "profile_id": "all", "name": "Unwanted"}
+        "/shijhon/collection",
+        params={"action": action, "profile_id": "library", "name": "Unwanted"},
     )
     assert response.status_code == 200
     for write in writes.values():
@@ -1540,7 +1530,7 @@ async def test_the_page_says_the_library_is_prepared_by_itself_or_what_is_wrong(
             page = await client.get("/shijhon/collection")
             assert "could not sign in to Navidrome. Until then" in unescape(page.text)
             refreshed = await client.post(
-                "/shijhon/collection", data={"action": "refresh", "profile_id": "all"}
+                "/shijhon/collection", data={"action": "refresh", "profile_id": "library"}
             )
             assert refreshed.status_code == 303 and requested == [True]
             assert "sign-in" not in refreshed.headers["location"]
@@ -1638,7 +1628,7 @@ async def test_every_match_is_one_checkbox_that_works_without_javascript(workspa
     review = await client.post(
         "/shijhon/collection",
         data={
-            "profile_id": "shijhon",
+            "profile_id": "library",
             "view": "all",
             "selection": "matching",
             "action": "save",
@@ -1656,8 +1646,131 @@ async def test_the_server_note_says_what_playing_does(workspace):
     assert "playing it leaves your libraries unchanged" not in text
     assert "When you play a catalog song in your apps" not in text  # (a stream adds nothing)
     assert (
-        "A catalog song's album joins your Shijhon library when your app reports the song"
-        " as playing, or when you favorite it or add it to a playlist. A favorite always"
-        " works, also in apps that report no plays. Playing music other accounts imported"
-        " changes nothing." in text
+        "In your apps, favoriting a song keeps that song, and favoriting an album keeps the"
+        " whole album." in text
     )
+    assert "joins your" not in text and "reports the song as playing" not in text
+
+
+async def test_undo_set_aside_by_the_upgrade_leaves_a_fresh_undo(workspace):
+    """An Undo the upgrade discarded (made in a library its apps did not use) stays as a
+    record; Undo asked again on the completed change is a new attempt, and it undoes."""
+    from urllib.parse import urlsplit
+
+    service, _access, client = workspace
+    response = await client.post(
+        "/shijhon/collection",
+        data={"profile_id": "library", "view": "all", "scope": "album", "single_save": "a1",
+              "request_key": "kept-then-undone"},
+    )  # fmt: skip
+    location = response.headers["location"]
+    source = urlsplit(location).path.rsplit("/", 1)[-1]
+    await service.tick()
+    assert (await service.operation("one", source))["state"] == "done"
+    op = await service.operation("one", source)
+    await service.store.execute(
+        "INSERT INTO collection_operations(id,owner_id,library_id,profile_id,request_key,"
+        "fingerprint,action,state,query,selected,source,created,approved_at,selection,error,"
+        "total,processed,changed) VALUES ('set-aside','one','1',?,?,?,'undo','discarded','{}',"
+        "'[]',?,1,1,'library','The upgrade stopped this change, made in All.',251,250,249)",
+        [op["profile_id"], "undo:" + source, "undo:" + source, source],
+    )
+    # Its page says what ran before the upgrade stopped it.
+    note = (await client.get(location.replace(source, "set-aside"))).text
+    assert "Change discarded" in note
+    assert (
+        "The upgrade stopped this change, made in All. Before it stopped, 250 of 251 songs"
+        " were processed and 249 changed." in note
+    )
+    undo = await client.post(location, data={"action": "undo"})
+    fresh = urlsplit(undo.headers["location"]).path.rsplit("/", 1)[-1]
+    assert fresh not in (source, "set-aside")
+    assert (await service.operation("one", fresh))["request_key"] == f"undo:{source}#2"
+    await service.tick()
+    assert "Undo complete" in (await client.get(undo.headers["location"])).text
+    assert not await service.store.fetchone("SELECT 1 FROM collection_membership WHERE saved=1")
+    # Asked again: the same attempt; the record set aside stays.
+    assert await service.undo("one", source) == fresh
+    assert (await service.operation("one", "set-aside"))["state"] == "discarded"
+
+
+async def test_undo_attempts_are_the_changes_recorded_as_its_undo(workspace):
+    """A Save sent with an Undo's request key is not that Undo: Undo asked again is a
+    new attempt past the taken keys. An Undo whose key the upgrade made distinct is still
+    the change's Undo."""
+    from urllib.parse import urlsplit
+
+    service, _access, client = workspace
+
+    async def save(album: str, key: str) -> str:
+        response = await client.post(
+            "/shijhon/collection",
+            data={"profile_id": "library", "view": "all", "scope": "album",
+                  "single_save": album, "request_key": key},
+        )  # fmt: skip
+        return urlsplit(response.headers["location"]).path.rsplit("/", 1)[-1]
+
+    source = await save("a1", "first-save")
+    await service.tick()
+    op = await service.operation("one", source)
+    assert op["state"] == "done"
+    await service.store.execute(
+        "INSERT INTO collection_operations(id,owner_id,library_id,profile_id,request_key,"
+        "fingerprint,action,state,query,selected,source,created,approved_at,selection)"
+        " VALUES ('set-aside','one','1',?,?,?,'undo','discarded','{}','[]',?,1,1,'library')",
+        [op["profile_id"], "undo:" + source, "undo:" + source, source],
+    )
+    lookalike = await save("a2", f"undo:{source}#2")
+    assert (await service.operation("one", lookalike))["action"] == "save"
+    fresh = await service.undo("one", source)
+    assert fresh != lookalike
+    attempt = await service.operation("one", fresh)
+    assert (attempt["action"], attempt["source"]) == ("undo", source)
+    assert attempt["request_key"] == f"undo:{source}#3"
+    assert await service.undo("one", source) == fresh
+    assert (await service.operation("one", lookalike))["action"] == "save"
+
+    # A completed change whose Undo the upgrade renamed: that Undo, not a new one.
+    other = await save("a3", "second-save")
+    await service.tick()
+    await service.store.execute(
+        "INSERT INTO collection_operations(id,owner_id,library_id,profile_id,request_key,"
+        "fingerprint,action,state,query,selected,source,created,approved_at,selection)"
+        " VALUES ('renamed','one','1',?,?,?,'undo','done','{}','[]',?,1,1,'library')",
+        [op["profile_id"], f"undo:{other}@default", f"undo:{other}", other],
+    )
+    assert await service.undo("one", other) == "renamed"
+
+
+async def test_a_custom_library_cannot_take_its_your_library_s_stored_name(workspace):
+    from shijhon.collection.policy import library_profile_id
+
+    service, _access, _client = workspace
+    reserved = " " + library_profile_id("one").upper() + " "
+    with pytest.raises(CollectionError, match="reserved for a built-in library"):
+        await service.create_profile("one", reserved, start="empty")
+    mine = await service.create_profile("one", "Mine", start="empty")
+    with pytest.raises(CollectionError, match="reserved for a built-in library"):
+        await service.rename_profile("one", mine, reserved)
+    # Another account's stored name is an ordinary name here.
+    await service.rename_profile("one", mine, library_profile_id("two"))
+
+
+async def test_most_played_and_liked_is_offered_for_earlier_additions(workspace):
+    service, _access, client = workspace
+    liked = '<option value="liked" selected>Most played and liked</option>'
+    custom = await service.create_profile("one", "Earlier additions", start="empty")
+    await service.store.execute("UPDATE collection_profiles SET earlier=1 WHERE id=?", [custom])
+    page = await client.get(f"/shijhon/collection?profile_id={custom}&show=server&sort=liked")
+    assert page.status_code == 200 and liked in page.text
+    # Another library does not offer it; a link that carries it lists by artist.
+    other = await client.get("/shijhon/collection?profile_id=library&show=server&sort=liked")
+    assert "Most played and liked" not in other.text
+    assert '<option value="artist" selected>' in other.text
+    # Recently played always lists the last played first: no sort to choose.
+    played = await client.get(f"/shijhon/collection?profile_id={custom}&show=played&sort=liked")
+    assert played.status_code == 200 and 'id="collection-sort"' not in played.text
+    assert "last played first" in played.text
+    assert parse_query({"sort": "liked"}).sort == "liked"
+    with pytest.raises(CollectionError):
+        parse_query({"sort": "newest"})

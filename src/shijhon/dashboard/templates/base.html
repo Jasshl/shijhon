@@ -5,7 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>{{ title }} – Shijhon</title>
+{% include "_webapp.html" %}
 <link rel="stylesheet" href="{{ prefix }}/static/shijhon.css">
+{% if song_controls|default(false) %}
+<link rel="stylesheet" href="{{ prefix }}/static/songs.css">
+<script src="{{ prefix }}/static/songs.js" defer></script>
+{% endif %}
+<link rel="stylesheet" href="{{ prefix }}/static/artwork.css">
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
@@ -46,7 +52,7 @@
 {% endmacro %}
 <div class="shell">
 <header class="sidebar">
-  <a class="wordmark" href="{{ prefix }}/{{ home|default('playlists') }}">Shijhon</a>
+  <a class="wordmark" href="{{ prefix }}/{{ home|default('home') }}">Shijhon</a>
   <div class="sidebar-wide">
 {{ navigation("wide") }}
   </div>

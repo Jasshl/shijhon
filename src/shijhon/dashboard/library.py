@@ -33,7 +33,15 @@ from typing import Any
 import anyio
 
 from shijhon.catalog.model import release_from_data
-from shijhon.fill.fills import CHANGED, FILES_CHANGED, GROUP_SETTLED, IN_LIBRARY, SPLIT, match_state
+from shijhon.fill.fills import (
+    CHANGED,
+    FILES_CHANGED,
+    FILES_KEPT,
+    GROUP_SETTLED,
+    IN_LIBRARY,
+    SPLIT,
+    match_state,
+)
 from shijhon.matching.matcher import (
     DOUBLED,
     INCOMPLETE,
@@ -51,18 +59,20 @@ SEARCH_LENGTH = 100  # characters of a search that are read
 _FILLED = "EXISTS (SELECT 1 FROM releases WHERE releases.owned_album_id = album_matches.album_id)"
 # A completed album whose own files changed after songs were added to it.
 _CHANGED_FILES = f"(outcome = 'review' AND reason = '{FILES_CHANGED}')"
+_KEPT_FILES = f"(outcome = 'review' AND reason = '{FILES_KEPT}')"
 # The page's lists, by the name forms and links use: which matches each one holds.
 LISTS: dict[str, str] = {
     # Completing it would mix two albums, Navidrome kept its added songs apart, or its own
     # files changed after songs were added (a part of another album's release is shown on
     # that album's row instead).
     "look": f"outcome = 'review' AND reason NOT LIKE 'part of %'"
-    f" AND (NOT {_FILLED} OR {_CHANGED_FILES})",
+    f" AND (NOT {_FILLED} OR {_CHANGED_FILES}) AND NOT {_KEPT_FILES}",
     # Shown complete, its songs added or not (also one filled under another catalog).
-    "completed": f"(outcome IN ('deferred', 'filled') OR {_FILLED}) AND NOT {_CHANGED_FILES}",
+    "completed": f"(outcome IN ('deferred', 'filled') OR {_FILLED})"
+    f" AND NOT ({_CHANGED_FILES} OR {_KEPT_FILES})",
     # No release fits, the match failed (tried again by itself), or an administrator chose
     # not to complete it.
-    "notdone": f"outcome IN ('none', 'failed', 'kept') AND NOT {_FILLED}",
+    "notdone": f"(outcome IN ('none', 'failed', 'kept') AND NOT {_FILLED}) OR {_KEPT_FILES}",
 }
 _ORDER = " ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE, album_id"
 DESCRIBE_SECONDS = 5.0  # a page's wait for the catalog to describe other editions
@@ -112,10 +122,8 @@ _LOOK: dict[str, tuple[str, str, str]] = {
         "check_again",
     ),
     FILES_CHANGED: (
-        "Your files of this album changed after songs were added to it",
-        "A song of yours that the added songs were matched with is no longer in it. The added"
-        " songs stay as they are, and nothing more is added. Check again once your files are"
-        " back, or, if nobody used the added songs, choose Don't complete to take them out.",
+        "Some original songs are missing",
+        "Shijhon couldn't verify the track list. Check again after the next library scan.",
         "check_again",
     ),
 }
@@ -157,6 +165,8 @@ def is_part(reason: str) -> bool:
 
 def not_done(outcome: str, reason: str) -> tuple[str, str]:
     """(headline, sentence) of an album that is not completed."""
+    if outcome == "review" and reason == FILES_KEPT:
+        return "Kept as is", "Review again to choose what happens to the missing songs."
     if outcome == "kept":
         return "You chose not to complete it", "Its own songs are shown, and nothing is added."
     if outcome == "failed":
@@ -205,7 +215,9 @@ async def counts(store: Store, scope: str, library: set[str] | None) -> Counts:
             continue  # an album no longer in the library
         seen.add(album_id)
         found.checked += 1
-        if album_id in releases and outcome == "review" and reason == FILES_CHANGED:
+        if outcome == "review" and reason == FILES_KEPT:
+            found.notdone += 1
+        elif album_id in releases and outcome == "review" and reason == FILES_CHANGED:
             found.look += 1
         elif album_id in releases:
             found.completed += 1
@@ -297,8 +309,13 @@ class LookRow:
     owned: int
     question: str
     sentence: str
-    action: str  # the row's one action
+    action: str
     state: str  # the match's state as the page shows it
+    changed_ref: str = ""
+    missing: list[str] = field(default_factory=list)
+    present: int | None = None
+    snapshot: str = ""
+    can_remove: bool = False
 
 
 @dataclass
@@ -315,6 +332,7 @@ class CompletedRow:
     refs: list[str]  # the release it is completed from, then the others its match listed
     parts: list[str]  # other albums of yours whose songs play in it
     state: str
+    catalog_only: bool = False
 
 
 @dataclass
@@ -355,13 +373,16 @@ class Lists:
         return {
             str(row["album_id"]): Shown(match_state(row, bool(row["filled"])), _outcome(row))
             for row in self.rows[name]
+            if row["reason"] not in (FILES_CHANGED, FILES_KEPT) and not row["catalog_only"]
         }
 
 
 def _outcome(row: Any) -> str:
     """The outcome a row's actions are for: a completed album whose files changed needs a
-    look (Check again, Don't complete), whatever was added to it."""
-    if row["filled"] and not (row["outcome"] == "review" and row["reason"] == FILES_CHANGED):
+    look, whatever was added to it."""
+    if row["filled"] and not (
+        row["outcome"] == "review" and row["reason"] in (FILES_CHANGED, FILES_KEPT)
+    ):
         return "filled"
     return str(row["outcome"])
 
@@ -387,6 +408,9 @@ def look_rows(lists: Lists, page: int) -> tuple[list[LookRow], int, int]:
                 sentence,
                 action,
                 match_state(row, bool(row["filled"])),
+                changed_ref=str(row["release_ref"] or "")
+                if reason == FILES_CHANGED and row["filled"]
+                else "",
             )
         )
     return found, total, page
@@ -456,6 +480,7 @@ def completed_rows(
                 refs,
                 lists.parts.get(album_id, []),
                 match_state(row, added),
+                catalog_only=bool(row["catalog_only"]),
             )
         )
     return found, total, page
@@ -506,8 +531,10 @@ def not_done_rows(lists: Lists, page: int) -> tuple[list[NotDoneRow], int, int]:
                 int(row["owned_songs"] or 0),
                 headline,
                 sentence,
-                "complete_again" if row["outcome"] == "kept" else "check_again",
-                match_state(row, False),
+                "review_again"
+                if row["reason"] == FILES_KEPT
+                else ("complete_again" if row["outcome"] == "kept" else "check_again"),
+                match_state(row, bool(row["filled"])),
             )
         )
     return found, total, page
@@ -526,8 +553,17 @@ def _refs(row: Any, edition: Any) -> list[str]:
 
 
 _COLUMNS = (
-    "SELECT album_id, title, artist, owned_songs, release_tracks, outcome, reason,"
-    f" candidates, release_ref, picked, {_FILLED} AS filled"
+    "SELECT album_id, CASE WHEN outcome='review' THEN COALESCE(NULLIF(title,''),"  # noqa: S608
+    " (SELECT title FROM releases WHERE ref=album_matches.release_ref)) ELSE title END AS title,"
+    " CASE WHEN outcome='review' THEN COALESCE(NULLIF(artist,''),"
+    " (SELECT artist FROM releases WHERE ref=album_matches.release_ref)) ELSE artist END AS artist,"
+    " owned_songs, release_tracks, outcome, reason,"
+    " candidates, release_ref, picked,"
+    " CASE WHEN owned_songs=0 AND outcome='filled' THEN"
+    " EXISTS (SELECT 1 FROM placeholders WHERE release_ref=album_matches.release_ref)"
+    " AND NOT EXISTS (SELECT 1 FROM track_links WHERE release_ref=album_matches.release_ref"
+    " AND owned=1) ELSE 0 END AS catalog_only,"
+    f" {_FILLED} AS filled"
 )
 SEARCHED = "shijhon_searched"  # the search's SQL function: 1 when every word is found
 
@@ -559,7 +595,7 @@ async def read(
     words = search_words(search)
     searching, params = "", [scope]
     if words:  # (tested last: only for the rows of a list)
-        searching = f" AND {SEARCHED}(title, artist, ?)"
+        searching = f" WHERE {SEARCHED}(title, artist, ?)"
         params.append(" ".join(words))
     found: dict[str, list[Any]] = {name: [] for name in LISTS}
     lists = Lists(found)
@@ -568,7 +604,8 @@ async def read(
             await conn.create_function(SEARCHED, 3, _found, deterministic=True)
         for name, where in LISTS.items():
             async with conn.execute(
-                f"{_COLUMNS} FROM album_matches WHERE scope = ? AND ({where}){searching}" + _ORDER,
+                f"SELECT * FROM ({_COLUMNS} FROM album_matches WHERE scope = ? AND ({where}))"  # noqa: S608
+                f"{searching}" + _ORDER,
                 params,
             ) as cursor:
                 found[name] = list(await cursor.fetchall())
@@ -584,6 +621,7 @@ async def _changeable(conn: Any, rows: list[Any], can_take_out: bool) -> list[An
     """The completed albums whose edition can still be changed: those nothing was added
     to, and those whose added songs Shijhon knows no use of (the release that filled the
     album, as ``_details`` names it: its newest)."""
+    rows = [row for row in rows if not row["catalog_only"]]
     if not can_take_out:
         return [row for row in rows if not row["filled"]]
     filled = {str(row["album_id"]) for row in rows if row["filled"]}

@@ -9,13 +9,13 @@ from typing import Any
 
 import aiosqlite
 
-from shijhon.collection.contracts import CollectionError
-from shijhon.collection.policy import builtin_profile_id, builtin_selection
-from shijhon.collection.repository import JOIN, WITH_KEYS, joined, rule_sql, selection_of
+from shijhon.collection.contracts import ALBUM_LISTS, AlbumList, CollectionError
+from shijhon.collection.policy import LIBRARY, LIBRARY_NAME, library_profile_id
+from shijhon.collection.repository import JOIN, KEY_COUNT, WITH_KEYS, joined, rule_sql
 from shijhon.store import Store
 
-# The built-in libraries, in the picker's order (All is the default in apps).
-BUILTINS = {"all": "All", "original": "Original imported library", "shijhon": "Shijhon library"}
+# The built-in library (the default in apps), by its selection.
+BUILTINS = {LIBRARY: LIBRARY_NAME}
 
 
 class Profiles:
@@ -24,41 +24,35 @@ class Profiles:
 
     async def ensure(self, owner: str) -> None:
         async with self.store.transaction() as conn:
-            for selection in BUILTINS:
-                ident = builtin_profile_id(owner, selection)
-                # All's profile kept its name from before the others had one; theirs are
-                # their IDs, which no custom name can be.
-                # Only All's profile is a live base of the account's imports (as before);
-                # the others hold their rules (``policy.predicate``).
-                await conn.execute(
-                    "INSERT OR IGNORE INTO collection_profiles"
-                    "(id,owner_id,kind,name,base_original,created) VALUES (?,?,'builtin',?,?,?)",
-                    [
-                        ident,
-                        owner,
-                        "All" if selection == "all" else ident,
-                        int(selection == "all"),
-                        time.time(),
-                    ],
-                )
+            # Its name is its ID, which no custom name can be; it holds its rule
+            # (``policy.levels``) and the account's hand choices there. It is the live
+            # base of the shared originals a personal library setup turns into hand
+            # choices (``Origins.apply_legacy``).
+            ident = library_profile_id(owner)
+            await conn.execute(
+                "INSERT OR IGNORE INTO collection_profiles"
+                "(id,owner_id,kind,name,base_original,created) VALUES (?,?,'builtin',?,1,?)",
+                [ident, owner, ident, time.time()],
+            )
             await conn.execute(
                 "INSERT OR IGNORE INTO "
                 "collection_preferences(owner_id,active_profile_id) VALUES (?,?)",
-                [owner, "all"],
+                [owner, LIBRARY],
             )
 
     async def get(self, owner: str, ident: str | None = None) -> dict[str, Any]:
-        """A library by its selection (``all``, ``original``, ``shijhon`` or a custom
-        library's ID) or by its membership profile's ID; ``id`` is the profile's ID."""
+        """A library by its selection (``library`` or a custom library's ID) or by its
+        membership profile's ID; ``id`` is the profile's ID."""
         await self.ensure(owner)
         if ident is None:
             selected = await self.store.fetchone(
                 "SELECT active_profile_id FROM collection_preferences WHERE owner_id=?", [owner]
             )
-            ident = str(selected["active_profile_id"]) if selected else "all"
-        public = ident if ident in BUILTINS else builtin_selection(owner, ident)
+            ident = str(selected["active_profile_id"]) if selected else LIBRARY
+        builtin = library_profile_id(owner)
+        public = LIBRARY if ident in (LIBRARY, builtin) else ""
         if public:
-            ident = builtin_profile_id(owner, public)
+            ident = builtin
         row = await self.store.fetchone(
             "SELECT * FROM collection_profiles WHERE owner_id=? AND id=? AND archived=0",
             [owner, ident],
@@ -84,21 +78,18 @@ class Profiles:
             )
         ]
 
-    async def create(
-        self, owner: str, name: str, *, start: str = "original", source: str = ""
-    ) -> str:
-        """A custom library: a copy of Original imported library (``original``), an empty
-        selection or a copy of a library. A copy holds what its source holds now, as its own
-        choices; from then on it changes only by hand (no live base of the account's
-        imports)."""
-        name = checked_name(name)
-        if start not in ("original", "empty", "copy"):
-            raise CollectionError("Start from Original, empty, or an existing profile.")
+    async def create(self, owner: str, name: str, *, start: str = LIBRARY, source: str = "") -> str:
+        """A custom library: a copy of Your library (``library``), an empty selection or a
+        copy of a library. A copy holds what its source holds now, as its own choices; from
+        then on it changes only by hand."""
+        name = checked_name(name, owner)
+        if start not in (LIBRARY, "empty", "copy"):
+            raise CollectionError("Start from Your library, empty, or an existing library.")
         old = None
         if start == "copy":
             old = await self.get(owner, source)
-        elif start == "original":
-            old = await self.get(owner, "original")
+        elif start == LIBRARY:
+            old = await self.get(owner, LIBRARY)
         ident = secrets.token_hex(16)
         try:
             async with self.store.transaction() as conn:
@@ -124,12 +115,12 @@ class Profiles:
     async def rename(self, owner: str, ident: str, name: str) -> None:
         profile = await self.get(owner, ident)
         if profile["builtin"]:
-            raise CollectionError("Built-in libraries keep their names.")
+            raise CollectionError("Your library keeps its name.")
         try:
             await self.store.execute(
                 "UPDATE collection_profiles SET "
                 "name=?,revision=revision+1 WHERE owner_id=? AND id=?",
-                [checked_name(name), owner, ident],
+                [checked_name(name, owner), owner, ident],
             )
         except sqlite3.IntegrityError:
             raise CollectionError("Choose a different profile name.") from None
@@ -149,10 +140,28 @@ class Profiles:
                 [profile["selection_id"], owner],
             )
 
+    async def album_list(self, owner: str) -> AlbumList:
+        """The account's albums list (``policy``): ``whole`` or ``any``."""
+        await self.ensure(owner)
+        row = await self.store.fetchone(
+            "SELECT album_list FROM collection_preferences WHERE owner_id=?", [owner]
+        )
+        return "any" if row and row["album_list"] == "any" else "whole"
+
+    async def set_album_list(self, owner: str, value: str) -> None:
+        if value not in ALBUM_LISTS:
+            raise CollectionError("Choose which albums your apps list.")
+        await self.ensure(owner)
+        await self.store.execute(
+            "UPDATE collection_preferences SET album_list=?,revision=revision+1"
+            " WHERE owner_id=? AND album_list<>?",
+            [value, owner, value],
+        )
+
     async def archive(self, owner: str, ident: str, *, archived: bool = True) -> None:
         await self.ensure(owner)
-        if ident in BUILTINS or builtin_selection(owner, ident):
-            raise CollectionError("Built-in libraries stay available.")
+        if ident in (LIBRARY, library_profile_id(owner)):
+            raise CollectionError("Your library stays available.")
         async with self.store.transaction() as conn:
             cursor = await conn.execute(
                 "SELECT active_profile_id FROM collection_preferences WHERE owner_id=?", [owner]
@@ -167,12 +176,14 @@ class Profiles:
             )
 
 
-def checked_name(name: str) -> str:
+def checked_name(name: str, owner: str) -> str:
     name = name.strip()
     if not name or len(name) > 80 or not name.isprintable():
         raise CollectionError("Enter a profile name of 1 to 80 printable characters.")
-    if name.casefold() in (b.casefold() for b in BUILTINS.values()):
-        raise CollectionError("Choose a name that is not a built-in library's.")
+    if name.casefold() == LIBRARY_NAME.casefold():
+        raise CollectionError("Choose a name other than Your library.")
+    if name.casefold() == library_profile_id(owner):  # (its Your library's stored name)
+        raise CollectionError("That name is reserved for a built-in library.")
     return name
 
 
@@ -182,7 +193,7 @@ async def _snapshot(
     """``copy`` holds what ``source`` holds now, as its own hand choices: every song in it,
     and - in the albums it holds - a removal of every song it leaves out (a hand-added
     song brings its album, so the copy's albums keep the songs the source left out out)."""
-    rule = rule_sql(selection_of(owner, source, selection if selection in BUILTINS else ""))
+    rule = rule_sql(selection if selection in BUILTINS else "")
     cursor = await conn.execute("SELECT library_id FROM collection_library_policy")
     for (library,) in list(await cursor.fetchall()):
         join = joined(owner, source, str(library))
@@ -192,7 +203,7 @@ async def _snapshot(
             " SELECT p.owner_id,?,t.library_id,t.track_key,1,0,''"
             + JOIN
             + f" WHERE t.library_id=? AND ({rule})=1",
-            [*join[:5], copy, *join[5:], library],
+            [*join[:KEY_COUNT], copy, *join[KEY_COUNT:], library],
         )
         await conn.execute(
             "INSERT INTO collection_membership(owner_id,profile_id,library_id,track_key,"

@@ -8,7 +8,7 @@ import pytest
 
 from shijhon.collection.contracts import Actor, CollectionError
 from shijhon.collection.origins import Origins, record_verified_original
-from shijhon.collection.policy import default_profile_id
+from shijhon.collection.policy import library_profile_id
 from shijhon.collection.service import Collection
 from shijhon.store import Store
 from tests.unit.test_collection import FakeAccess, song
@@ -55,8 +55,8 @@ async def test_frozen_assignment_preserves_choices_without_new_account_or_future
         custom = await service.create_profile("two", "Selection")
         empty = await service.create_profile("two", "Empty", start="empty")
         await service.activate_profile("two", custom)
-        # (The library started as a copy of Original: s1 and s2 by hand. An earlier hand
-        # removal of s2 replaces that choice.)
+        # (The library started as a copy of Your library: s1 and s2 by hand. An earlier
+        # hand removal of s2 replaces that choice.)
         await store.execute(
             "INSERT OR REPLACE INTO collection_membership"
             " VALUES ('two',?,'1','native:s2',0,7,'prior')",
@@ -70,7 +70,8 @@ async def test_frozen_assignment_preserves_choices_without_new_account_or_future
             access=access,
         )
         # Newly seen files and new accounts cannot expand an already reviewed grant. (In
-        # an album of its own: an album with the account's original is whole in All.)
+        # an album of its own: an album with the account's original is whole in Your
+        # library.)
         access.rows.append(song(3, albumId="a3"))
         await service.refresh("two", "1")
         await service.profile("new")
@@ -103,17 +104,13 @@ async def test_frozen_assignment_preserves_choices_without_new_account_or_future
         )
         assert (await service.profile("two"))["id"] == custom
         for owner, selection, expected in (
-            ("one", "original", {"s1", "s2"}),
-            ("one", "all", {"s1", "s2"}),
-            ("one", "shijhon", set()),
-            # Original imported library holds each person's own imports now; All keeps
-            # the shared choices; Shijhon library holds no one's originals.
-            ("two", "original", set()),
-            ("two", "shijhon", set()),
-            ("two", "all", {"s1", "s2"}),
+            # Your library holds each person's own imports now, and keeps the shared
+            # originals another account had as hand additions.
+            ("one", "library", {"s1", "s2"}),
+            ("two", "library", {"s1", "s2"}),
             ("two", custom, {"s1"}),
             ("two", empty, set()),
-            ("new", "all", set()),
+            ("new", "library", set()),
         ):
             assert (
                 await service.visible_song_ids(owner, "1", ["s1", "s2", "s3"], profile_id=selection)
@@ -132,7 +129,7 @@ async def test_interrupted_legacy_commit_rolls_back_policy_credit_and_shared_cho
     try:
         await origins.initialize_legacy("1")
         await service.refresh("admin", "1")
-        await service.activate_profile("two", "original")
+        await service.profile("two")
         setup = await origins.review_legacy(
             actor_id="admin",
             library_id="1",
@@ -162,7 +159,7 @@ async def test_interrupted_legacy_commit_rolls_back_policy_credit_and_shared_cho
         assert not await store.fetchone("SELECT 1 FROM collection_originals")
         assert not await store.fetchone("SELECT 1 FROM collection_membership")
         assert not await store.fetchone("SELECT 1 FROM collection_profiles WHERE kind='custom'")
-        assert (await service.profile("two"))["selection_id"] == "original"
+        assert (await service.profile("two"))["selection_id"] == "library"
         assert (await store.fetchone("SELECT state FROM collection_original_setups"))[
             "state"
         ] == "review"
@@ -216,7 +213,7 @@ async def test_preference_freeze_is_required_for_older_unapplied_reviews(tmp_pat
     try:
         await origins.initialize_legacy("1")
         await service.refresh("admin", "1")
-        await service.activate_profile("two", "original")
+        await service.profile("two")
         setup = await origins.review_legacy(
             actor_id="admin",
             library_id="1",
@@ -229,35 +226,34 @@ async def test_preference_freeze_is_required_for_older_unapplied_reviews(tmp_pat
         with pytest.raises(CollectionError, match="Review setup again"):
             await origins.apply_legacy(setup, actor_id="admin", expected_revision=1, access=access)
         assert not await store.fetchone("SELECT 1 FROM collection_originals")
-        assert (await service.profile("two"))["selection_id"] == "original"
+        assert (await service.profile("two"))["selection_id"] == "library"
         assert await service.visible_song_ids("two", "1", ["s1"]) == {"s1"}
     finally:
         await store.close()
 
 
-@pytest.mark.parametrize("later_choice", ["", "shijhon", "original"])
-async def test_active_original_preserves_exact_effective_songs_with_preference_cas(
+@pytest.mark.parametrize("later_choice", ["", "custom"])
+async def test_your_library_keeps_exactly_what_it_showed_with_preference_cas(
     tmp_path, later_choice
 ):
     store = await Store.open(tmp_path / "active-original.db")
-    # The catalog song is in an album of its own: Original holds the originals' album whole.
+    # The catalog song is in an album of its own: Your library holds the originals' album
+    # whole.
     access = SetupAccess([song(1), song(2), song(3, path="_shijhon/catalog/3.flac", albumId="c3")])
     origins, service = Origins(store), Collection(store, access)
     try:
         await origins.initialize_legacy("1")
         await service.refresh("admin", "1")
-        await service.activate_profile("two", "original")
-        # All's own hand choices do not affect Original. Copying All would silently add
-        # s3; applying its remove override would silently drop s2.
+        custom = await service.create_profile("two", "Other", start="empty")
+        # Hand choices in Your library stay as they are.
         for track, saved in (("native:s2", 0), ("catalog:s3", 1)):
             await store.execute(
                 "INSERT INTO collection_membership VALUES ('two',?,'1',?,?,7,'earlier')",
-                [default_profile_id("two"), track, saved],
+                [library_profile_id("two"), track, saved],
             )
-        await service.create_profile("two", "Shared original library", start="empty")
         candidates = ["s1", "s2", "s3", "s4"]
         before = await service.visible_song_ids("two", "1", candidates)
-        assert before == {"s1", "s2"}
+        assert before == {"s1", "s3"}
         setup = await origins.review_legacy(
             actor_id="admin",
             library_id="1",
@@ -266,36 +262,41 @@ async def test_active_original_preserves_exact_effective_songs_with_preference_c
             access=access,
         )
         if later_choice:
-            # Even an explicit re-selection of Original increments the preference
-            # revision. The approved setup must respect that newer choice.
-            await service.activate_profile("two", later_choice)
+            # A newer choice of library is respected.
+            await service.activate_profile("two", custom)
         await origins.apply_legacy(setup, actor_id="admin", expected_revision=1, access=access)
         active = await service.profile("two")
         if later_choice:
-            assert active["selection_id"] == later_choice
-            # Neither library holds another person's imports (All's choices are All's).
+            assert active["id"] == custom
             assert await service.visible_song_ids("two", "1", candidates) == set()
-            assert not await store.fetchone(
-                "SELECT 1 FROM collection_profiles WHERE name='Shared original library (2)'"
-            )
         else:
-            assert not active["builtin"] and active["base_original"] == 0
-            assert active["name"] == "Shared original library (2)"
-            assert await service.visible_song_ids("two", "1", candidates) == before
-            # Later structural originals never expand the independent snapshot (in an album
-            # of its own: a later song of an album the snapshot holds would complete it).
-            access.rows.append(song(4, albumId="a4"))
-            await service.refresh("two", "1")
-            assert await service.visible_song_ids("two", "1", candidates) == before
-            await origins.apply_legacy(setup, actor_id="admin", expected_revision=1, access=access)
-            assert (await service.profile("two"))["id"] == active["id"]
+            assert active["builtin"] and active["selection_id"] == "library"
+        # Your library shows what it showed: the shared original it held is a hand
+        # addition now.
+        assert await service.visible_song_ids("two", "1", candidates, profile_id="library") == (
+            before
+        )
+        hand = await store.fetchall(
+            "SELECT item FROM collection_reasons WHERE owner_id='two' AND reason='hand'"
+            " ORDER BY item"
+        )
+        assert [r["item"] for r in hand] == ["catalog:s3", "native:s1"]
+        # Later structural originals never expand it (in an album of its own: a later
+        # song of an album it holds would complete it).
+        access.rows.append(song(4, albumId="a4"))
+        await service.refresh("two", "1")
+        assert await service.visible_song_ids("two", "1", candidates, profile_id="library") == (
+            before
+        )
+        await origins.apply_legacy(setup, actor_id="admin", expected_revision=1, access=access)
+        assert (await service.profile("two"))["id"] == active["id"]
         assert [
             tuple(row)
             for row in await store.fetchall(
                 "SELECT saved,revision,last_operation FROM collection_membership"
                 " WHERE owner_id='two' AND profile_id=? AND track_key IN ('native:s2','catalog:s3')"
                 " ORDER BY saved",
-                [default_profile_id("two")],
+                [library_profile_id("two")],
             )
         ] == [(0, 7, "earlier"), (1, 7, "earlier")]
     finally:

@@ -218,7 +218,9 @@ def recording_key(title: str | None) -> str:
 def artist_names(credit: str | None) -> set[str]:
     """Individual folded names in a credit such as "A feat. B & C"."""
     parts = _ARTIST_SPLIT.split(credit or "")
-    return {fold(p) for p in parts if fold(p)} | ({fold(credit)} if fold(credit) else set())
+    if len(parts) > 1:
+        parts.append(credit or "")  # the whole credit also counts as a name
+    return {name for part in parts if (name := fold(part))}
 
 
 def credit_names(credit: str | None) -> list[str]:
@@ -277,7 +279,8 @@ def same_artist(a: str | None, b: str | None) -> bool:
 
 def same_title(a: str | None, b: str | None) -> bool:
     """The same recording's title (``recording_key``)."""
-    return bool(recording_key(a)) and recording_key(a) == recording_key(b)
+    key = recording_key(a)
+    return bool(key) and key == recording_key(b)
 
 
 def close_duration(a_ms: int | None, b_ms: int | None, tolerance_ms: int = 3000) -> bool:

@@ -54,7 +54,6 @@ LOSSY_CODECS = frozenset(
     }
 )
 LOSSLESS_CODECS = frozenset({"flac", "alac", "pcm", "wavpack", "ape", "tta", "shorten", "dsd"})
-CHOICES_KBPS = (0, 128, 160, 192, 256, 320)  # the minimums a person can choose (0: any)
 
 
 @dataclass(frozen=True)

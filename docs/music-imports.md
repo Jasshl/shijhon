@@ -25,8 +25,7 @@ accounts inherit none. The files on your computer are never changed.
 After approval, the progress shows the files being placed and then made available in the
 library. An import is finished only once its music is in the library and available to your
 account. The import keeps running when you leave the page and reopens under **Your
-imports**. Finished music joins Original imported library and All, and the page links to
-both. Your apps keep using the library they used before, even a custom library. If the
+imports**. Finished music joins Your library, and the page links to it. Your apps keep using the library they used before, even a custom library. If the
 server restarts, an approved import waits until you resume it.
 
 When Navidrome does not index an approved file, its row is held with an indexing error
@@ -167,7 +166,7 @@ What happens to each file:
 
 | The file | Outcome |
 |---|---|
-| Already in the library with its own audio | Not added again. The import links to that song; it counts as the importer's own import (Original imported library and All). Nothing in the library is overwritten, whatever the two qualities. The received file is not kept. |
+| Already in the library with its own audio | Not added again. The import links to that song; it counts as the importer's own import, in their Your library. Nothing in the library is overwritten, whatever the two qualities. The received file is not kept. |
 | A song Shijhon added from the catalog | Linked to that song the same way, and the file's audio goes into it ([below](#your-audio-for-catalog-songs)). The received file is kept. |
 | A song the library's same-named album lacks | Added. When its own tags would make Navidrome show a second album of that name (another release date, MusicBrainz album ID, version tag or spelling), the library gets a copy carrying that album's album-level tags, so the song joins the album. The received file stays unchanged and retained. With several same-named albums, the one with the most songs is used. A file that still cannot be fitted into the album (its copy could not be made) is not added, and the review and the report say why. |
 | Another edition, or another album of the same name | Added as its own album, shared songs included. |

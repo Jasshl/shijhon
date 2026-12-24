@@ -373,6 +373,41 @@ def test_navidrome_s_web_interface_native_api_and_shares(same: Site) -> None:
 LINK = re.compile(r'(?:href|src|action)="([^"]*)"')
 
 
+def test_installation_stays_inside_the_dashboard_and_needs_no_session(same: Site) -> None:
+    browser = same.browser()
+    path = f"{PREFIX}/shijhon"
+    try:
+        login = browser.get("sign-in")
+        assert f'rel="manifest" href="{path}/manifest.webmanifest"' in login.text
+        assert "manifest-src 'self'" in login.headers["content-security-policy"]
+        response = browser.get("manifest.webmanifest")
+        assert response.headers["content-type"] == "application/manifest+json"
+        manifest = response.json()
+        assert manifest["id"] == manifest["scope"] == path + "/"
+        assert manifest["start_url"] == path + "/home"
+        assert manifest["display"] == "standalone"
+        assert {icon["sizes"] for icon in manifest["icons"]} == {"192x192", "512x512"}
+        for icon in manifest["icons"]:
+            assert icon["src"].startswith(path + "/static/")
+            png = browser.get(icon["src"])
+            assert png.headers["content-type"] == "image/png"
+            assert png.content.startswith(b"\x89PNG")
+            size = int(icon["sizes"].split("x")[0])
+            assert png.content[16:24] == size.to_bytes(4, "big") * 2
+        assert browser.get("static/shijhon-180.png").status_code == 200
+        worker = browser.get("worker.js")
+        assert worker.headers["content-type"].startswith("text/javascript")
+        assert "set-cookie" not in worker.headers
+        assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
+        home = browser.get("home")
+        assert "worker-src 'self'" in home.headers["content-security-policy"]
+        assert home.headers["cache-control"] == "no-store"
+        assert browser.get("worker.js").content == worker.content
+        assert browser.get("manifest.webmanifest").json() == manifest
+    finally:
+        browser.close()
+
+
 def test_the_dashboard_s_links_redirects_and_assets_are_under_the_prefix(same: Site) -> None:
     browser = same.browser()
     try:
@@ -382,13 +417,14 @@ def test_the_dashboard_s_links_redirects_and_assets_are_under_the_prefix(same: S
             f"{PREFIX}/shijhon/sign-in?next={PREFIX}/shijhon/collection"
         )
         assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).headers["location"] == (
-            f"{PREFIX}/shijhon/addons"
+            f"{PREFIX}/shijhon/home"
         )
         home = browser.get("")
         assert home.status_code in (303, 307) and home.headers["location"].startswith(
             f"{PREFIX}/shijhon/"
         )
         for page in (
+            "home",
             "addons",
             "collection",
             "playlists",
@@ -558,7 +594,7 @@ def test_sign_in_leads_only_to_a_dashboard_page_under_the_prefix(same: Site, tar
     try:
         answer = browser.sign_in(ADMIN_USER, ADMIN_PASSWORD, next=target)
         assert answer.status_code == 303
-        assert answer.headers["location"] == f"{PREFIX}/shijhon/addons"
+        assert answer.headers["location"] == f"{PREFIX}/shijhon/home"
         resolved = httpx.URL(same.address + "/x").join(answer.headers["location"])
         assert resolved.path.startswith(f"{PREFIX}/shijhon/")
         wanted = f"{PREFIX}/shijhon/diagnostics"
@@ -690,7 +726,7 @@ def test_another_path_at_navidrome_is_mapped(different: Site) -> None:
     assert http.get(f"{different.base}/").headers["location"] == f"{PREFIX}/app/"
     browser = different.browser()
     assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).headers["location"] == (
-        f"{PREFIX}/shijhon/addons"
+        f"{PREFIX}/shijhon/home"
     )
     browser.close()
     client.close()

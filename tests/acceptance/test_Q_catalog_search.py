@@ -8,9 +8,18 @@ import html
 import re
 from collections.abc import Iterator
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
+from shijhon.catalog.base import PartialReleases, SearchResults
+from shijhon.catalog.model import (
+    CatalogArtist,
+    CatalogRef,
+    CatalogRelease,
+    CatalogTrack,
+    ReleaseKind,
+)
 from shijhon.playlists.model import PlaylistError, UpstreamUnavailable
 from tests.conftest import NavidromeFactory
 from tests.harness.collection import prepare_collection
@@ -97,7 +106,7 @@ def test_a_listener_finds_an_album_sees_its_songs_and_adds_it(
     collection = listener.get("collection").text
     assert f'<a class="btn" href="{PATH}/collection/catalog">Search catalog</a>' in collection
     start = listener.get("collection/catalog").text
-    assert "Search for an album or an artist" in start
+    assert "Search for a song, album or artist" in start
     found = listener.get("collection/catalog?q=northern+horizon").text
     assert f'href="{PATH}/collection/catalog?q=northern+horizon&amp;album={WILD}"' in found
     assert "wild stones" in found and "Jonah Fairbanks" in found
@@ -208,6 +217,59 @@ def test_what_cannot_be_added_is_refused_plainly(world: DeliveryWorld, listener:
 
 
 DEEP = "sh.al.demo.900000117"  # "CRIMSON.", found by "bright canyon"
+
+
+def test_artist_links_distinguish_namesakes_and_songs_open_their_exact_album(
+    world: DeliveryWorld, listener: Browser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adder = world.services.library_additions
+    assert adder
+    catalog, _ = adder.catalog()
+    before = requests_of(world)
+    name = "Amber Timetable"
+    artists = tuple(CatalogArtist(CatalogRef("demo", i), name) for i in ("31", "32"))
+    cards = tuple(
+        CatalogRelease(CatalogRef("demo", str(i)), title, name, kind, "2024")
+        for i, (title, kind) in enumerate(
+            [
+                ("Windows", ReleaseKind.ALBUM),
+                ("Moon", ReleaseKind.EP),
+                ("Chimes", ReleaseKind.SINGLE),
+            ]
+        )
+    )
+    song = CatalogTrack(
+        CatalogRef("demo", "64"), "Light", name, 180000, album=cards[0].ref, album_title="Windows"
+    )
+    search = AsyncMock(return_value=SearchResults(artists=artists, songs=(song,)))
+    releases = AsyncMock(return_value=cards)
+    top = AsyncMock(return_value=(song,))
+    monkeypatch.setattr(catalog, "search", search)
+    monkeypatch.setattr(catalog, "artist", AsyncMock(return_value=artists[1]))
+    monkeypatch.setattr(catalog, "artist_releases", releases)
+    monkeypatch.setattr(catalog, "top_songs", top)
+    monkeypatch.setattr(catalog, "album", AsyncMock(return_value=cards[0]))
+    results = listener.get("collection/catalog?q=amber").text
+    assert 'q=amber&amp;album=sh.al.demo.0"' in results
+    for ident in ("31", "32"):
+        assert f'q=amber&amp;artist=sh.ar.demo.{ident}"' in results
+    url = "collection/catalog?q=amber&artist=sh.ar.demo.32"
+    artist = listener.get(url).text
+    search.assert_awaited_once()
+    releases.assert_awaited_once_with("32")
+    top.assert_awaited_once_with("32", 5)
+    assert all(f">{title}</h2>" in artist for title in ("Albums", "EPs", "Singles", "Top songs"))
+    assert "Play Light by Amber Timetable" in artist and "Always follow" not in artist
+    album = url + "&offset=0&album=sh.al.demo.0"
+    assert html.unescape(artist).count(f'href="{PATH}/{album}"') == 2
+    page = listener.get(album).text
+    assert f'href="{PATH}/{url}&offset=0">Back to the artist' in html.unescape(page)
+    assert forms(page)[f"{PATH}/collection/catalog/add"]["artist"] == "sh.ar.demo.32"
+    releases.return_value = PartialReleases(cards)
+    partial = listener.get(url).text
+    assert "only list some releases" in partial and "Windows" in partial
+    assert "Choose an artist" in listener.get("collection/catalog?artist=sh.ar.other.32").text
+    assert requests_of(world) == before
 
 
 def test_a_session_ended_before_the_request_is_accepted_adds_nothing(

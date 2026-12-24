@@ -13,7 +13,8 @@ refresh or change the playlist later. It needs no AI connection on the server.
 
 **Your playlists** on the **Playlists** page lists all of your account's Shijhon
 playlists, each tagged with how it was made: by an agent (named), described, imported or
-as a discovery mix.
+as a discovery mix. If you dismiss a failure on **Home**, you can still retry the
+request here.
 
 The rest of this page covers the dashboard's own tools: discovery mixes from your
 listening history, described playlists made by [server AI](#server-ai), which is
@@ -25,7 +26,7 @@ cover how these choose, publish and retry.
 Open **Playlists → Describe a playlist** in the dashboard. It needs
 [server AI](#server-ai). Enter the instructions, the number of
 tracks (1–100) and the most tracks per artist (1–10), then choose **Create playlist**.
-The playlist is published to Navidrome right away. To look at it first, check **Review a
+A playlist with enough songs goes straight to Navidrome. To look at it first, check **Review a
 preview before publication** under **Advanced**, and nothing is published until you choose
 **Publish playlist**. Signing in connects your Navidrome account. If you disconnect it,
 connect it again on **Playlists**.
@@ -36,9 +37,8 @@ and the chosen music, and refreshes keep that title. A name you enter is kept ex
 Shijhon asks the AI for artists and titles, looks them up in your library and the
 catalog, and has the AI choose and order only songs it found. An album or version named
 in the instructions has to match: a version that cannot be verified fails rather than
-taking a different remaster. If too few songs fit the count and the artist limit, the
-request fails and says so instead of ignoring your instructions. When the instructions
-ask for flow, the AI is asked for an order that uses tempo, key and energy where they are
+taking a different remaster. If too few songs fit, you can review a shorter selection.
+When the instructions ask for flow, the AI is asked for an order that uses tempo, key and energy where they are
 known. With [AudioMuse-AI](sound-analysis.md) connected, facts about how songs sound are
 one more hint beside the AI's own knowledge of the music.
 
@@ -124,57 +124,58 @@ change, and edits made since its last refresh are learned again at the next one.
 
 ## Discovery playlists
 
-A discovery mix is a playlist of songs similar to what you listen to. Open **Playlists** in
-the dashboard and, under **Connection and AI settings**, choose where your listening
-history, similar songs and tags come from. The defaults need no account: your plays in
-Navidrome, ListenBrainz's similar songs with Navidrome's own for songs ListenBrainz doesn't
-know, and MusicBrainz's tags. To use your ListenBrainz listens instead, enter your
-ListenBrainz username.
+On **Home**, start a mix under **Made for you** or create your own from songs and
+artists you choose. **Discover Weekly** looks for new lead artists across your
+tastes. It favors lesser-known artists and allows familiar guests. **Daily Mix**
+adds new finds to familiar music. **On Repeat** picks songs you play often,
+**Rediscover** brings back old favorites and **Hidden Gems** finds unheard songs
+by artists you know.
+
+For a custom mix, choose how adventurous to be, limit songs per artist or exclude
+genres. Refresh it by hand, daily or weekly. Each mix keeps the same
+playlist in your apps and learns from [your edits](#your-edits-to-a-refreshed-playlist).
+Choose **Review before publishing** to play songs and remove or replace a pick.
+A brief for AI curation needs [server AI](#server-ai).
+
+**Keep this week’s mix** saves a separate playlist that stays as published.
+Open **Previous editions** to keep an older selection or restore it to the mix.
+On **Home**, **Find that song again** searches your plays and published mixes by
+date, song, artist or album. You can play a song or open the edition it was in.
+
+**New from your artists** picks one song per [new release](collection.md#new-releases),
+up to 30. By default it covers the last 30 days and drops played songs at the next
+refresh. Choose **Weekly list** in **Discovery → Settings** to keep played songs for
+the week. An empty week keeps the previous playlist.
+
+From a song’s menu, start a mix, choose **Love** or hide the song for 30 days or
+indefinitely. **More like this** and **Suggest less like this** apply to its lead
+artist. You can undo your choices under **Your taste**.
+
+Under **Your taste → Exclude from my taste**, choose a song or a playlist’s current
+songs. Past and future plays and skips of those songs stay in your history and stop
+shaping suggestions wherever you play them. Refresh the exclusion after editing the
+playlist, or undo it to count those listens again.
+
+**Discovery → Settings** lets you turn off learning from listening or ratings, try
+genre preferences and choose how much of a playlist counts as done. The defaults are
+80% for discovery mixes and 90% for described playlists and agents. Below that, your
+apps keep the previous playlist. You can publish the shorter selection or adjust the
+rules. New from your artists has no minimum.
+
+Shijhon uses the plays it sees by default. You can switch to Navidrome's play counts
+or enter a ListenBrainz username. Similar songs come from ListenBrainz by default,
+with Navidrome filling gaps, and tags come from MusicBrainz. The source of similar
+songs also drives [radio and similar artists](how-it-works.md#radio-and-similar-artists).
+
+Discovery mixes can also find related artists outside your library through
+Navidrome, your catalog and [recommendation adapters](reference/playlists.md#candidates).
+Choosing Navidrome for similar songs skips other providers’ related lists.
 
 Last.fm can serve all three, but it answers only an API key whose account has Last.fm Pro.
 For its listening history, also enter your Last.fm username. By default, Shijhon uses the
 Last.fm API key configured in Navidrome. If that key is unavailable, set **Last.fm API key
 source** to **An API key** and enter your own. When Last.fm refuses the key, the page says
 so and names the free choices.
-
-Signing in to the dashboard connects your Navidrome account, so **Playlists** and
-**Downloads** don't ask for your password. After you change the password in Navidrome,
-sign in again ([details](privacy-and-security.md#the-dashboard)).
-
-In apps, your source of similar songs also makes
-[radio and similar artists](how-it-works.md#radio-and-similar-artists).
-
-Fill in **New discovery mix** under **Make a playlist** and choose **Create and publish**,
-then listen to the playlist in your music app. Publishing can add whole releases as
-[placeholders](how-it-works.md#placeholders), or missing tracks to a matched album, but it
-does not download audio. **Track and release details** on the mix's page lists them.
-
-The defaults are 30 tracks, at least 70% unfamiliar music and two tracks per artist.
-Music you listened to in the last 14 days is left out, and so are this mix's tracks from
-the last 28 days. **Advanced settings** holds the unfamiliar share, the artist limit and
-those two periods.
-"Unfamiliar" means absent from your listening history, not that you have never heard a
-track. A brief such as "melodic, adventurous music for an evening walk" needs **Use AI
-curation** and [server AI](#server-ai). History covers the last 90 days by default.
-
-Candidates are songs that your source lists as similar to the songs you played most.
-Last.fm's are joined by the songs ListenBrainz lists as listened together with them,
-unless an administrator turned ListenBrainz off. If too few recordings meet the rules, the
-run fails, and you can adjust the rules before generating again.
-
-To approve each selection first, select **Review before publishing** under **Advanced
-settings**. New selections and scheduled refreshes then wait on the mix's page until you
-choose **Publish playlist**, and **Generate preview** always stops at a preview.
-
-Regular refreshes are optional. Choose every day or every week and check **Enable regular
-refreshes after publishing**, or enable them later on the mix's page. A refresh runs a day
-or a week after the last publication, while Shijhon is running, and keeps the playlist's
-ID. Songs you remove from or add to the playlist teach its next refresh, as for
-[described playlists](#your-edits-to-a-refreshed-playlist), and renaming the playlist
-stops the next refresh.
-
-A failed publication or scheduled run pauses the mix. Choose **Retry publication** to
-publish the same selection, and enable refreshes again if needed.
 
 ## Prepare a playlist's audio
 
@@ -186,9 +187,9 @@ deletes until you choose **Connect downloads** again. Preparing audio does not e
 that are already downloaded need nothing fetched. A playlist can have as many entries as
 a playlist import (50,000 by default).
 
-The page shows each song's progress and failures, with the first 50 songs listed. Songs
-wait for their turn at the add-ons, also while an add-on is rate limited. **Cancel** stops
-queued and waiting songs and lets transfers under way finish. Completed files remain. After a restart, unfinished
+Running playlists appear first. Open the failure count to see which songs failed
+and why. You can retry them once preparation ends. **Cancel** stops queued and
+waiting songs and lets transfers under way finish. Completed files remain. After a restart, unfinished
 preparation is paused: review it and choose **Resume**.
 
 This prepares files on the server and does not put copies on your devices: use your
@@ -232,8 +233,8 @@ Playlist connections, imported history, requests and their results belong to you
 Navidrome account and are not shared with other accounts. Shijhon keeps the reusable
 authorization Navidrome gives at your latest sign-in, never your password, and Downloads
 keep a copy of it. Secret fields are never shown again once saved. **Forget my playlist
-settings and history** forgets that account's connections and history, and the settings
-and runs of its Shijhon playlists. Its Navidrome playlists and library files remain. It
-also deletes both authorizations and disconnects Downloads, which pauses unfinished
+settings and imported history** removes the connections, imported history, settings
+and runs of that account's Shijhon playlists. Its local play log, Navidrome playlists
+and library files remain. Forgetting the settings also deletes both authorizations and disconnects Downloads, which pauses unfinished
 preparation until you sign in again and choose **Connect downloads** and then **Resume**.
 The [detailed rules](reference/playlists.md#privacy-and-storage) say how this is stored.

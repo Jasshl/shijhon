@@ -10,10 +10,10 @@ ID). In memory: after a restart, a name is looked up again (a catalog search).
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Iterable
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Iterable
 
-from shijhon.catalog.model import CatalogArtist, CatalogRef
+from shijhon.catalog.model import CatalogArtist, CatalogRef, CatalogRelease
 from shijhon.matching.normalize import fold
 
 SIZE = 5000  # artists remembered
@@ -48,3 +48,33 @@ class ShownArtists:
 
     def name_of(self, ref: CatalogRef) -> str | None:
         return self._names.get(ref)
+
+
+def known_names(
+    shown: ShownArtists | None, artists: Iterable[CatalogArtist] = ()
+) -> Callable[[CatalogRef], str | None]:
+    """The names of catalog artist items known without asking the catalog, for the artist
+    references of entries (``entries.Names``): ``artists``, those an answer itself names
+    (a page's artist, a search's artists), else those shown recently."""
+    own = {artist.ref: artist.name for artist in artists}
+
+    def name(ref: CatalogRef) -> str | None:
+        return own.get(ref) or (shown.name_of(ref) if shown is not None else None)
+
+    return name
+
+
+def discography_artist(name: str, releases: Iterable[CatalogRelease]) -> CatalogArtist | None:
+    """The catalog artist a discography of the artist named ``name`` lists: the artist item
+    most of its releases credited with exactly that name carry, else the one item every
+    release credited with a single one carries (a discography of joined credits only);
+    None when it cannot be told."""
+    wanted = fold(name)
+    single = [r for r in releases if len(r.artist_refs) == 1]
+    if not wanted or not single:
+        return None
+    credited = Counter(r.artist_refs[0] for r in single if fold(r.artist) == wanted)
+    if credited:
+        return CatalogArtist(credited.most_common(1)[0][0], name)
+    refs = {r.artist_refs[0] for r in single}
+    return CatalogArtist(refs.pop(), name) if len(refs) == 1 else None

@@ -155,6 +155,23 @@ class AccessService:
         except (TimeoutError, ValueError, KeyError, TypeError):
             raise AccessUnavailable from None
 
+    async def removed(self, user_id: str) -> bool:
+        """Whether Navidrome no longer has the account: its own JSON error naming the
+        missing user, answering Shijhon's service sign-in (not a bare 404, which a reverse
+        proxy may give too). ``AccessUnavailable`` for any other answer."""
+        try:
+            with anyio.fail_after(5):
+                user = await self.navidrome.native_json("GET", "user/" + quote(user_id, safe=""))
+        except NavidromeError as exc:
+            if exc.status == 404 and exc.error == f"User(id:{user_id}) not found":
+                return True
+            raise AccessUnavailable from None
+        except (TimeoutError, ValueError):
+            raise AccessUnavailable from None
+        if not isinstance(user, dict) or user.get("id") != user_id:
+            raise AccessUnavailable
+        return False
+
     async def verify_native(self, token: str) -> Principal:
         """Verify a native bearer by a protected upstream self read, then current grants.
 

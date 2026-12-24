@@ -252,7 +252,11 @@ async def test_manifest_rejects_unbounded_or_ambiguous_entries(imports_dashboard
 
 
 @pytest.mark.parametrize(
-    "body", ['{"request_key":"one","request_key":"two"}', "x" * (MAX_JSON_BYTES + 1)]
+    "body",
+    [
+        '{"request_key":"one","request_key":"two"}',
+        pytest.param("x" * (MAX_JSON_BYTES + 1), id="oversized"),
+    ],
 )
 async def test_controls_reject_duplicate_and_oversized_json(imports_dashboard, body):
     service, _dashboard, client = imports_dashboard

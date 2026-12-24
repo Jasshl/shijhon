@@ -69,7 +69,7 @@ def select_catalog(
             action="save" if saved else "remove",
             selected=["catalog:" + ref for ref in refs],
             request_key="fixture-selection-" + secrets.token_hex(8),
-            profile_id="all",
+            profile_id="library",
         )
         await collection.tick()
         frozen = await collection.operation(owner, operation)

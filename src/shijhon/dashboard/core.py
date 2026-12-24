@@ -36,11 +36,12 @@ from shijhon.dashboard.context import legal_context
 from shijhon.dashboard.errors import RecentErrors
 from shijhon.dashboard.fields import format_number, spoken_unit
 from shijhon.dashboard.saved import DEFAULT_ACCENT, SECTIONS, Locked, SavedSettings, effective
-from shijhon.dashboard.times import day, hm, when
+from shijhon.dashboard.times import day, hm, recorded, when
 from shijhon.delivery import pacing
 from shijhon.delivery.addon import NEEDS_SIGN_IN, AddonError
 from shijhon.delivery.netpolicy import Resolver, system_resolver
 from shijhon.delivery.pacing import AddonPace
+from shijhon.delivery.ranges import ByteRange
 from shijhon.delivery.sources import StoredSource
 from shijhon.locks import KeyedLocks
 from shijhon.navidrome import connect
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
 
     from shijhon.agents.app import Agents
     from shijhon.app import Services
+    from shijhon.proxy.app import ProxyApp
     from shijhon.proxy.apps import ConnectedApps
     from shijhon.readiness import Readiness
 
@@ -77,10 +79,11 @@ MAX_FORM_BYTES = 64 * 1024
 MUSIC_NAV = (
     "Music",
     (
+        ("home", "Home"),
         ("collection", "Collection"),
         ("playlists", "Playlists"),
         ("downloads", "Downloads"),
-        ("new-releases", "New releases"),
+        ("discovery", "Discovery"),
     ),
 )
 
@@ -112,14 +115,21 @@ SERVER_PAGES = frozenset(page for page, _ in NAV[1][1])
 
 
 # The pages every account may open after signing in (the others are administrators').
-PERSONAL_PAGES = (*(page for page, _ in MUSIC_NAV[1]), "appearance", "quality")
+PERSONAL_PAGES = (
+    *(page for page, _ in MUSIC_NAV[1]),
+    "appearance",
+    "quality",
+    "new-releases",
+    "songs",
+    "artwork",
+)
 
 
 HEADERS = {
     "cache-control": "no-store",
     "content-security-policy": (
         "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:;"
-        " form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        " manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
     ),
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",
@@ -160,9 +170,28 @@ def _page_of(section: str, key: str) -> str:
     return pages.get(section, "Sound analysis")
 
 
-def _wants_json(request: Request) -> bool:
-    """A page script's request (it saves without leaving the page), not a form's."""
-    return request.headers.get("accept", "").startswith("application/json")
+def preview_audio(request: Request, audio: bytes, content_type: str) -> Response:
+    """A browser can probe two bytes before playing the dashboard's audio snippet."""
+    total = len(audio)
+    headers = {
+        **HEADERS,
+        "accept-ranges": "bytes",
+        "content-type": content_type or "application/octet-stream",
+    }
+    asked = request.headers.get("range", "")
+    if asked.startswith("bytes=") and "," not in asked:
+        try:
+            part = ByteRange.parse(asked)
+            span = part.resolve(total) if part else None
+        except ValueError:
+            span = None
+        if span is None:
+            headers["content-range"] = f"bytes */{total}"
+            return Response(b"", 416, headers=headers)
+        first, last = span
+        headers["content-range"] = f"bytes {first}-{last}/{total}"
+        return Response(audio[first : last + 1], 206, headers=headers)
+    return Response(audio, 200, headers=headers)
 
 
 # The plan's own delivery settings: saved with the plan on Add-ons, not on Playback.
@@ -179,6 +208,7 @@ class Host(Protocol):
     forwarding: Forwarding  # who the client is
     restarting: bool  # a restart was asked for and is under way
     readiness: Readiness | None  # whether apps can use the library (once started)
+    proxy: ProxyApp
     apps: ConnectedApps  # the apps seen in requests
 
     @property
@@ -279,6 +309,7 @@ class DashboardCore:
             hm=hm,
             day=day,
             when=when,
+            recorded=recorded,
             number=format_number,
             count=lambda n: f"{n:,}",
             size=status.size_text,
@@ -376,7 +407,26 @@ class DashboardCore:
         context["find_script"] = bool(session and session.is_admin) and (
             current in SERVER_PAGES or template == "settings_find.html"
         )
+        # Only music pages with the listening controls can play an audio preview.
+        song_controls = template in {
+            "home.html",
+            "history.html",
+            "home_songs.html",
+            "_home_songs.html",
+            "playlists.html",
+            "playlist_requests.html",
+            "playlist_imports.html",
+            "catalog_search.html",
+            "collection.html",
+            "song.html",
+            "editions.html",
+            "exclusions.html",
+            "taste.html",
+            "discovery.html",
+            "tune.html",
+        }
         html = self.env.get_template(template).render(
+            song_controls=song_controls,
             prefix=self.path,
             root=self.path.removesuffix(PATH),  # Shijhon's own path (Navidrome's pages)
             accent=accent,
@@ -385,7 +435,8 @@ class DashboardCore:
             current=current,
             nav=NAV if session and session.is_admin else PERSONAL_NAV,
             is_admin=bool(session and session.is_admin),
-            home="addons" if session and session.is_admin else "collection",
+            home="home",
+            song_session=session,
             **legal_context(),
             pending=await self._pending() if session and session.is_admin else [],
             # "Restart Shijhon" is offered where something starts Shijhon again.
@@ -395,27 +446,31 @@ class DashboardCore:
             **context,
         )
         headers = dict(HEADERS)
+        if template == "home.html":
+            headers["content-security-policy"] += "; worker-src 'self'"
         # A page that shows a time has the script that writes it in the browser's zone.
         timed = TIME_ELEMENT in html
         if timed:
             html = html.replace("</body>", TIME_SCRIPT.format(prefix=self.path) + "</body>", 1)
-        if template in {
-            "addons.html",
-            "collection.html",
-            "library.html",
-            "_library_lists.html",
-            "music_imports.html",
-            "music_import_manage.html",
-            # Their running work updates by itself (``progress.js``).
-            "playlists.html",
-            "playlist_requests.html",
-            "playlist_imports.html",
-            "downloads.html",
-            "new_releases.html",
-            "catalog_search.html",
-        } or context.get("find_script"):
+        if (
+            song_controls
+            or template
+            in {
+                "addons.html",
+                "library.html",
+                "_library_lists.html",
+                "music_imports.html",
+                "music_import_manage.html",
+                # Their running work updates by itself (``progress.js``).
+                "downloads.html",
+                "new_releases.html",
+            }
+            or context.get("find_script")
+        ):
             headers["content-security-policy"] += "; script-src 'self'; connect-src 'self'"
-            if template == "addons.html":  # (the test song's player)
+            if song_controls:
+                headers["content-security-policy"] += "; media-src 'self' blob:"
+            elif template == "addons.html":
                 headers["content-security-policy"] += "; media-src 'self'"
         elif timed:
             headers["content-security-policy"] += "; script-src 'self'"

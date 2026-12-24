@@ -61,16 +61,34 @@ at runtime.
   `create_playlist`. Like the sound tools, this is a hint for the agent's own judgment.
 - `get_listening_history` returns bounded artist/title counts from the user's chosen
   source of listening history, restricted to the configured `history_days` window. Its
-  `source` says which: `lastfm_listens` and `listenbrainz_listens` count the listens in
-  the window, while `navidrome_plays` lists the songs last played in it, each with its
+  `source` identifies the counts. The default `shijhon_plays`, `lastfm_listens` and
+  `listenbrainz_listens` count listens in the window. `navidrome_plays` lists the
+  songs last played in it, each with its
   `plays` over all time, because Navidrome's API keeps no single plays. `complete` is
   false when Navidrome's plays were read only for the most recently played albums, within
   the read's time limit. It needs that source configured and history permission; it does
   not substitute library membership for listening evidence.
-- `get_new_releases` returns the new releases of the artists the account follows, its
-  favorite and most played artists, as its apps' newest albums start with them
+- `get_taste` needs history permission. Choose sections from `artists`, `lately`, `genres`,
+  `steering`, `follows`, `settings` and `hidden`. Each takes the same `offset` and `limit`
+  (1 to 100). Check `basis.confidence` before drawing conclusions. Request `ratings`
+  separately with Read ratings. Other agents see hidden items without their source.
+- `get_suggestions` uses history permission to return up to 100 candidates from local
+  data. Use `dial` (20, 35, 50, 70 or 85) for the share from new artists. Choose
+  candidates in any order and pass each as `{"ref":"…"}` in `create_playlist` tracks.
+  A ref belongs to the connection that requested it and expires within an hour.
+  Only publication credits the source.
+- `get_playlist_feedback` needs status permission. It returns listening outcomes and
+  favorites for every song on any of the user's published Shijhon playlists, including
+  songs they never started. Ignore uncertain skips (`maybe_skipped`) and draw no
+  conclusions when `listened` is false. Star ratings require Read ratings.
+- `steer` needs Steer suggestions. On the user's request it can hide or restore music,
+  change artist or genre preferences, follow artists or switch rating steering on or
+  off. Preview with `dry_run` and send an idempotency key to commit. Each connection
+  may submit up to 50 choices at once and 200 a day. The user can undo them in Your taste.
+- `get_new_releases` returns the new releases of the artists the account follows
   ([new releases](../how-it-works.md#new-releases)): each with its catalog album ID,
-  title, artist, type, release date and track count, the newest first, 1 to 100 a call.
+  title, artist, type, release date, track count, score, role and reason, best first,
+  1 to 100 a call.
   It also says how many artists are followed and when they were last checked. It needs
   the library and the history permission, because the list follows from the account's
   favorites and plays. Only the user can turn following on, on the dashboard's **New
@@ -81,8 +99,13 @@ at runtime.
   Track versions and all user constraints are preserved. Native/catalog IDs and
   arbitrary URLs are not accepted as explicit selections.
   Each explicit track becomes the library's recording, else the catalog's (the original
-  release when several versions match). The tracks that resolve are published in order;
-  the request's status reports every track's outcome and, for each one left out, why
+  release when several versions match). Hidden choices stay in order and carry a
+  `hidden` label. Explicit tracks set the target length unless `count` is larger.
+  `get_capabilities` reports the user's `done_percent` for each workflow.
+  `create_playlist` reports that percentage and the `minimum` number of tracks.
+  A `short` preview waits for review. Publish it only if the user agrees to fewer
+  songs, or discard it before changing the list. Status shows every track's outcome
+  and, for each one left out, why
   (not found, only on other albums, only other versions, credited differently, the
   catalog did not answer, a repeat) with the nearest songs found. `require_all` publishes
   nothing unless every track resolves. When an administrator has set a
@@ -143,7 +166,9 @@ at runtime.
 - `edit_playlist_tracks` removes songs from a published playlist or reorders it, by
   `song_id`. Songs it removes are remembered like the user's own removals. The edit is
   not applied if the playlist changed again before it ran.
-- `review_playlist_preview` publishes or discards a preview. Replacements and edits wait
+- `review_playlist_preview` publishes or discards a preview. When `get_playlist_request`
+  returns `preview_revision`, pass it back with either action. If it changed, review
+  the new selection before trying again. Replacements and edits wait
   while a run is unfinished or a preview waits for review. Publishing a selection that
   Shijhon made from listening history or the library needs that permission too, but
   publishing the preview of a replacement does not, because an agent chose those songs.
@@ -151,8 +176,10 @@ at runtime.
   described playlists and discovery mixes, or, with `forget_edits`, forgets what
   refreshes learned from the user's edits (the result's `forgotten` counts the songs;
   the playlist itself does not change).
-- `create_discovery_mix` and `update_discovery_mix` make and change discovery mixes. They
-  need the history permission and a working source of listening history.
+- `create_discovery_mix` and `update_discovery_mix` need history permission. Set the
+  share from new artists with `unfamiliar_percent`, seed the mix with artists or songs
+  and exclude genres. A `new_from_artists` mix needs release checks enabled and follows
+  the user's release schedule. It takes up to 30 songs, one per release.
 - `import_playlist` imports pasted lines or structured entries through the same matching
   as the dashboard's import, with the library permission. Matching runs in the background
   and can take a while. `get_playlist_import` reads the matches and shows `checked` of
@@ -165,9 +192,8 @@ at runtime.
   audio preparation. It needs separate optional `downloads` permission and an
   explicit user request. A native/library connection is sufficient; AI and Last.fm
   are unnecessary. It reuses the existing preparation worker and verified download
-  path. Playlist membership stays as it is; its catalog songs bring their albums
-  into the person's Shijhon library and All through recorded preparation activity,
-  separately from explicitly saving an album on the Collection page.
+  path. Playlist membership stays as it is, and preparing brings nothing into the
+  person's library.
 - `get_audio_preparation` and `list_audio_preparations` read bounded progress for
   this OAuth connection with `status` permission. `manage_audio_preparation`
   retries failed songs, resumes paused songs or cancels new work with `downloads`
@@ -185,9 +211,9 @@ at runtime.
   albums named by `album_ids`, or the releases of one artist named by `artist_id`. Each
   release goes through the same code as an app's action on a catalog album: it is added
   whole, into the owned album it completes or as a catalog album, with the same refusals,
-  and once Navidrome shows it to the account it is recorded as the account's activity, so
-  it joins the account's Shijhon library and All. An album the person removed from a
-  library by hand stays out of that library.
+  and once Navidrome shows it to the account it is recorded as an explicit add, so it
+  joins the account's Your library whole. An album the person removed from a library by
+  hand stays out of that library.
   An artist stands for the releases the artist's page in apps shows, one edition of each
   album: those the library lacks, and those it has, which then join the account's library
   too. Only albums are taken unless `release_types` names others (`album`, `ep`,
@@ -328,12 +354,11 @@ spent refresh token can recover its replacement; current client, connection and
 permission checks still apply.
 
 After sign-in, the consent form selects the connection's existing permissions plus the
-newly requested ones. Clear a permission to remove it deliberately. The `add` and `admin`
-permissions are the exception: the form shows them cleared until the connection has them,
-so a client that asks for every permission does not get them unless the person selects
-them, and `admin` is on the form only for an account that is a Navidrome administrator
-at that moment. An agent that was connected before these permissions existed does not
-have them until it is connected again and they are selected. Authorizing
+newly requested ones. Clear a permission to remove it deliberately. The form leaves
+`steer`, `ratings`, `add` and `admin` unchecked until the person grants them.
+Only current Navidrome administrators see `admin`. Older tokens keep their previous
+access on refresh. Reconnect for the expanded history and status permissions before
+using taste, suggestions or playlist feedback. Authorizing
 additional permissions for the same OAuth client/account preserves the connection and
 its requests. Removing a permission takes effect on outstanding credentials too. Client
 registration describes possible scopes; only browser consent grants access to the user's

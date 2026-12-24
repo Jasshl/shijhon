@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import SecretStr
 
-from shijhon.playlists.model import Definition, PlaylistError
+from shijhon.playlists.model import Definition, PlaylistError, Track
 from tests.unit.test_playlist_requests import service_at
 
 pytestmark = pytest.mark.anyio
@@ -38,7 +38,8 @@ async def test_refresh_during_generation_preserves_work_and_publication(
 ):
     async with service_at(tmp_path / "db") as service:
         original = await service.connection("owner")
-        mix = await service.repo.create("owner", Definition())
+        rules = Definition(count=1)
+        mix = await service.repo.create("owner", rules)
         run = await service.repo.enqueue(mix)
 
         async def generate(connection, row):
@@ -46,7 +47,10 @@ async def test_refresh_during_generation_preserves_work_and_publication(
             if change_settings:
                 values["model"] = "changed-model"
             await service.repo.connect(connection.model_copy(update=values))
-            return {"selected": []}
+            return {
+                "definition": rules.model_dump(),
+                "selected": [Track(id="dawn", title="Dawn", artist="Meadow").model_dump()],
+            }
 
         async def publish(connection, row, ident, data):
             # Work keeps the still-valid old native pair; stored credentials are fresh.

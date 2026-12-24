@@ -208,7 +208,9 @@ def test_a_commit_during_the_first_answer_leaves_the_play_in_its_form(
     add-on (its first bytes are slow): the play is in the form it began in, and so are its
     later ranges by the native ID."""
     monkeypatch.setattr(retain, "RECHECK_SECONDS", 0.2)
-    songs, audio = album_copy(world, replay, addon, "flac_pad", first_byte_delay=0.8)
+    # (First bytes slow enough that the scrobble and the lookup below fit before them
+    # also on a loaded runner.)
+    songs, audio = album_copy(world, replay, addon, "flac_pad", first_byte_delay=3.0)
     song = songs[-1]
     expected = world.coming_form(song, audio)
     with ThreadPoolExecutor(1) as pool:

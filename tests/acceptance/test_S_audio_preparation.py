@@ -116,6 +116,42 @@ def test_native_only_connection_and_owned_duplicates_need_no_audio_fetch(
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
+def test_failed_downloads_show_their_original_positions_and_keep_the_return_page(
+    world: DeliveryWorld, preparation: tuple[Preparation, str]
+) -> None:
+    service, owner = preparation
+    store = service.repo.store
+
+    async def insert() -> None:
+        async with store.transaction() as db:
+            await db.execute(
+                "INSERT INTO audio_batches(id,owner,generation,library_id,playlist_id,title,"
+                "snapshot,created,state) VALUES ('batchtest',?,'g',1,'p','Sky','[]',1,'finished')",
+                [owner],
+            )
+            await db.executemany(
+                "INSERT INTO audio_items(batch,song_id,position,entries,title,artist,state,error)"
+                " VALUES ('batchtest',?,?,1,?,'Cloud','failed','No source')",
+                [(str(n), n, f"Song {n}") for n in range(8000, 8051)],
+            )
+
+    world.server.call(insert)
+    browser = Browser(world.server.base_url)
+    try:
+        browser.sign_in(ADMIN_USER, ADMIN_PASSWORD)
+        assert "batchtest/failed" in browser.get("downloads").text
+        route = "downloads/batchtest/failed?start=20"
+        first = browser.get(route).text
+        assert "Failed songs in Sky" in first and "Song 8050" not in first
+        assert "start=20&amp;offset=50" in first and "No source" in first
+        last = browser.get(route + "&offset=50").text
+        assert "#8051 <strong>Song 8050" in last and "Retry all failed songs" in last
+        assert "downloads?offset=20#batch-batchtest" in last
+    finally:
+        browser.close()
+        world.server.call(lambda: store.execute("DELETE FROM audio_batches WHERE id='batchtest'"))
+
+
 def test_real_native_foreign_playlist_and_recreated_owner_are_refused(
     world: DeliveryWorld, preparation: tuple[Preparation, str]
 ) -> None:

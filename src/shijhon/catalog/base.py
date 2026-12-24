@@ -95,6 +95,41 @@ class PartialReleases(tuple[CatalogRelease, ...]):
     retry_after = 60.0
 
 
+async def discovery_kinds(catalog: Catalog) -> Kinds:
+    """Optional related-item lists. Check before searching for a seed's catalog ID."""
+    declared = getattr(catalog, "discovery_kinds", None)
+    if declared is not None:
+        return frozenset(await declared()) & (ARTISTS | TRACKS)
+    kinds = ARTISTS if callable(getattr(catalog, "similar_artists", None)) else frozenset()
+    return kinds | TRACKS if callable(getattr(catalog, "similar_songs", None)) else kinds
+
+
+async def similar_artists(catalog: Catalog, ident: str, limit: int) -> tuple[CatalogArtist, ...]:
+    """The optional similar_artists(artist_id, limit) in provider order, best first."""
+    lookup = getattr(catalog, "similar_artists", None)
+    if limit <= 0 or lookup is None:
+        return ()
+    rows = await lookup(ident, limit)
+    return tuple(
+        row
+        for row in rows[:limit]
+        if isinstance(row, CatalogArtist) and row.ref.catalog == catalog.key and row.ref.id != ident
+    )
+
+
+async def similar_songs(catalog: Catalog, ident: str, limit: int) -> tuple[CatalogTrack, ...]:
+    """The optional similar_songs(song_id, limit) in provider order, best first."""
+    lookup = getattr(catalog, "similar_songs", None)
+    if limit <= 0 or lookup is None:
+        return ()
+    rows = await lookup(ident, limit)
+    return tuple(
+        row
+        for row in rows[:limit]
+        if isinstance(row, CatalogTrack) and row.ref.catalog == catalog.key and row.ref.id != ident
+    )
+
+
 class Catalog(Protocol):
     """One catalog, in one of its regions when it has several. IDs are the catalog's
     own: letters, digits and dots (``model.ITEM_ID``).

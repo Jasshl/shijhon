@@ -98,11 +98,10 @@ set, except those you changed.
 ## Radio and similar artists
 
 A radio is made the same way for every song, album and artist, whether it is in your
-library or only in the catalog. Its songs are what your chosen source lists as similar,
-in its order, so a radio started from a song you own also brings music you do not have
-yet.
+library or only in the catalog. Shijhon leaves hidden music out of its suggestions
+and limits repeats by the same artist on song radio.
 
-Each person chooses the source of similar songs on the Playlists page
+Each person chooses the source of similar songs in **Discovery → Settings**
 ([playlists.md](playlists.md#discovery-playlists)). ListenBrainz, the default, lists the
 songs and artists its listeners play together and needs no account
 ([`[listenbrainz]`](configuration.md#listenbrainz)). Last.fm lists similar songs and
@@ -177,19 +176,24 @@ cover the sources' order, which files are left alone and how a write is checked.
 
 For each account that turns on **New releases** ([your
 collection](collection.md#new-releases)), Shijhon follows the artists the account
-favorited in Navidrome, the artists of its favorite albums and songs, and its 25 most
-played artists. Once a day it checks their releases in the background. A release from the
-last 30 days ([`new_releases_days`](configuration.md#catalog-and-search)) counts as new
-when your library's albums lack it.
+plays, favorites and keeps albums of most. Once a day it checks their releases in the
+background. A release from the last 30 days
+([`new_releases_days`](configuration.md#catalog-and-search)) counts as new when your
+library's albums lack it.
 
-In apps, the new releases come first in the list of newest albums, followed by
-Navidrome's own list. They are catalog albums like those in a search, and nothing is
-written to your library until you use one. A release leaves the list once it is in your
+In apps, up to 20 of the strongest new releases come first in the list of newest albums,
+with up to two per artist. The order reflects how much you listen to each artist,
+their part in the release and how recent it is. Navidrome's own list follows. They are catalog albums like those in a search, and
+nothing is written to your library until you use one. A release leaves the list once it is in your
 library or older than the 30 days. The followed artists and the releases found are kept
 per account; other accounts never see them, and turning the feature off removes them.
-The [detailed rules](reference/how-it-works.md#new-releases) say how the most played
-artists are counted, how many artists a check asks about and which releases count as
-new.
+The [detailed rules](reference/how-it-works.md#new-releases) say who is followed, how
+releases are ranked, how many artists a check asks about and which releases count as new.
+
+To know how much an artist means to you, Shijhon keeps a record of each account's plays
+and skips and of what it suggested. Plays are kept a year and now-playing reports 90
+days. You can stop learning from listening in **Discovery → Settings**. Deleting the
+account also removes its [taste profile and records](reference/taste.md).
 
 ## Accounts for sound analyzers
 
@@ -234,6 +238,10 @@ of one name. The few albums Shijhon cannot complete safely by itself, such as on
 release is already in your library as another album, wait under **Needs a look** on the
 Library page.
 
+If original files disappear from a completed album, **Needs a look** lists the missing
+songs. Shijhon can replace them from the catalog after a second check confirms the same
+recordings. Choose **Keep as is** to leave the remaining songs alone.
+
 The [detailed rules](reference/how-it-works.md#completing-albums-you-own-part-of) cover
 how an edition is picked, what happens to song IDs after a change of edition, and when a
 catalog release joins an album you have.
@@ -252,12 +260,12 @@ latest readings added and corrected, and
 ## The cleanup
 
 The cleanup is off by default. When it is on, it removes catalog releases, and songs
-added to complete your albums, that nobody has used, after a set number of days. It takes
-out whole releases only. A release
-is kept once a daily check has seen any user use it: a favorite, a rating, a play, a
-playlist entry, a queue, a bookmark or a share, even one undone since. The daily checks
-note these uses whether the cleanup is on or not. They read them through the [usage
-export](deployment.md#the-usage-export), so set that up early. A release taken out comes
+added to complete your albums, that nobody keeps or uses, after a set number of days. It
+takes out whole releases only. A release that someone added to their library, favorited,
+chose by hand on the Collection page or imported songs of is always kept. A playlist entry,
+a queue, a bookmark, a share, a rating of two stars or more, and a play within those days
+keep it only while they last. One star keeps nothing. The cleanup reads these uses as they
+are now through the [usage export](deployment.md#the-usage-export), so set that up early. A release taken out comes
 back, normally with the same song IDs, when an app uses one of its old IDs in a way that
 adds songs to the library. An album whose added songs were taken out is still shown
 complete, and they are added again when one of them is used.

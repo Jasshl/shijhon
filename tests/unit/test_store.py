@@ -539,3 +539,77 @@ def test_canceled_states_upgrade_renames_stored_states_and_the_active_index() ->
         "'queued','')"
     )
     conn.execute(batch, ("again-b", "list-b", "queued"))  # canceled: list-b may start again
+
+
+def test_taste_upgrade_only_adds_tables_and_keeps_new_releases() -> None:
+    """Schema 53 adds each person's taste (logs, steering, profile, release follows and
+    scores) as new tables: existing new-release rows stay as they were, and the new
+    tables' checks keep their values to the known ones."""
+    migrations = load_migrations(
+        Path(__file__).parents[2] / "src" / "shijhon" / "store" / "migrations"
+    )
+    conn = _conn()
+    assert apply_migrations(conn, migrations[:52]) == 52
+    conn.execute(
+        "INSERT INTO new_release_accounts (owner_id, username, enabled_at, next_at)"
+        " VALUES ('u1','mira',1,99)"
+    )
+    conn.execute(
+        "INSERT INTO new_release_artists (owner_id, artist_id, name, favorite)"
+        " VALUES ('u1','a1','Mira Quill',1)"
+    )
+    conn.execute("INSERT INTO new_releases VALUES ('u1','a1','demo:1','demo','2031-05-01','{}',1)")
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    before = {
+        name: conn.execute(f"SELECT * FROM {name}").fetchall()  # noqa: S608
+        for name in ("new_release_accounts", "new_release_artists", "new_releases")
+    }
+    assert apply_migrations(conn, migrations[:53]) == 53
+    added = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    } - tables
+    assert added == {
+        "taste_plays", "taste_now_playing", "taste_skips", "taste_exposures", "taste_ratings",
+        "taste_steering", "taste_settings", "taste_profiles", "taste_artists",
+        "new_release_follows", "new_release_scores", "taste_removed",
+    }  # fmt: skip
+    # The saved releases are ranked by each account's check, due at once.
+    assert conn.execute("SELECT next_at FROM new_release_accounts").fetchone()[0] == 0
+    conn.execute("UPDATE new_release_accounts SET next_at = 99")
+    for name, rows in before.items():
+        assert conn.execute(f"SELECT * FROM {name}").fetchall() == rows  # noqa: S608
+    steer = (
+        "INSERT INTO taste_steering (owner_id, action, kind, item_id, source, created_at)"
+        " VALUES ('u1', ?, ?, ?, ?, 1)"
+    )
+    conn.execute(steer, ("hide", "song", "s1", "app"))
+    conn.execute(steer, ("boost", "genre", "dreampop", "dashboard"))
+    for bad in (
+        ("hide", "song", "s1", "app"),  # the same one twice while it is in effect
+        ("boost", "song", "s2", "app"),  # only artists and genres are boosted
+        ("hide", "song", "s3", "someone"),
+        ("shout", "artist", "a1", "agent"),
+    ):
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(steer, bad)
+    conn.execute("UPDATE taste_steering SET undone_at=2 WHERE item_id='s1'")
+    conn.execute(steer, ("hide", "song", "s1", "agent"))  # undone: it may be set again
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO taste_ratings (owner_id, kind, item_id, rating, first_seen)"
+            " VALUES ('u1','song','s1',6,1)"
+        )
+    # A radio's song once per seed and day; published songs as often as published.
+    exposure = (
+        "INSERT INTO taste_exposures (owner_id, exposed_at, song_id, source, run, day)"
+        " VALUES ('u1', 1, 's1', ?, 'seed', ?)"
+    )
+    for source, day in (("radio", "2031-05-20"), ("radio", "2031-05-21"), ("mix", ""),
+                        ("mix", "")):  # fmt: skip
+        conn.execute(exposure, (source, day))
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(exposure, ("radio", "2031-05-20"))
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO new_release_follows VALUES ('u1','a1','Mira Quill','maybe','app',1)"
+        )

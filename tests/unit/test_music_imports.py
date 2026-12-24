@@ -31,6 +31,7 @@ from shijhon.music_imports import intake as import_intake
 from shijhon.music_imports import publishing as import_publishing
 from shijhon.store import Store
 from tests.harness.library import tone
+from tests.unit.database import open_store
 from tests.unit.test_collection import FakeAccess, song
 
 pytestmark = pytest.mark.anyio
@@ -134,7 +135,7 @@ async def harness(tmp_path):
     # Resolve /var on macOS; production deliberately rejects symlink ancestors.
     root = tmp_path.resolve()
     (root / "_imports").mkdir()
-    store = await Store.open(root / "state.db")
+    store = await open_store(root / "state.db")
     await Origins(store).initialize_personal("1")
     harness = Harness(root, store)
     await harness.service.initialize()
@@ -1909,11 +1910,11 @@ async def test_restored_native_alias_cannot_rebind_import_with_intake_stopped(
     ]
     expected = {"native-restored"} if stage == "complete" else set()
     assert (
-        await h.collection.visible_song_ids("a", "1", ["native-restored"], profile_id="original")
+        await h.collection.visible_song_ids("a", "1", ["native-restored"], profile_id="library")
         == expected
     )
     assert (
-        await h.collection.visible_song_ids("b", "1", ["native-restored"], profile_id="original")
+        await h.collection.visible_song_ids("b", "1", ["native-restored"], profile_id="library")
         == set()
     )
     wrong = dict(restored, title="Different File")
@@ -1938,7 +1939,7 @@ async def test_restored_native_alias_cannot_rebind_import_with_intake_stopped(
         tuple(row) for row in await h.store.fetchall("SELECT * FROM collection_originals")
     ] == previous_credit
     assert (
-        await h.collection.visible_song_ids("a", "1", ["native-restored"], profile_id="original")
+        await h.collection.visible_song_ids("a", "1", ["native-restored"], profile_id="library")
         == expected
     )
     assert (
@@ -1966,11 +1967,11 @@ async def test_native_aliases_without_import_mapping_keep_native_metadata_author
     track = await h.store.fetchone("SELECT title,size FROM collection_tracks WHERE song_id='s999'")
     assert (track["title"], track["size"]) == ("Other Title", 123)
     assert await h.collection.visible_song_ids(
-        "a", "1", [imported["id"], "s999"], profile_id="original"
+        "a", "1", [imported["id"], "s999"], profile_id="library"
     ) == {imported["id"]}
     assert (
         await h.collection.visible_song_ids(
-            "b", "1", [imported["id"], "s999"], profile_id="original"
+            "b", "1", [imported["id"], "s999"], profile_id="library"
         )
         == set()
     )

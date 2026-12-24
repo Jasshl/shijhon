@@ -106,6 +106,8 @@ from shijhon.catalog.model import (
     release_from_data,
 )
 from shijhon.delivery.addon import NEEDS_SIGN_IN
+from shijhon.fill.refresh import Refresh
+from shijhon.fill.repair import inspect_album
 from shijhon.fill.replacements import Replacements
 from shijhon.locks import KeyedLocks
 from shijhon.matching import covers
@@ -138,6 +140,7 @@ from shijhon.placeholders.engine import (
     MaterializeError,
     PlaceholderEngine,
     Removal,
+    Repair,
     Statements,
 )
 from shijhon.store import Store
@@ -163,6 +166,7 @@ CHANGED = "chosen in place of the release it was shown with"
 # A completed album whose own files no longer fit the songs added to it: a song of its own
 # they were matched with is gone from it. It needs a look; the added songs stay as they are.
 FILES_CHANGED = "its own files changed after songs were added to it"
+FILES_KEPT = "keep this album as it is with missing originals"
 NOT_COMPLETED = "an administrator chose not to complete it"
 # Another owned album of the group has a settled match: this one was not matched with it.
 GROUP_SETTLED = "another owned album in this group has a settled match"
@@ -2162,6 +2166,8 @@ class Fills:
             if owned is None:
                 raise ChoiceRefused("not an owned album")
             row = await self._row(album_id)
+            if row is not None and row["reason"] == FILES_KEPT:
+                raise ChoiceRefused("the album was kept as is")
             if row is not None and row["outcome"] == "kept" and not filling:
                 raise ChoiceRefused("it is left with its own songs already")
             if row is not None and row["outcome"] == "complete" and not filling:
@@ -2303,6 +2309,95 @@ class Fills:
 
         return write
 
+    async def keep_as_is(self, album_id: str, *, reopen: bool, expected: str | None) -> None:
+        """Acknowledge missing originals without removing or retiring any songs."""
+        # This only updates the existing match for one album. It must also work
+        # while Navidrome is offline, without a group lookup or a rescan.
+        async with self._locks.hold(album_id):
+            await self._expect(album_id, expected)
+            before, after = (FILES_KEPT, FILES_CHANGED) if reopen else (FILES_CHANGED, FILES_KEPT)
+            await self._decidable()
+            async with self.store.transaction() as conn:
+                updated = await conn.execute(
+                    "UPDATE album_matches SET reason=?,checked_at=? WHERE album_id=? AND scope=?"
+                    " AND outcome='review' AND reason=? AND EXISTS (SELECT 1 FROM releases r"
+                    " WHERE r.ref=album_matches.release_ref"
+                    " AND r.owned_album_id=album_matches.album_id"
+                    " AND r.removing_at IS NULL)",
+                    [after, self.clock(), album_id, self.scope, before],
+                )
+                if updated.rowcount != 1:
+                    raise Changed
+
+    async def repair_missing(
+        self,
+        album_id: str,
+        refresh: Refresh,
+        *,
+        expected: str | None = None,
+        snapshot: str,
+        automatic: bool = False,
+    ) -> int:
+        """Replace only missing original links of the edition already in the library."""
+        group = await self._group_key(album_id)
+        async with self._locks.hold(group), self._locks.hold(album_id):
+            await self._expect(album_id, expected)
+            row = await self._row(album_id)
+            if not row or row["outcome"] != "review" or row["reason"] != FILES_CHANGED:
+                raise Changed
+            ref = str(row["release_ref"])
+            if self._chosen_ref(ref).catalog != refresh.catalog.key:
+                raise ChoiceRefused("this edition belongs to a different catalog")
+            before = await inspect_album(self.store, self.navidrome, album_id, ref)
+            if before is None or before.state != snapshot:
+                raise Changed
+            if before.blocked:
+                raise ChoiceRefused(before.blocked)
+            fresh = await refresh.read(ref)
+            if not before.confirms(fresh, automatic=automatic):
+                raise ChoiceRefused(
+                    "the catalog no longer confirms the same recordings and positions"
+                )
+            async with self.engine.lock_for(ref):
+                await self.engine.settle(ref)
+                await self._expect(album_id, expected)
+                gaps = await inspect_album(self.store, self.navidrome, album_id, ref)
+                if gaps != before:
+                    raise Changed
+                for song_id in gaps.missing.values():
+                    original = await self.navidrome.song(song_id)
+                    if original and not original.get("missing"):
+                        raise ChoiceRefused("an original song moved or returned")
+
+                async def finish(conn: aiosqlite.Connection) -> None:
+                    updated = await conn.execute(
+                        "UPDATE album_matches SET outcome='filled',reason='',checked_at=?,"
+                        " title=coalesce(nullif(title,''),?),artist=coalesce(nullif(artist,''),?),"
+                        " owned_songs=?,release_tracks=? WHERE album_id=? AND scope=?"
+                        " AND outcome='review' AND reason=? AND release_ref=?",
+                        [
+                            self.clock(),
+                            gaps.release.title,
+                            gaps.release.artist,
+                            gaps.owned,
+                            len(gaps.release.tracks),
+                            album_id,
+                            self.scope,
+                            FILES_CHANGED,
+                            ref,
+                        ],
+                    )
+                    if updated.rowcount != 1:
+                        raise MaterializeError("the album changed during repair")
+
+                await self._decidable()
+                made, planned, linked = await self.engine.repair_held(
+                    fresh, album_id, Repair(gaps.missing, gaps.present, finish)
+                )
+            await self.engine.back_placeholders(fresh, made, planned, linked)
+            await self.replacements.landed(album_id)
+            return len(made.created)
+
     async def files_changed(self, album_id: str, release_ref: str) -> bool:
         """Whether a completed album's own files no longer fit the songs added to it: a
         song of its own that they were matched with is gone from it (removed, or moved to
@@ -2327,11 +2422,18 @@ class Fills:
         again, it is a completed album again. Returns whether it needs a look."""
         group = await self._group_key(album_id)
         async with self._locks.hold(group), self._locks.hold(album_id):
+            # A repair could have finished while the background check waited for the lock.
+            if changed:
+                changed = await self.files_changed(album_id, release_ref)
             return await self._note_files_held(album_id, release_ref, changed)
 
     async def _note_files_held(self, album_id: str, release_ref: str, changed: bool) -> bool:
         row = await self._row(album_id)
-        flagged = row is not None and row["outcome"] == "review" and row["reason"] == FILES_CHANGED
+        flagged = (
+            row is not None
+            and row["outcome"] == "review"
+            and row["reason"] in (FILES_CHANGED, FILES_KEPT)
+        )
         filling = await self.store.fetchone(
             "SELECT data FROM releases WHERE ref = ? AND owned_album_id = ?",
             [release_ref, album_id],
@@ -2345,7 +2447,14 @@ class Fills:
         owned = await self._owned(album_id)
         candidates = [c for c in str(row["candidates"] if row else "").split(",") if c]
         outcome, reason = ("review", FILES_CHANGED) if changed else ("filled", "")
-        decision = Decision(outcome, reason, release, {}, candidates or [release_ref])
+        links = {
+            CatalogRef.parse(r["track_ref"]): r["song_id"]
+            for r in await self.store.fetchall(
+                "SELECT track_ref,song_id FROM track_links WHERE release_ref=? AND owned=1",
+                [release_ref],
+            )
+        }
+        decision = Decision(outcome, reason, release, links, candidates or [release_ref])
         decision.release_ref = release_ref
         await self._record(album_id, decision, owned, begun=True)
         name = _named(owned) if owned is not None else f"album {album_id}"

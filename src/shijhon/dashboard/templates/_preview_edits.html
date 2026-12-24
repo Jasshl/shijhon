@@ -1,0 +1,28 @@
+{% macro removed(edits, run, url) -%}
+{% if edits and (edits.removed or edits.replacement) %}
+<div class="notice notice-info" role="status">
+  {% if edits.replacement %}
+  <form method="post" class="page-actions" action="{{ url }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="run" value="{{ run }}">
+    <input type="hidden" name="revision" value="{{ edits.revision }}">
+    <input type="hidden" name="token" value="{{ edits.replacement.token }}">
+    <span>Replaced {{ edits.replacement.previous }} with {{ edits.replacement.current }}.</span>
+    <button class="btn-small" name="action" value="undo_remove">Undo replacement</button>
+  </form>
+  {% endif %}
+  {% for song in edits.removed %}
+  <form method="post" class="page-actions" action="{{ url }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="run" value="{{ run }}">
+    <input type="hidden" name="revision" value="{{ edits.revision }}">
+    <input type="hidden" name="token" value="{{ song.token }}">
+    <span>Removed {{ song.title }} by {{ song.artist }} from this preview.</span>
+    <button class="btn-small" name="action" value="undo_remove">Undo</button>
+    {% if song.replace %}<button class="btn-small" name="action" value="replace">Find a replacement</button>
+    {% else %}<span>No other suggestions are left in this preview.</span>{% endif %}
+  </form>
+  {% endfor %}
+</div>
+{% endif %}
+{%- endmacro %}

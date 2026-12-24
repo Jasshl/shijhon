@@ -16,7 +16,7 @@ import anyio
 import httpx
 import pytest
 
-from shijhon.catalog import contract, plugin
+from shijhon.catalog import base, contract, plugin
 from shijhon.catalog.addon import (
     KIND,
     MAX_ARTWORK_BYTES,
@@ -334,6 +334,72 @@ async def test_a_search_an_album_and_an_artist_are_read(shape: str) -> None:
     top = await w.catalog.top_songs(artist.ref.id, 3)
     assert [t.title for t in top] == ["Salt Meadow", "Glass Rivers", "Low Tide"]
     assert await w.catalog.top_songs(artist.ref.id, 0) == ()
+
+
+@pytest.mark.anyio
+async def test_optional_related_lists_are_scoped_paced_and_cached() -> None:
+    w = world(resources=("search", "catalog", "similarartists", "similartracks"))
+    w.server.held.answers["catalog/artist/ar1/similar"] = {
+        "artists": [
+            {"id": "ar1", "name": "Mara Venn"},
+            {"id": "ar2", "name": "Cloud Orchard"},
+            {"id": "ar3", "name": "Ink Valley"},
+        ]
+    }
+    w.server.held.answers["catalog/track/t1/similar"] = {
+        "tracks": [
+            {"id": "t2", "title": "Cloud", "artist": "Ink Valley", "duration": 195},
+            {"id": "t3", "title": "Stone", "artist": "Ink Valley", "duration": 190},
+        ]
+    }
+    paced = PacedCatalog(w.catalog, 1000)
+    catalog = CachedCatalog(paced, ttl=60)
+    assert await base.discovery_kinds(catalog) == {"artist", "track"}
+    for _ in range(2):
+        artists = await base.similar_artists(catalog, I + "ar1", 2)
+        assert [(a.ref.id, a.name) for a in artists] == [(I + "ar2", "Cloud Orchard")]
+        songs = await base.similar_songs(catalog, T + "t1", 1)
+        assert [(s.ref.id, s.title) for s in songs] == [(T + "t2", "Cloud")]
+    assert paced.requests == 2
+    with pytest.raises(CatalogError, match="not_found"):
+        await base.similar_songs(catalog, service_tag("a.different.service") + "t1", 1)
+    assert w.server.count("catalog") == 2
+    w.server.held.answers["catalog/artist/ar2/similar"] = {"artists": "wrong"}
+    with pytest.raises(CatalogError, match="invalid"):
+        await base.similar_artists(catalog, I + "ar2", 2)
+
+
+@pytest.mark.anyio
+async def test_discovery_checks_a_recommended_song_on_the_addons_album() -> None:
+    from types import SimpleNamespace
+
+    from shijhon.playlists.resolve import Resolver
+    from tests.unit.test_listening_sources import Navidrome
+    from tests.unit.test_playlist_requests import connected
+
+    w = world()
+    client = SimpleNamespace(call=Navidrome(), native=SimpleNamespace(library_id=1))
+    resolver = Resolver(client, CachedCatalog(w.catalog, ttl=60))
+    wanted = {
+        "artist": "Mara Venn",
+        "title": "Salt Meadow",
+        "album": "Glass Rivers",
+        "discovery": True,
+        "score": 1.0,
+        "reason": "Similar artist",
+    }
+    found = await resolver.resolve(connected(), wanted)
+    assert found and found.release and found.title == "Salt Meadow"
+    assert w.server.count("album") >= 1
+
+
+@pytest.mark.anyio
+async def test_old_addons_get_no_related_item_requests() -> None:
+    w = world()
+    assert not await base.discovery_kinds(w.catalog)
+    assert not await base.similar_artists(w.catalog, I + "ar1", 10)
+    assert not await base.similar_songs(w.catalog, T + "t1", 10)
+    assert w.server.asked == ["manifest.json"]
 
 
 @pytest.mark.anyio

@@ -5,9 +5,8 @@ from shijhon.collection.contracts import (
     Actor,
     CollectionError,
     IndexState,
-    Mode,
     Predicate,
     Query,
 )
 
-__all__ = ["Access", "Actor", "CollectionError", "IndexState", "Mode", "Predicate", "Query"]
+__all__ = ["Access", "Actor", "CollectionError", "IndexState", "Predicate", "Query"]

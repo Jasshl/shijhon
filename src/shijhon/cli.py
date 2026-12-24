@@ -6,7 +6,7 @@ lists what the cleanup of unused releases would take out now (read only);
 ``shijhon usage-export`` writes what the cleanup reads of Navidrome's database, for a
 Shijhon that does not see that database itself; ``shijhon carry-over`` shows the catalog
 albums carried over at the upgrade to schema 24, and ``--account NAME`` gives them to one
-account's Shijhon library (``collection/carryover.py``); ``shijhon navidrome-accounts``
+account's Your library (``collection/carryover.py``); ``shijhon navidrome-accounts``
 creates Navidrome's first accounts in a new installation (``navidrome/accounts.py``);
 ``shijhon backup`` is the backup job, which writes backup sets of the whole installation,
 and ``shijhon practice-restore`` restores one into a throwaway copy (``backups/``);
@@ -122,7 +122,7 @@ def main(argv: list[str] | None = None) -> None:
     carried = sub.add_parser(
         "carry-over",
         help="show the catalog albums carried over at the upgrade to schema 24, or give them"
-        " to one account's Shijhon library",
+        " to one account's Your library",
     )
     carried.add_argument(
         "--account",
@@ -648,7 +648,11 @@ def _carry_over(args: argparse.Namespace) -> None:
             )
         try:
             given = carryover.give(
-                conn, principal.user_id, principal.username, replace=args.replace
+                conn,
+                principal.user_id,
+                principal.username,
+                str(settings.navidrome.library_id),
+                replace=args.replace,
             )
         except carryover.GivenAlready as exc:
             _refuse(
@@ -667,14 +671,14 @@ def _carry_over(args: argparse.Namespace) -> None:
         return
     configure_logging(settings.log_level, settings.log_debug)
     log.info(
-        "carry-over: %d album(s) given to the Shijhon library of user ID %s%s",
+        "carry-over: %d album(s) given to Your library of user ID %s%s",
         given.carried.albums,
         _shown(owner.user_id),
         f", taken from user ID {_shown(given.previous.user_id)}" if given.previous else "",
     )
     print(
         f"given: {_sizes(given.carried)} to {_shown(owner.username)} (user ID"
-        f" {_shown(owner.user_id)}), in its Shijhon library and All now"
+        f" {_shown(owner.user_id)}), now in Your library"
         + (f"; taken from {_given_to(given.previous)}" if given.previous else "")
     )
 
@@ -733,7 +737,7 @@ def _carried(found: carryover.CarryOver) -> str:
     if found.owner is None:
         return (
             f"carried over at the upgrade: {_sizes(found)}, in no account's library"
-            " (--account NAME gives them to one account's Shijhon library)"
+            " (--account NAME gives them to one account's Your library)"
         )
     return f"carried over at the upgrade: {_sizes(found)}, given to {_given_to(found.owner)}"
 

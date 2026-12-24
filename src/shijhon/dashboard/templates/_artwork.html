@@ -1,0 +1,22 @@
+{% macro image(path) -%}
+  <img loading="lazy" decoding="async" alt="" width="180" height="180" src="{{ path }}">
+{%- endmacro %}
+
+{% macro mix_cover(ident, name, extra='', preview=false) -%}
+<span class="music-cover mix-cover sleeve-{{ name|length % 4 }}{% if preview %} cover-tiles{% endif %}{% if extra %} {{ extra }}{% endif %}" aria-hidden="true">
+  {% if ident is defined and ident and artwork_path is defined %}
+    {% set path = prefix ~ '/artwork/mix/' ~ ident|urlencode %}
+    {% if preview %}{% for index in range(4) %}{{ image(path ~ '/' ~ index) }}{% endfor %}
+    {% else %}{{ image(path) }}{% endif %}
+  {% endif %}
+</span>
+{%- endmacro %}
+
+{% macro item_cover(kind, ident, name, extra='') -%}
+<span class="music-cover sleeve-{{ name|length % 4 }}{% if extra %} {{ extra }}{% endif %}" aria-hidden="true">
+  {% if artwork_path is defined and ident is defined and ident %}
+    {% set path = artwork_path(csrf, kind, ident) %}
+    {% if path %}{{ image(path) }}{% endif %}
+  {% endif %}
+</span>
+{%- endmacro %}

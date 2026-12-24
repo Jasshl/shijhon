@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from dataclasses import replace
 from typing import Any, cast
 
 import anyio
@@ -17,9 +18,11 @@ from pydantic import SecretStr
 
 from shijhon.catalog.base import Catalog, CatalogError
 from shijhon.catalog.model import CatalogRef, CatalogTrack
+from shijhon.matching.normalize import fold
 from shijhon.playlists import similar
 from shijhon.playlists.history import ENDPOINT, History, RefusedKeys
 from shijhon.playlists.similar import Similarity, SimilarUnavailable
+from shijhon.taste.steering import Hidden
 from shijhon.views.additions import CatalogAdditions
 from shijhon.views.radio import (
     LOOKUPS,
@@ -31,7 +34,9 @@ from shijhon.views.radio import (
     _in_turn,
     _lead,
     _merged_artists,
+    _Picks,
     _somebody,
+    _song_pool,
 )
 from tests.harness.fake_lastfm import KEY, FakeLastFm
 
@@ -141,7 +146,10 @@ def test_the_shapes_lastfm_answers_in(answer: dict[str, Any], expected: list[Any
         b"[]",
         b'{"similartracks": "none"}',
         b'{"error": 29, "message": "Rate limit exceeded"}',
-        b'{"similartracks": {"track": []}, "padding": "' + b"x" * similar.BODY_LIMIT + b'"}',
+        pytest.param(
+            b'{"similartracks": {"track": []}, "padding": "' + b"x" * similar.BODY_LIMIT + b'"}',
+            id="oversized",
+        ),
     ],
 )
 def test_an_answer_that_is_none_is_unavailable_never_an_empty_list(body: bytes) -> None:
@@ -240,6 +248,31 @@ def test_each_song_and_each_recording_once_and_never_the_seed() -> None:
 def test_lists_in_turn() -> None:
     assert _in_turn([[1, 2, 3], [], [10], [20, 21]]) == [1, 10, 20, 2, 21, 3]
     assert _in_turn([]) == [] and _in_turn([[], []]) == []
+
+
+def test_song_radio_keeps_room_for_other_artists_when_combining_sources() -> None:
+    seed = tuple(song(str(i)) for i in range(10))
+    peers = tuple(replace(song(f"peer{i}"), artist=f"Trio {i // 2}") for i in range(48))
+    assert _song_pool(seed + peers, "ANA BRANDT") == seed[:4] + peers[:46]
+    # With places to spare, keep replacements in order for a caller who hid a song.
+    assert _song_pool(seed + peers[:44], "Ana Brandt") == seed[:6] + peers[:44]
+
+
+def test_radio_checks_all_credits_and_only_counts_visible_leads() -> None:
+    picks = _Picks()
+    picks.hidden = Hidden(
+        artists=frozenset({"hidden"}), artist_names=frozenset({fold("Otto Vance")})
+    )
+    entry = {"artist": "Ana Brandt", "artistId": "a1"}
+    # Artist and album radio have no limit on a lead artist.
+    assert all(picks.accepts(entry) for _ in range(8))
+    picks.seed_artist = fold("Another Artist")
+    assert not picks.accepts({**entry, "albumArtists": [{"id": "hidden"}]})
+    assert not picks.accepts({**entry, "artists": [{"id": "a1"}, {"id": "hidden"}]})
+    assert not picks.accepts({**entry, "artist": "Ana Brandt feat. Otto Vance"})
+    assert picks.accepts({**entry, "artists": [{"name": "Ana Brandt"}, {"name": "Guest"}]})
+    assert picks.accepts({**entry, "artist": "ANA BRANDT feat. Guest"})
+    assert not picks.accepts(entry)
 
 
 def test_the_name_asked_of_lastfm() -> None:

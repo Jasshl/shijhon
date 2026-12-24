@@ -57,6 +57,7 @@ def world(
         catalog=replay.catalog(),
         fill={"enabled": True, "pass_start_seconds": 3600},  # (no background check)
     ) as delivery:
+        delivery.wait_for_index()  # only requests can now change the baseline aliases
         yield World(delivery, replay, foreign, song["id"], song["albumId"])
 
 

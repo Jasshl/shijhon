@@ -977,12 +977,6 @@ class Dash:
         early, as a source's broken answer would."""
         return _StreamReader(self, stream, first, last, pacing.current() or pacing.Urgency())
 
-    async def copied_out(self, source: Path, out: Path, kind: str) -> float:
-        """A file served at once (``source``, read whole), its audio copied as it is into
-        ``out`` as a join's is - a native FLAC, an MP3 or a fast-start M4A (``kind``): what
-        the library gets. Its length (seconds). Raises ``DashError``."""
-        return await copy_out(self.ffmpeg, source, out, kind)
-
     async def _segment_at(self, stream: Stream, index: int, mine: pacing.Urgency) -> None:
         """A reader's wait for a segment in the middle of its answer: for up to the
         client's wait cap (its fetching goes on that long too); its failure ends the

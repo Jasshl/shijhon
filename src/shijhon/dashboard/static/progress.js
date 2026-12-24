@@ -19,7 +19,7 @@ const hints = (show) => {
 };
 
 // The open/closed state of a region's folded parts, by their summary's words.
-const summary = (details) => details.querySelector("summary")?.textContent.trim() ?? "";
+const summary = (details) => details.id || details.querySelector("summary")?.textContent.trim() || "";
 const keepOpen = (old, fresh) => {
   const open = new Set([...old.querySelectorAll("details[open]")].map(summary));
   for (const details of fresh.querySelectorAll("details")) {

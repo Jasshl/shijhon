@@ -26,7 +26,7 @@ def change(
     key: str,
     *,
     saved: bool,
-    profile: str = "all",
+    profile: str = "library",
     changed: int = 1,
 ):
     async def apply():
@@ -65,7 +65,7 @@ def browse(
     *,
     pool: str = "personal",
     view: str = "all",
-    profile: str = "all",
+    profile: str = "library",
 ):
     async def listing():
         assert world.services.collection is not None
@@ -102,31 +102,35 @@ def test_activity_hand_choices_new_profiles_and_shared_reuse_remain_account_scop
         second = nd.client("second", "invented-password").with_base(world.server.base_url)
         try:
             # A shared warm/materialization event is not a personal addition. A rating is the
-            # account's activity: its whole album comes into its Shijhon library and All,
-            # not into Original imported library (a favorite would bring it there too).
+            # account's activity: the song is music it collected, and nothing comes into its
+            # Your library.
             world.materialize(other)
             first.ok("setRating", {"id": song_id(wanted.ref), "rating": "4"})
             a = prepare_collection(nd, world.server, user="first", password="invented-password")
             b = prepare_collection(nd, world.server, user="second", password="invented-password")
             personal = browse(world, a)
-            assert {row["item_key"] for row in personal["rows"]} == album
+            assert {row["item_key"] for row in personal["rows"]} == {key}
             assert browse(world, b)["total"] == 0
             assert browse(world, a, pool="server")["total"] == len(release.tracks) + 1
-            for profile, held in (("all", album), ("shijhon", album), ("original", set())):
-                rows = browse(world, a, view="saved", profile=profile)["rows"]
-                assert {row["item_key"] for row in rows} == held, profile
+            assert browse(world, a, view="saved")["total"] == 0
             assert browse(world, b, view="saved")["total"] == 0  # another account's rating
 
             before = world.services.commits.materializations
             second.ok("setRating", {"id": song_id(wanted.ref), "rating": "4"})
-            assert {row["item_key"] for row in browse(world, b)["rows"]} == album
+            assert {row["item_key"] for row in browse(world, b)["rows"]} == {key}
             assert world.services.commits.materializations == before
-            # A hand removal wins in All; adding it back by hand changes it again.
-            change(world, a, key, saved=False)
-            assert {r["item_key"] for r in browse(world, a, view="saved")["rows"]} == album - {key}
+            # Added by hand, the song brings its whole album; a hand removal of another of
+            # its songs then wins, and adding that one back by hand changes it again.
             change(world, a, key, saved=True)
             assert {r["item_key"] for r in browse(world, a, view="saved")["rows"]} == album
+            neighbor = "catalog:" + str(release.tracks[1].ref)
+            change(world, a, neighbor, saved=False)
+            saved = {r["item_key"] for r in browse(world, a, view="saved")["rows"]}
+            assert saved == album - {neighbor}
+            change(world, a, neighbor, saved=True)
+            assert {r["item_key"] for r in browse(world, a, view="saved")["rows"]} == album
             assert {row["item_key"] for row in browse(world, a)["rows"]} == album
+            assert browse(world, b, view="saved")["total"] == 0
 
             async def custom():
                 collection = world.services.collection
@@ -183,9 +187,9 @@ def test_personal_history_survives_real_removal_and_explicit_approved_restore(
             assert absent["rows"][0]["unavailable_tracks"] == 1
             assert browse(world, owner, pool="server")["total"] == 0
             assert browse(world, owner, view="saved")["total"] == 0
-            # Restored, the song is in All by the favorite's activity (Shijhon library)
-            # again: the hand addition itself changes no visibility.
-            change(world, owner, key, saved=True, changed=0)
+            # Added back by hand, the song is restored into Your library (the favorite that
+            # kept it was taken back).
+            change(world, owner, key, saved=True)
             restored = browse(world, owner, view="saved")
             assert restored["total"] == 1
             assert restored["rows"][0]["item_key"] == original["item_key"]
@@ -207,8 +211,8 @@ def test_preparing_a_recent_personal_addition_keeps_its_song_drilldown(
         )
         client = nd.client("recent-listener", "invented-password").with_base(world.server.base_url)
         try:
-            # A rating: its album comes into Shijhon library and All, not into Original
-            # imported library, where it is added by hand below.
+            # A rating: music the account collected, outside Your library, where it is added
+            # by hand below.
             client.ok("setRating", {"id": song_id(wanted.ref), "rating": "4"})
 
             async def scopes():
@@ -221,7 +225,7 @@ def test_preparing_a_recent_personal_addition_keeps_its_song_drilldown(
                 return listing["rows"][0]["album_id"], listing["rows"][0]["artist_id"]
 
             album, artist = world.server.call(scopes)
-            change(world, owner, "catalog:" + str(wanted.ref), saved=True, profile="original")
+            change(world, owner, "catalog:" + str(wanted.ref), saved=True)
 
             async def drilldown():
                 collection = world.services.collection
@@ -239,7 +243,7 @@ def test_preparing_a_recent_personal_addition_keeps_its_song_drilldown(
             client.http.close()
 
 
-def test_native_playlist_addition_uses_the_production_hook_and_brings_its_whole_album_in(
+def test_native_playlist_addition_uses_the_production_hook_and_brings_nothing_in(
     navidrome_factory: NavidromeFactory, tmp_path: Path
 ) -> None:
     nd = navidrome_factory()
@@ -264,13 +268,11 @@ def test_native_playlist_addition_uses_the_production_hook_and_brings_its_whole_
                 json={"ids": [ids[1], ids[0], ids[1]]},
             )
             assert response.status_code == 200 and response.json()["added"] == 3
-            # Put into a playlist: the account's activity, the whole album in its Shijhon
-            # library and All (not in Original imported library), no hand choice made.
-            whole = {"catalog:" + str(track.ref) for track in release.tracks}
-            assert {row["item_key"] for row in browse(world, owner)["rows"]} == whole
-            for profile, held in (("all", whole), ("shijhon", whole), ("original", set())):
-                rows = browse(world, owner, view="saved", profile=profile)["rows"]
-                assert {row["item_key"] for row in rows} == held, profile
+            # Put into a playlist: the account's activity, music it collected, and nothing in
+            # its Your library; no hand choice made.
+            added = {"catalog:" + str(track.ref) for track in release.tracks[:2]}
+            assert {row["item_key"] for row in browse(world, owner)["rows"]} == added
+            assert browse(world, owner, view="saved")["total"] == 0
             assert not world.server.call(
                 lambda: world.services.store.fetchall("SELECT 1 FROM collection_membership")
             )

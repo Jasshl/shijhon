@@ -47,6 +47,7 @@ from shijhon.dashboard.core import (
     DashboardCore,
     Flash,
     Refused,
+    preview_audio,
     printable,
 )
 from shijhon.dashboard.fields import Group, Invalid, counted, format_number, parse_number
@@ -960,29 +961,7 @@ class AddonPages(DashboardCore):
         if not hmac.compare_digest(result.id, request.path_params["result"]):
             # An older test's page: its audio went with the test that followed it.
             return PlainTextResponse("This test song was replaced.\n", 410, headers=HEADERS)
-        audio, total = result.audio, len(result.audio)
-        headers = {
-            **HEADERS,
-            "accept-ranges": "bytes",
-            "content-type": result.content_type or "application/octet-stream",
-        }
-        asked = request.headers.get("range", "")
-        if asked.startswith("bytes=") and "," not in asked:
-            first_text, _, last_text = asked[6:].partition("-")
-            try:
-                if first_text:
-                    first = int(first_text)
-                    last = min(int(last_text), total - 1) if last_text else total - 1
-                else:
-                    first, last = max(0, total - int(last_text)), total - 1
-            except ValueError:
-                first, last = 0, -1
-            if not 0 <= first <= last:
-                headers["content-range"] = f"bytes */{total}"
-                return Response(b"", 416, headers=headers)
-            headers["content-range"] = f"bytes {first}-{last}/{total}"
-            return Response(audio[first : last + 1], 206, headers=headers)
-        return Response(audio, 200, headers=headers)
+        return preview_audio(request, result.audio, result.content_type)
 
     async def _applying(self) -> Settings:
         """The settings as saved now: those the next start applies."""

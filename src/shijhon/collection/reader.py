@@ -32,7 +32,6 @@ PAGE_BYTES = 32 * 1024 * 1024
 COVER_BYTES = 5 * 1024 * 1024
 TOKEN_SECONDS = 3600.0
 MAX_OWNERS = 128
-MAX_STARRED = 20_000  # an account's favorite songs or albums read at most, of each
 log = logging.getLogger(__name__)
 
 
@@ -178,69 +177,11 @@ class CallerLibrary:
         """Whether the account's own native sign-in is at hand (not yet verified again)."""
         return bool(self._token(owner_id))
 
-    async def starred(self, owner_id: str) -> set[tuple[str, str]]:
-        """The songs and albums the account favorited - ("song" | "album", ID) -, read as
-        the account with its verified native sign-in, in pages of 500. More than
-        ``MAX_STARRED`` of either is refused: a partial set would take favorites away."""
+    async def sign_in(self, owner_id: str) -> tuple[str, str]:
+        """The account's user name and own native sign-in, verified again: its favorites are
+        read with them (``Reasons.native``)."""
         principal, token = await self._native(owner_id)
-        found: set[tuple[str, str]] = set()
-        for kind, path in (("song", "/api/song"), ("album", "/api/album")):
-            offset, expected = 0, None
-            seen: set[str] = set()
-            while True:
-                total = 0
-
-                def counted(reply: httpx.Response) -> None:
-                    nonlocal total
-                    value = reply.headers.get("x-total-count", "")
-                    if not value.isdecimal():
-                        raise ValueError
-                    total = int(value)
-
-                raw, _ = await self._read(
-                    path,
-                    params={
-                        "starred": "true",
-                        "_start": str(offset),
-                        "_end": str(offset + 500),
-                        "_sort": "id",
-                        "_order": "ASC",
-                    },
-                    headers={"x-nd-authorization": "Bearer " + token},
-                    maximum=PAGE_BYTES,
-                    response_check=counted,
-                )
-                if total > MAX_STARRED:
-                    raise CollectionError("Too many favorites to read them all.")
-                try:
-                    rows = json.loads(raw)
-                    if not isinstance(rows, list) or len(rows) > 500:
-                        raise ValueError
-                except ValueError:
-                    raise CollectionError("Navidrome did not list the favorites.") from None
-                if expected is not None and total != expected:
-                    raise CollectionError("The favorites changed while they were read. Try again.")
-                expected = total
-                if len(rows) != min(500, total - offset):
-                    raise CollectionError("Navidrome did not list all the favorites. Try again.")
-                for row in rows:
-                    if (
-                        not isinstance(row, dict)
-                        or row.get("starred") is not True
-                        or not isinstance(row.get("id"), str)
-                        or not 0 < len(row["id"]) <= 300
-                        or row["id"] in seen
-                    ):
-                        raise CollectionError("Navidrome returned invalid favorites. Try again.")
-                    seen.add(row["id"])
-                    found.add((kind, row["id"]))
-                offset += len(rows)
-                if offset == total:
-                    break
-        current, _ = await self._native(owner_id)
-        if current != principal:
-            raise CollectionError("Your library access changed.")
-        return found
+        return principal.username, token
 
     async def native_actor(self, owner_id: str, library_id: str) -> Actor:
         """Require an original native bearer before authorizing a media restoration."""

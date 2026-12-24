@@ -14,7 +14,9 @@ import sqlite3
 import time
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
+from functools import cache
 from importlib import resources
+from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import Any
 
@@ -30,14 +32,10 @@ log = logging.getLogger(__name__)
 _MIGRATION_NAME = re.compile(r"^(\d{4})_[a-z0-9_]+\.sql$")
 
 
-def _bundled_migrations() -> list[tuple[int, str, str]]:
-    folder = resources.files("shijhon.store") / "migrations"
-    found = []
-    for entry in folder.iterdir():
-        match = _MIGRATION_NAME.match(entry.name)
-        if match:
-            found.append((int(match.group(1)), entry.name, entry.read_text()))
-    return sorted(found)
+@cache
+def _bundled_migrations() -> tuple[tuple[int, str, str], ...]:
+    """The installed version's SQL, shared by schema checks and database opens."""
+    return tuple(load_migrations(resources.files("shijhon.store") / "migrations"))
 
 
 def latest_schema() -> int:
@@ -45,7 +43,7 @@ def latest_schema() -> int:
     return len(_bundled_migrations())
 
 
-def load_migrations(folder: Path) -> list[tuple[int, str, str]]:
+def load_migrations(folder: Traversable) -> list[tuple[int, str, str]]:
     found = []
     for path in folder.iterdir():
         match = _MIGRATION_NAME.match(path.name)
@@ -233,8 +231,8 @@ class Store:
             return await cursor.fetchone()
 
     async def fetchall(self, sql: str, params: Iterable[Any] = ()) -> list[aiosqlite.Row]:
-        async with self._lock, self.conn.execute(sql, tuple(params)) as cursor:
-            return list(await cursor.fetchall())
+        async with self._lock:
+            return list(await self.conn.execute_fetchall(sql, tuple(params)))
 
     async def execute(self, sql: str, params: Iterable[Any] = ()) -> int:
         """Run one statement in its own transaction; returns the last row id."""

@@ -25,7 +25,7 @@ OAuth login and refresh. The MCP interface handles this through its client.
 | --- | --- | --- |
 | `name` | `"Described playlist"` | Printable nonblank text, at most 100 characters; `""` chooses automatically in prompt mode |
 | `prompt` | `""` | Text, at most 2000 characters; retain user constraints (with `tracks`: saved as the playlist's brief) |
-| `count` | `30` | Integer 1..100; explicit tracks ignore it and use their number |
+| `count` | `30` or number of explicit tracks | Integer 1..100. A larger goal determines the minimum for publication |
 | `max_per_artist` | `2` | Integer 1..10 |
 | `use_history` | `false` | Boolean; explicit user opt-in and token history grant |
 | `use_library` | `false` | Boolean; explicit user opt-in and token library grant |
@@ -51,8 +51,8 @@ prompt is retained. `version` is a literal recording qualifier, such as `Live` o
 track becomes the library's recording, else the catalog's (a library placeholder on
 publication). When several releases match, the original is chosen: not a clean edit,
 no remaster or deluxe marker, the earliest year. The credit may differ in featured artists
-and in "and" for "&" ("A and B feat. C" matches "A & B"). The tracks that resolve are published in
-their order and the others are left out and reported in status; with `require_all`
+and in "and" for "&" ("A and B feat. C" matches "A & B"). Resolved tracks keep their
+order. A result below `minimum` waits for review as a `short` preview. With `require_all`
 nothing is published unless every track resolves. A request whose tracks all fail is
 not published. Prompt mode
 uses only saved server AI. A nonmanual cadence also requires a prompt, saved
@@ -262,11 +262,24 @@ authority the playlist was made with.
   mixes (history permission, a source of listening history). An agent-curated playlist takes only `pause` and
   `forget_edits`. `forget_edits` with `song_ids` forgets only those songs' edits, for
   example to let one removed song back.
+- `get_taste` and `get_suggestions` need history permission. Check `basis.confidence`
+  in the taste profile. Pass a chosen suggestion as `{"ref":"…"}` in MCP
+  `create_playlist` tracks within the same connection. Request new suggestions
+  if a ref expires before submission. A retry of an accepted request keeps its refs.
+- `get_playlist_feedback` takes `request_id`, `offset` and `limit` (1..100) with
+  status permission. Read ratings separately with `ratings` permission. Older
+  connections must reconnect before reading taste, suggestions or feedback.
+- `steer` requires `steer` permission. Send `changes` with `action`, `kind`,
+  `item_id` or `name` and an optional `note`. The optional `rating_steering` switch
+  counts toward the 50 choices per call and 200 per day. Use `dry_run` to preview
+  or pass an `idempotency_key` to apply the choices.
 - `create_discovery_mix` (`mix`: `name`, `count` 1..100, `unfamiliar_percent`,
+  `seed_artists`, `seed_songs`, `exclude_genres`,
   `max_per_artist`, `exclude_days`, `repeat_days`, `cadence`, `instructions` (server AI),
   `preview`, `enable_refreshes`; an `idempotency_key`) and `update_discovery_mix`
   (`request_id`, `mix`) need `create` and `history` permission and a working source of
-  listening history.
+  listening history. For a release mix use `new_from_artists: true`, release checks
+  enabled, up to 30 songs and no seeds or instructions.
 - `import_playlist` (`name`, `idempotency_key`, and either `lines`, up to 100,000
   characters, or `entries` of `artist`, `title`, `album`, `version`, `isrc`, `song_id`)
   needs `create` and `library` permission and uses the dashboard's import matching, which
@@ -283,11 +296,12 @@ authority the playlist was made with.
 `get_new_releases` (`limit` 1 to 100, default 30) needs `library` and `history`
 permission. It returns `enabled`; when the user has not turned following on, `releases`
 is empty and `setup_url` is the dashboard page where only they can. Otherwise `releases`
-lists, newest first, the followed artists' releases of the last `window_days` days that
+lists, best first, the followed artists' releases of the last `window_days` days that
 the library lacks: `album_id` (a catalog album ID), `title`, `artist`, `type` (`album`,
-`single`, `ep`, `compilation`), `release_date` and `tracks`. `total` and `has_more`
-describe the whole list, `artists_followed` counts the user's favorite and most played
-artists, and `last_checked` and `last_check` say when Shijhon's daily check last ran and
+`single`, `ep`, `compilation`), `release_date`, `tracks`, `score` (how much the artist
+means to the user, times their role and the release's freshness), `role` (`lead`,
+`first`, `co`, `featured` or `unclear`) and a one-line `reason`. `total` and `has_more`
+describe the whole list, `artists_followed` counts the artists the user follows, and `last_checked` and `last_check` say when Shijhon's daily check last ran and
 whether it finished. The tool reads saved results and never asks the catalog.
 
 ## Adding to the library (MCP)

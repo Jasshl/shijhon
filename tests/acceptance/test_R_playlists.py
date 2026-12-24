@@ -103,6 +103,8 @@ def world(
                             ],
                         }
                     }
+                elif method in ("track.getTopTags", "artist.getTopTags", "album.getTopTags"):
+                    body = {"toptags": {"tag": []}}
                 elif method == "track.getSimilar":
                     body = {
                         "similartracks": {
@@ -170,7 +172,7 @@ def wait_state(world: DeliveryWorld, ident: str, states: tuple[str, ...]) -> dic
 
 
 def create_mix(
-    world: DeliveryWorld, admin: Browser, *, review: bool = False, enable: bool = False
+    world: DeliveryWorld, admin: Browser, *, review: bool = False, refresh: str = "manual"
 ) -> tuple[str, dict[str, Any]]:
     response = admin.submit(
         "playlists",
@@ -181,9 +183,8 @@ def create_mix(
             "max_per_artist": "3",
             "exclude_days": "0",
             "repeat_days": "0",
-            "cadence": "weekly",
+            "refresh": refresh,
             "review_before_publishing": "true" if review else "",
-            "enable": "true" if enable else "",
         },
     )
     assert response.status_code == 303, response.text
@@ -197,14 +198,65 @@ def create_mix(
     return ident, run
 
 
+def exposures(world: DeliveryWorld, run: str) -> list[tuple[str, str, str, dict[str, Any]]]:
+    """What the exposure log holds of a publication: each song, in order, with the source
+    and the numbers it was chosen by."""
+    taste = world.services.taste
+    assert taste is not None
+
+    async def read() -> list[tuple[str, str, str, dict[str, Any]]]:
+        rows = await world.services.store.fetchall(
+            "SELECT owner_id, song_id, source, numbers FROM taste_exposures WHERE run=?"
+            " ORDER BY position",
+            [run],
+        )
+        return [(str(r[0]), str(r[1]), str(r[2]), json.loads(r[3])) for r in rows]
+
+    return list(world.server.call(read))
+
+
+def test_picker_and_links_supply_starting_music_only(world: DeliveryWorld, admin: Browser) -> None:
+    before = world.placeholder_rows()
+    link = {"artist": "Maple & Harbor", "song": "Summer | Dusk", "refresh": "daily"}
+    page = admin.get("discovery", params=link)
+    assert page.status_code == 200 and 'data-picker="/shijhon/discovery/picker"' in page.text
+    assert re.search(r'<details id="new-mix"[^>]+ open>', page.text)
+    new_mix = page.text.split('id="new-mix"', 1)[1].split("</form>", 1)[0]
+    assert 'Maple & Harbor|"Summer | Dusk"</textarea>' in html.unescape(new_mix)
+    assert '<option value="manual" selected>' in new_mix
+    picker = "discovery/picker"
+    query = {"q": SONGS[0].title}
+    headers = {"X-Shijhon-Page": admin.csrf()}
+    assert admin.get(picker, params=query).status_code == 403
+    found = admin.get(picker, params=query, headers=headers)
+    assert found.status_code == 200, found.text
+    song = next(row for row in found.json()["songs"] if row["song"] == SONGS[0].title)
+    assert song["preview"].startswith("/shijhon/songs/")
+    assert admin.get(song["preview"]).status_code == 200
+    assert found.headers["cache-control"] == "no-store"
+    denied = admin.get(picker, params=query, headers={**headers, "Sec-Fetch-Site": "cross-site"})
+    assert denied.status_code == 403
+    another = Browser(world.server.base_url)
+    try:
+        assert another.get(picker, params=query).status_code == 401
+        assert another.sign_in("helper", "invented-helper-password").status_code == 303
+        assert another.get(picker, params=query, headers=headers).status_code == 403
+        assert another.get(song["preview"]).status_code == 404
+    finally:
+        another.close()
+    assert world.placeholder_rows() == before
+
+
 def test_dashboard_preview_publish_and_owner_isolation(
     world: DeliveryWorld, admin: Browser
 ) -> None:
     before = world.placeholder_rows()
-    ident, run = create_mix(world, admin, review=True)
+    ident, run = create_mix(world, admin, review=True, refresh="weekly")
     assert world.placeholder_rows() == before
     page = admin.get(f"playlists/{ident}")
-    assert "whole releases as placeholders" in page.text
+    assert "Publishing adds nothing to Your library." in page.text
+    preview = forms(page.text)[f"/shijhon/playlists/{ident}/action"]
+    assert preview["refresh"] == "weekly"
     assert HISTORY_KEY not in page.text
     assert ADMIN_PASSWORD not in page.text
     assert len(run["data"]["selected"]) == 3
@@ -222,7 +274,12 @@ def test_dashboard_preview_publish_and_owner_isolation(
         helper.close()
     result = admin.post(
         f"playlists/{ident}/action",
-        {"csrf": admin.csrf(), "action": "publish", "run": run["id"], "enable": "true"},
+        {
+            "csrf": admin.csrf(),
+            "action": "publish",
+            "run": run["id"],
+            "refresh": preview["refresh"],
+        },
     )
     assert result.status_code == 303, result.text
     published = wait_state(world, run["id"], ("published", "failed", "uncertain"))
@@ -245,6 +302,45 @@ def test_dashboard_preview_publish_and_owner_isolation(
         await service.repo.store.execute("UPDATE playlist_mixes SET enabled=0 WHERE id=?", [ident])
 
     world.server.call(verify)
+    # The account's exposure log has each published song, written with the publication.
+    shown = exposures(world, run["id"])
+    assert [song for _, song, _, _ in shown] == published["data"]["native_ids"]
+    assert {source for _, _, source, _ in shown} == {"mix"}
+    assert len({owner for owner, _, _, _ in shown}) == 1  # the administrator's alone
+    assert all({"score", "unfamiliar", "source"} <= set(numbers) for _, _, _, numbers in shown)
+
+
+def test_discovery_card_opens_a_mix_saved_before_history_source_was_recorded(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    ident, run = create_mix(world, admin, review=True)
+    service = world.services.playlists
+    assert service and run["data"]["history_from"]
+    path = f"/shijhon/playlists/{ident}"
+    assert f'href="{path}"' in admin.get("discovery").text
+
+    def save_history(data: dict[str, Any]) -> None:
+        world.server.call(
+            lambda: service.repo.store.execute(
+                "UPDATE playlist_runs SET data=? WHERE id=?", [json.dumps(data), run["id"]]
+            )
+        )
+
+    data = run["data"]
+    data.pop("history_source")
+    data.pop("history_complete")
+    save_history(data)
+    page = admin.get(path)
+    assert page.status_code == 200
+    assert f"{data['history_count']} listens since" in page.text
+    assert "from your listening history." in page.text
+    assert "Only your most recently played albums" not in page.text
+    assert 'value="publish"' in page.text and data["selected"][0]["title"] in page.text
+
+    save_history({**data, "history_source": "navidrome", "history_complete": False})
+    page = admin.get(path)
+    assert page.status_code == 200
+    assert "from Navidrome. Only your most recently played albums were read in time." in page.text
 
 
 def test_default_creation_rules_and_manual_generation_publish_without_enabling_refreshes(
@@ -253,7 +349,9 @@ def test_default_creation_rules_and_manual_generation_publish_without_enabling_r
     page = admin.get("playlists")
     fields = forms(page.text)["/shijhon/playlists"]
     assert "review_before_publishing" not in fields
-    assert "enable" not in fields
+    assert fields["refresh"] == "manual"
+    assert 'name="enable"' not in page.text and 'name="cadence"' not in page.text
+    assert page.text.index('name="review_before_publishing"') < page.text.index("Advanced settings")
     assert "Create and publish" in page.text
     assert "does not download audio" in page.text
     assert '<details class="form-more"><summary>Advanced settings</summary>' in page.text
@@ -303,7 +401,7 @@ def test_refreshes_require_explicit_choice_and_manual_generation_preserves_it(
     ident, _ = create_mix(world, admin)
     service = world.services.playlists
     assert service
-    result = admin.submit(f"playlists/{ident}", {"cadence": cadence, "enable": "true"})
+    result = admin.submit(f"playlists/{ident}", {"refresh": cadence})
     assert result.status_code == 303, result.text
     run = world.server.call(lambda: service.repo.runs(ident))[0]
     assert wait_state(world, run["id"], ("published", "failed"))["state"] == "published"
@@ -313,6 +411,7 @@ def test_refreshes_require_explicit_choice_and_manual_generation_preserves_it(
         return await service.repo.mix(ident, owner.user_id)
 
     assert world.server.call(saved)["enabled"]
+    assert admin.form(f"playlists/{ident}")["refresh"] == cadence
     assert time.time() + interval - 30 < world.server.call(saved)["due"]
     result = admin.post(f"playlists/{ident}/action", {"csrf": admin.csrf(), "action": "generate"})
     assert result.status_code == 303, result.text
@@ -322,6 +421,7 @@ def test_refreshes_require_explicit_choice_and_manual_generation_preserves_it(
     result = admin.post(f"playlists/{ident}/action", {"csrf": admin.csrf(), "action": "pause"})
     assert result.status_code == 303
     assert not world.server.call(saved)["enabled"]
+    assert admin.form(f"playlists/{ident}")["refresh"] == "manual"
 
 
 def test_opt_in_review_applies_to_rule_edits_and_manual_generation(
@@ -377,7 +477,7 @@ def test_pre_upgrade_create_and_rule_forms_still_only_preview(
     fields = admin.form(path)
     fields.pop("publication_mode", None)
     fields.pop("review_before_publishing", None)
-    fields.pop("enable", None)
+    fields.pop("refresh", None)
     fields.update(
         name="Legacy preview request",
         count="3",
@@ -408,9 +508,15 @@ def test_pre_upgrade_create_and_rule_forms_still_only_preview(
 def test_stale_generate_preview_button_keeps_preview_intent_after_rule_change(
     world: DeliveryWorld, admin: Browser, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ident, _ = create_mix(world, admin, review=True)
+    ident, first = create_mix(world, admin, review=True)
     service = world.services.playlists
     assert service
+    # Generate is offered once the pending preview is out of the way.
+    discarded = admin.post(
+        f"playlists/{ident}/action",
+        {"csrf": admin.csrf(), "action": "discard", "run": first["id"]},
+    )
+    assert discarded.status_code == 303
     # Keep tab A's actual button value while tab B changes to direct publication.
     page = admin.get(f"playlists/{ident}")
     button = re.search(
@@ -441,10 +547,12 @@ def test_stale_generate_preview_button_keeps_preview_intent_after_rule_change(
     assert world.placeholder_rows() == before
 
 
-def test_manual_only_schedule_cannot_enable_refreshes(world: DeliveryWorld, admin: Browser) -> None:
-    result = admin.submit("playlists", {"cadence": "manual", "enable": "true"})
+def test_only_a_known_refresh_schedule_can_be_submitted(
+    world: DeliveryWorld, admin: Browser
+) -> None:
+    result = admin.submit("playlists", {"refresh": "hourly"})
     assert result.status_code == 200
-    assert "Choose every day or every week" in result.text
+    assert "Choose when to refresh the mix." in result.text
 
 
 def frozen_run(
@@ -1461,7 +1569,7 @@ def test_default_publication_retry_keeps_frozen_selection_and_pause(
             "max_per_artist": "3",
             "exclude_days": "0",
             "repeat_days": "0",
-            "enable": "true",
+            "refresh": "weekly",
         },
     )
     assert response.status_code == 303, response.text

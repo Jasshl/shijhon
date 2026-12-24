@@ -391,9 +391,9 @@ async def test_overlapping_imports_show_each_song_and_album_once(navidrome_facto
 
     # The linked songs count as Ben's own imports; Ana gets nothing from Ben's import.
     all_ids = [s["id"] for s in songs]
-    mine = await w.collection.visible_song_ids(ben, "1", all_ids, mode="original")
+    mine = await w.collection.visible_song_ids(ben, "1", all_ids)
     assert mine == set(all_ids)
-    assert await w.collection.visible_song_ids(ana, "1", all_ids, mode="original") == set()
+    assert await w.collection.visible_song_ids(ana, "1", all_ids) == set()
 
     # Removing Ben's import takes his files and his links out of his own imports only.
     await w.removals.review(ben, done["id"])
@@ -402,7 +402,7 @@ async def test_overlapping_imports_show_each_song_and_album_once(navidrome_facto
     await w.removals.approve(ben, done["id"], status["fingerprint"], "remove-ben")
     await advance(w.removals, ben, done["id"], "removed")
     await w.collection.refresh(ben, "1")
-    left = await w.collection.visible_song_ids(ben, "1", list(library.values()), mode="original")
+    left = await w.collection.visible_song_ids(ben, "1", list(library.values()))
     assert left == set()
     assert sorted(s["title"] for s in await album_songs(w, "ana")) == [
         f"Lantern {n}" for n in range(1, 5)
@@ -410,7 +410,7 @@ async def test_overlapping_imports_show_each_song_and_album_once(navidrome_facto
     await w.removals.restore(ben, done["id"])
     await advance(w.removals, ben, done["id"], "restored")
     await w.collection.refresh(ben, "1")
-    back = await w.collection.visible_song_ids(ben, "1", list(library.values()), mode="original")
+    back = await w.collection.visible_song_ids(ben, "1", list(library.values()))
     assert back == set(library.values())
     await w.caller.aclose()
     await w.imports.aclose()
@@ -526,9 +526,7 @@ async def test_catalog_songs_and_not_the_same_song(navidrome_factory, tmp_path):
     linked = next(i for i in done["items"] if i["outcome"] == "catalog_song")
     row = await w.store.fetchone("SELECT * FROM music_import_items WHERE id=?", [linked["id"]])
     assert (nd.music / "_imports" / ".incoming" / row["staging_name"]).exists()
-    assert await w.collection.visible_song_ids(ben, "1", [link["song_id"]], mode="original") == {
-        link["song_id"]
-    }
+    assert await w.collection.visible_song_ids(ben, "1", [link["song_id"]]) == {link["song_id"]}
     await w.caller.aclose()
     await w.imports.aclose()
     await w.store.close()
@@ -868,13 +866,12 @@ async def test_several_imports_linked_to_one_song_keep_its_credit(navidrome_fact
         jobs.append(await approve(w, "ben", await upload(w, "ben", files, source, fmt)))
 
     async def mine() -> set[str]:
-        return set(await w.collection.visible_song_ids(ben, "1", [lantern], mode="original"))
+        return set(await w.collection.visible_song_ids(ben, "1", [lantern]))
 
     assert await mine() == {lantern}
-    # The Original imported library lists it too, with the rest of its album (albums there
-    # are whole).
+    # Your library lists it too, with the rest of its album (albums there are whole).
     listed = await w.collection.browse(
-        ben, "1", Query(view="saved", scope="song", pool="personal"), profile_id="original"
+        ben, "1", Query(view="saved", scope="song", pool="personal"), profile_id="library"
     )
     assert sorted(r["title"] for r in listed["rows"]) == [f"Lantern {n}" for n in range(1, 5)]
 

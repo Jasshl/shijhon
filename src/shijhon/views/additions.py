@@ -117,6 +117,7 @@ from shijhon.matching.normalize import (
     artist_names,
     featured_names,
     fold,
+    recording_key,
     title_key,
 )
 from shijhon.navidrome.client import NavidromeError, NavidromeService
@@ -151,7 +152,7 @@ from shijhon.views.library_songs import LibrarySongs, Unknown
 from shijhon.views.library_songs import isrcs as _isrcs
 from shijhon.views.library_songs import same_recording as _same_recording
 from shijhon.views.library_songs import same_song as _same_song
-from shijhon.views.shown import ShownArtists
+from shijhon.views.shown import ShownArtists, discography_artist, known_names
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -687,14 +688,15 @@ class CatalogAdditions:
         )
         if folders and "artist" in additions:
             additions["artist"] = [artist_child(entry) for entry in additions["artist"]]
+        credited = known_names(self.shown, found.artists)
         if "album" in wanted:
             build = album_child if folders else album_entry
             additions["album"] = each(
-                shown_albums, lambda r: build(r, library=artists_index), "album"
+                shown_albums, lambda r: build(r, library=artists_index, names=credited), "album"
             )
         if "song" in wanted:
             additions["song"] = each(
-                shown_songs, lambda t: song_entry(t, library=artists_index), "song"
+                shown_songs, lambda t: song_entry(t, library=artists_index, names=credited), "song"
             )
         return {kind: entries for kind, entries in additions.items() if kind in wanted}
 
@@ -948,13 +950,17 @@ class CatalogAdditions:
         if not additions:
             return answer.reply(compress=compress)
         library = await self._library()
+        own = discography_artist(name, discography or ())
+        names = known_names(self.shown, [own] if own is not None else [])
         if folders:
             parent = str(artist.get("id") or "")
             added = each(
-                additions, lambda r: album_child(r, library=library, parent=parent), "album"
+                additions,
+                lambda r: album_child(r, library=library, parent=parent, names=names),
+                "album",
             )
         else:
-            added = each(additions, lambda r: album_entry(r, library=library), "album")
+            added = each(additions, lambda r: album_entry(r, library=library, names=names), "album")
         artist[field] = [*owned, *added]
         syncing = self.artist_sync is not None and self.artist_sync.bursting(client)
         if self.prefetch is not None and not syncing:  # a sync looks at no page
@@ -1349,7 +1355,11 @@ class CatalogAdditions:
             return navidrome_s()
         for track, song in chosen:
             if song is None:
-                added += each([track], lambda t: song_entry(t, library=library), "song")
+                added += each(
+                    [track],
+                    lambda t: song_entry(t, library=library, names=known_names(self.shown)),
+                    "song",
+                )
             elif song in entries:  # (else: a song Navidrome does not give this caller)
                 natives += 1
                 added.append(entries[song])
@@ -1641,31 +1651,35 @@ class CatalogAdditions:
                 for t in candidates
                 if t.album is None or str(t.album) not in hidden_albums or str(t.ref) in linked
             ]
+        if not candidates:
+            return []
         hidden = await self._hidden(shown, "song", linked)
         standing = [t for t in candidates if str(t.ref) in hidden]
         copies = [*owned, *(_copy_of(t) for t in standing)]
         isrcs = {i for s in copies for i in _isrcs(s)}
+        by_title = _songs_by_title(copies)
         kept: list[CatalogTrack] = []
+        seen: set[CatalogRef] = set()
         for track in candidates:
             if str(track.ref) in linked or (track.isrc and track.isrc in isrcs):
                 continue
-            if any(_same_song(track, song) for song in copies):
+            if _has_song(by_title, track):
                 continue
             if track.isrc:
                 isrcs.add(track.isrc)  # one version of a recording
-            if all(t.ref != track.ref for t in kept):
+            if track.ref not in seen:
+                seen.add(track.ref)
                 kept.append(track)
         merged = merge_twins(kept, self.twins)  # clean/explicit twins
         if not standing:
             return merged
         owned_isrcs = {i for s in owned for i in _isrcs(s)}
+        owned_by_title = _songs_by_title(owned)
         stand_ins: list[CatalogTrack] = []
         stood: set[str] = set()  # the library songs stood for
         recordings = set(owned_isrcs)
         for track in standing:
-            if (track.isrc and track.isrc in owned_isrcs) or any(
-                _same_song(track, song) for song in owned
-            ):
+            if (track.isrc and track.isrc in owned_isrcs) or _has_song(owned_by_title, track):
                 continue  # the answer shows another copy of it
             copies_of = set(linked[str(track.ref)])
             if copies_of & stood or (track.isrc and track.isrc in recordings):
@@ -1780,8 +1794,6 @@ class CatalogAdditions:
         found: list[Any] = []
         for start in range(0, len(values), 500):
             chunk = values[start : start + 500]
-            if not chunk:
-                continue
             marks = ",".join("?" * len(chunk))
             found += await self.store.fetchall(f"{query} WHERE {column} IN ({marks})", chunk)
         return found
@@ -1936,6 +1948,21 @@ def _artist_directory(directory: Mapping[str, Any]) -> bool:
 def nobody(name: str) -> bool:
     """A name that stands for no one artist ("Various Artists"), or none at all."""
     return not fold(name) or fold(name) in _NOBODY
+
+
+def _songs_by_title(songs: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Narrow comparisons to possible matches, keeping every version of each title."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for song in songs:
+        if isinstance(song.get("duration"), int) and (key := recording_key(song.get("title"))):
+            grouped.setdefault(key, []).append(song)
+    return grouped
+
+
+def _has_song(grouped: dict[str, list[dict[str, Any]]], track: CatalogTrack) -> bool:
+    if not grouped:
+        return False
+    return any(_same_song(track, song) for song in grouped.get(recording_key(track.title), ()))
 
 
 def _copy_of(track: CatalogTrack) -> dict[str, Any]:

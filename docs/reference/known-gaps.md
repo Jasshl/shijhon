@@ -301,9 +301,11 @@
 - New releases are added to the lists of newest albums (`getAlbumList2` and the
   folder-based `getAlbumList` with `type=newest`). An app that syncs the whole library through that list keeps the new
   releases as albums until its next sync after they left.
-- New releases: "most played" counts all plays of the albums an account played in the
-  last 90 days, since Navidrome keeps a play count and the last play of an album, not
-  each play, and it reads the 500 albums played most recently. JSONP and `HEAD` requests
+- New releases and taste: plays from before Shijhon's play log began come from
+  Navidrome's play count of the 500 albums played most recently, dated at the album's
+  last play, since Navidrome keeps a count and the last play of an album, not each play.
+  Song ratings are read once a week, so a rating set in an app that bypasses Shijhon
+  counts from the next read. JSONP and `HEAD` requests
   get Navidrome's own list, as searches get no additions there. An account whose saved dashboard sign-in Navidrome no longer accepts
   is not checked until it signs in again, and its saved list stays meanwhile.
 - Track lists read again by the background check: only added tracks and corrected lengths

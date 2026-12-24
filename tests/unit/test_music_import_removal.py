@@ -793,7 +793,7 @@ async def test_additional_queue_share_and_album_use_invalidate_the_review(harnes
         conn.execute(
             "INSERT INTO playqueue VALUES ('q1','u1',?,?)", [item["song_id"], item["song_id"]]
         )
-        conn.execute("INSERT INTO share VALUES ('s1','u1','',?)", [item["song_id"]])
+        conn.execute("INSERT INTO share VALUES ('s1','u1','',?,NULL)", [item["song_id"]])
     service.usage = UsageSource(path, export=False)
     native = {**item, "native_id": item["song_id"]}
     _, before = await service._native_uses([native], False, "")
@@ -804,6 +804,6 @@ async def test_additional_queue_share_and_album_use_invalidate_the_review(harnes
     _, queued = await service._native_uses([native], False, "")
     assert queued != before
     with sqlite3.connect(path) as conn:
-        conn.execute("INSERT INTO share VALUES ('s2','u2','',?)", [item["song_id"]])
+        conn.execute("INSERT INTO share VALUES ('s2','u2','',?,NULL)", [item["song_id"]])
     _, shared = await service._native_uses([native], False, "")
     assert shared != queued

@@ -71,7 +71,7 @@ from shijhon.catalog.model import (
     release_data,
     release_from_data,
 )
-from shijhon.collection.retention import KEPT_RELEASE, KEPT_SONG
+from shijhon.collection.retention import CLEANUP_KEPT_RELEASE, KEPT_RELEASE, KEPT_SONG
 from shijhon.locks import KeyedLocks, Pause
 from shijhon.navidrome.client import NavidromeError, NavidromeService
 from shijhon.navidrome.scans import ScanCoordinator
@@ -120,6 +120,17 @@ class ReplaceError(RuntimeError):
 UsageCheck = Callable[[list[Any], bool], Awaitable[list[str]]]
 # More statements in the transaction that takes a release out or adds it back.
 Statements = Callable[[aiosqlite.Connection], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class Repair:
+    """Only these missing original links may become new catalog tracks."""
+
+    missing: dict[CatalogRef, str]
+    present: set[str]
+    finish: Statements
+
+
 RETRY_RESTORE = 600.0  # seconds before a failed restore of a removed release is tried again
 MISSING_SECONDS = 60.0  # how long an old ID found missing in Navidrome is believed so
 # How long a compensation that a cancellation started (a shutdown, a client that left) waits
@@ -703,6 +714,16 @@ class PlaceholderEngine:
         finally:
             self._give_up(ref)
 
+    async def repair_held(
+        self, release: CatalogRelease, album_id: str, repair: Repair
+    ) -> tuple[MaterializeResult, list[_Planned], list[str]]:
+        """Under the release lock, extend a surviving fill without unlinking anything first."""
+        self._approve(release)
+        await self._writable()
+        await self._addable(completing=True)
+        await self._settle_left(str(release.ref))
+        return await self._materialize(release, album_id, {}, repair.missing, None, repair=repair)
+
     async def _fits_owned(
         self,
         release: CatalogRelease,
@@ -827,9 +848,12 @@ class PlaceholderEngine:
         only: Iterable[CatalogRef] | None,
         cover: bytes | None,
         share_positions: bool = False,
+        *,
+        repair: Repair | None = None,
     ) -> tuple[MaterializeResult, list[_Planned], list[str]]:
         existing = await self.store.fetchone(
-            "SELECT folder, album_id, owned_album_id, album_tags FROM releases WHERE ref = ?",
+            "SELECT folder, album_id, owned_album_id, album_tags, removing_at"
+            " FROM releases WHERE ref = ?",
             [str(release.ref)],
         )
         if existing is not None and existing["owned_album_id"]:
@@ -842,11 +866,27 @@ class PlaceholderEngine:
             )
         }
         wanted = set(only) if only is not None else None
+        if repair:
+            if (
+                not existing
+                or existing["removing_at"] is not None
+                or not owned_album_id
+                or existing["owned_album_id"] != owned_album_id
+                or existing["album_id"] != owned_album_id
+                or not repair.present
+                or not repair.missing
+                or any(known.get(k) != v for k, v in repair.missing.items())
+            ):
+                raise MaterializeError("the album changed before repair")
+            for missing_ref in repair.missing:
+                del known[missing_ref]
         to_create = [
             t
             for t in release.tracks
             if t.ref not in links and t.ref not in known and (wanted is None or t.ref in wanted)
         ]
+        if repair and {t.ref for t in to_create} != set(repair.missing):
+            raise MaterializeError("the catalog no longer lists all the missing tracks")
         try:
             folder = (
                 existing["folder"]
@@ -868,7 +908,7 @@ class PlaceholderEngine:
             return result, [], []
 
         owned = await self.owned_album(owned_album_id) if owned_album_id else None
-        if owned_album_id and (owned is None or not owned.songs):
+        if owned_album_id and (owned is None or not owned.songs) and not repair:
             raise MaterializeError("the owned album has no owned songs")
         if owned is not None:
             await self._fits_owned(release, owned, {**known, **links}, to_create, share_positions)
@@ -909,6 +949,8 @@ class PlaceholderEngine:
             for item in planned:
                 self.tag_hook(item.comments)
         before = await self._album_state(owned_album_id or result.album_id or None)
+        if repair and set(before) != repair.present:
+            raise MaterializeError("the album changed before repair")
         write_cover = cover is not None and owned is None and not existing
         ref = str(release.ref)
         # A release new to the library, added for an account under a daily cap: its place
@@ -940,7 +982,12 @@ class PlaceholderEngine:
                 if not s.get("missing")
             }
             result.created = {item.track.ref: songs[item.relative] for item in planned}
-            await self._record(release, result, planned, owned_album_id, existing is None, hold)
+            if repair:
+                await self._writable()
+                await self._addable(completing=True)
+            await self._record(
+                release, result, planned, owned_album_id, existing is None, hold, repair
+            )
             recorded = True
             self._ended(pending)
             await self._at("recorded")
@@ -1298,6 +1345,7 @@ class PlaceholderEngine:
         owned_album_id: str | None,
         new_release: bool,
         hold: Hold | None = None,
+        repair: Repair | None = None,
     ) -> None:
         now = self.clock()
         async with self.store.transaction() as conn:
@@ -1332,11 +1380,21 @@ class PlaceholderEngine:
             for item in planned:
                 song_id = result.created[item.track.ref]
                 track = item.track
-                await conn.execute(
-                    "INSERT OR REPLACE INTO track_links (track_ref, song_id, release_ref, owned)"
-                    " VALUES (?, ?, ?, 0)",
-                    [str(track.ref), song_id, str(release.ref)],
-                )
+                if repair:
+                    updated = await conn.execute(
+                        "UPDATE track_links SET song_id=?, owned=0 WHERE track_ref=?"
+                        " AND release_ref=? AND song_id=? AND owned=1",
+                        [song_id, str(track.ref), str(release.ref), repair.missing[track.ref]],
+                    )
+                    if updated.rowcount != 1:
+                        raise MaterializeError("the original song link changed during repair")
+                else:
+                    await conn.execute(
+                        "INSERT OR REPLACE INTO track_links"
+                        " (track_ref, song_id, release_ref, owned)"
+                        " VALUES (?, ?, ?, 0)",
+                        [str(track.ref), song_id, str(release.ref)],
+                    )
                 await conn.execute(
                     "INSERT INTO placeholders (song_id, path, placeholder_path, track_ref,"
                     " release_ref, isrc, title, artist, album, duration_ms, disc, track, tags,"
@@ -1359,6 +1417,9 @@ class PlaceholderEngine:
                     ],
                 )
 
+            if repair:
+                await repair.finish(conn)
+
     # --- taking releases out again, and adding them back ----------------------------
 
     async def remove_release(
@@ -1368,10 +1429,13 @@ class PlaceholderEngine:
         check: UsageCheck | None = None,
         also: Statements | None = None,
         record: bool = True,
+        lately: float | None = None,
     ) -> Removal:
         """Take a release's placeholders out of the library, leaving owned songs as they are.
         Nothing Shijhon has a use recorded of is taken out (delivered audio, a stream or
-        download, a use a check saw: ``seen_uses``), and nothing ``check`` finds in use -
+        download, a use a check saw: ``seen_uses``) - with ``lately`` (the cleanup's
+        reading: only what lasts counts), only delivered audio in place and a stream or
+        download since then keep it -, and nothing ``check`` finds in use -
         asked under the release's and its songs' locks, and again once the files are gone
         (a use meanwhile puts them back). The release is marked first, then its files go
         (its cover waits in the staging folder) and a targeted scan confirms it; any failure
@@ -1406,8 +1470,13 @@ class PlaceholderEngine:
                     return Removal()
                 # Shijhon's own records of a use keep it, whoever asks: delivered
                 # audio, a stream or download it served, a use a check saw in Navidrome's
-                # records - also one that ended since.
-                if why := used_here(rows) + used_before(await self.seen_uses(ref)):
+                # records - also one that ended since (``lately``: only what lasts).
+                why = (
+                    used_lately(rows, lately)
+                    if lately is not None
+                    else used_here(rows) + used_before(await self.seen_uses(ref))
+                )
+                if why:
                     return Removal(kept=why)
                 if check is not None and (why := await check(rows, False)):
                     return Removal(kept=why)
@@ -1431,7 +1500,7 @@ class PlaceholderEngine:
                         "SELECT * FROM track_links WHERE release_ref = ?", [ref]
                     )
                     async with self.store.transaction() as conn:
-                        if why := await _used_meanwhile(conn, ref):
+                        if why := await _used_meanwhile(conn, ref, lately, automatic=record):
                             raise _InUse(why)
                         if record:
                             await self._keep_record(conn, release, links, rows)
@@ -3435,6 +3504,17 @@ def used_here(rows: list[Any]) -> list[str]:
     return reasons
 
 
+def used_lately(rows: list[Any], since: float) -> list[str]:
+    """Uses Shijhon saw itself that last (the cleanup's reading): delivered audio in place,
+    a stream or download it served since ``since``."""
+    reasons = []
+    if any(r["state"] != "placeholder" for r in rows):
+        reasons.append("delivered audio in place")
+    if any((r["delivered_at"] or 0) >= since or (r["last_used_at"] or 0) >= since for r in rows):
+        reasons.append("streamed or downloaded lately")
+    return reasons
+
+
 async def known_uses_in(conn: aiosqlite.Connection, refs: Iterable[str]) -> dict[str, list[str]]:
     """``Engine.known_uses`` in a read the caller holds (the Library page's one read of its
     lists): the uses Shijhon knows of, by release; those with none are left out."""
@@ -3445,13 +3525,23 @@ async def known_uses_in(conn: aiosqlite.Connection, refs: Iterable[str]) -> dict
     return found
 
 
-async def _used_meanwhile(conn: aiosqlite.Connection, ref: str) -> list[str]:
+async def _used_meanwhile(
+    conn: aiosqlite.Connection, ref: str, lately: float | None = None, *, automatic: bool = False
+) -> list[str]:
     """A use Shijhon recorded since the last check (in the removal's transaction): a
-    stream or download it served, a use a check saw in Navidrome's records."""
-    for sql, why in KEPT_RELEASE:
+    stream or download it served, a use a check saw in Navidrome's records (``lately``:
+    delivered audio, a stream or download since then)."""
+    for sql, why in CLEANUP_KEPT_RELEASE if automatic else KEPT_RELEASE:
         async with conn.execute(sql, [ref]) as cursor:
             if await cursor.fetchone() is not None:
                 return [why]
+    if lately is not None:
+        async with conn.execute(
+            "SELECT 1 FROM placeholders WHERE release_ref = ? AND (state != 'placeholder'"
+            " OR coalesce(last_used_at, 0) >= ? OR coalesce(delivered_at, 0) >= ?) LIMIT 1",
+            [ref, lately, lately],
+        ) as cursor:
+            return ["streamed or downloaded lately"] if await cursor.fetchone() else []
     async with conn.execute(
         "SELECT 1 FROM placeholders WHERE release_ref = ?"
         " AND (last_used_at IS NOT NULL OR state != 'placeholder') LIMIT 1",

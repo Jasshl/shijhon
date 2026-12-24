@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% set title = "Failed songs" %}
+{% block main %}
+{% set path = prefix ~ '/downloads/' ~ ident ~ '/failed?start=' ~ start %}
+<div class="page-head">
+  <div class="page-title">
+    <p class="page-back"><a href="{{ prefix }}/downloads{% if start %}?offset={{ start }}{% endif %}#batch-{{ ident }}">← Downloads</a></p>
+    <h1>Failed songs in {{ playlist }}</h1>
+    <p class="page-summary">Each song appears once at its first position in the playlist.</p>
+  </div>
+  {% if retry %}
+  <form method="post" action="{{ prefix }}/downloads/{{ ident }}/action">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="btn-primary" name="action" value="retry">Retry all failed songs</button>
+  </form>
+  {% endif %}
+</div>
+<ul class="rows">
+{% for item in failures %}
+  <li class="row">
+    <div>#{{ item.position + 1 }} <strong>{{ item.title }}</strong>{% if item.artist %} · {{ item.artist }}{% endif %}{% if item.entries > 1 %} · {{ item.entries }} times in playlist{% endif %}</div>
+    <p class="field-help">{{ item.error or 'Audio unavailable.' }}</p>
+  </li>
+{% else %}
+  <li>No more failed songs.</li>
+{% endfor %}
+</ul>
+<nav class="form-actions" aria-label="More failed songs">
+  {% if previous is not none %}<a class="btn" href="{{ path }}&amp;offset={{ previous }}">Previous</a>{% endif %}
+  {% if following is not none %}<a class="btn" href="{{ path }}&amp;offset={{ following }}">Next</a>{% endif %}
+</nav>
+{% endblock %}

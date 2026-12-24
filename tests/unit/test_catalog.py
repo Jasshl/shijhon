@@ -540,6 +540,17 @@ def test_the_artists_shown_by_name() -> None:
 # --- the adapter contract kit (shijhon.catalog.contract) ---------------------------------
 
 
+async def test_the_contract_checks_optional_recommendation_lists() -> None:
+    from shijhon.catalog import contract
+
+    class Repeats(DemoCatalog):
+        async def similar_artists(self, ident: str, limit: int) -> tuple[CatalogArtist, ...]:
+            return (await self.artist(ident),)
+
+    with pytest.raises(contract.ContractError, match="similar_artists: repeated item or seed"):
+        await contract.check_catalog(Repeats(), contract.Sample(search="brokenmeadow"))
+
+
 async def test_the_demo_and_the_sample_adapter_keep_the_contract() -> None:
     """The checks any adapter can run: the tests' own catalogs pass them."""
     from shijhon.catalog import contract

@@ -100,7 +100,7 @@ def song_ids(answer: httpx.Response, fmt: str, container: str) -> list[str]:
 @pytest.mark.parametrize("subset", [False, True])
 def test_random_genre_patterns_match_native_before_selection(protocol_world, subset):
     fixture = protocol_world
-    fixture.activate(fixture.profile if subset else "all")
+    fixture.activate(fixture.profile if subset else "library")
     selected = fixture.chosen if subset else {song["id"] for song in fixture.songs}
     for fmt in ("json", "xml"):
         for genre in ("Fict%", "Fabl_", "%", "Absent%"):
@@ -210,7 +210,7 @@ def test_head_reads_describe_selected_lists_and_complete_album_gets(
         )
 
     first = next(s for s in w.songs if s["album"] == "First Fiction")
-    for profile in (w.profile, "all"):
+    for profile in (w.profile, "library"):
         w.activate(profile)
         for fmt in ("json", "xml", "jsonp"):
             for method, params in (

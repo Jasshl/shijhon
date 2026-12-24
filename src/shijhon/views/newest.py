@@ -2,14 +2,16 @@
 
 ``getAlbumList2`` and the folder-based ``getAlbumList`` with ``type=newest`` (JSON and
 XML; the same list, each in its form), for an account that turned new
-releases on (``new_releases.py``): the releases saved for it come first, the newest
-release first, as catalog albums exactly like those a search adds (``views/entries.py``:
-the same IDs and fields, so opening, playing, favoriting or adding one behaves as there).
-Navidrome's own list follows unchanged, in its order.
+releases on (``new_releases.py``): its strongest new releases come first - at most 20 with a
+score of at least 1.5, or the best five when fewer qualify. The list excludes releases
+the library shows and includes at most two per artist. These releases appear as catalog albums
+exactly like those a search adds
+(``views/entries.py``: the same IDs and fields, so opening, playing, favoriting or adding
+one behaves as there). Navidrome's own list follows unchanged, in its order.
 
 The answer is made from what the daily check saved: a request asks nothing of the
-catalog, and Navidrome once, as it would be asked anyway. Paging counts the saved
-releases first: with ``n`` of them, ``offset`` and ``size`` address the list of those
+catalog, and Navidrome once, as it would be asked anyway. Paging counts the releases shown
+first: with ``n`` of them, ``offset`` and ``size`` address the list of those
 ``n`` followed by Navidrome's, so pages neither repeat nor skip an album, and
 ``X-Total-Count`` is the library's count plus ``n``.
 
@@ -30,10 +32,9 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from shijhon.access import AccessService
-from shijhon.catalog.model import CatalogRelease
+from shijhon.catalog.model import CatalogArtist, CatalogRelease
 from shijhon.collection.visibility import changed
-from shijhon.matching.normalize import fold
-from shijhon.new_releases import NewReleases, released
+from shijhon.new_releases import NewReleases
 from shijhon.proxy.app import Handler, HandlerResult, RequestContext
 from shijhon.proxy.auth import CheckFailed
 from shijhon.proxy.params import RestCall
@@ -41,6 +42,7 @@ from shijhon.proxy.upstream import Upstream
 from shijhon.views.additions import CatalogAdditions, _count
 from shijhon.views.answers import Shown, accepts_gzip, library_answer
 from shijhon.views.entries import album_child, album_entry, each
+from shijhon.views.shown import known_names
 
 log = logging.getLogger(__name__)
 # The newest lists (method -> its answer's element): the ID3 one and its folder twin.
@@ -99,12 +101,16 @@ class NewestReleases:
         principal = await self.access.grants(caller.username)
         if principal.user_id != owner or not principal.can_access(self.access.navidrome.library_id):
             return None  # another account by that name now, or one without the library
-        shown = await releases.listed(owner, caller.username)
+        shown = await releases.newest(owner, caller.username)
         if not shown:
             return None
         library = await self.additions.library_ids()
+        listed_for = [
+            CatalogArtist(ref, name) for ref, name in (await releases.names(owner)).items()
+        ]
+        names = known_names(self.additions.shown, listed_for)
         build = album_child if call.name == "getAlbumList" else album_entry
-        entries = each(shown, lambda r: build(r, library=library), "album")
+        entries = each(shown, lambda r: build(r, library=library, names=names), "album")
         mine = entries[offset : offset + size]
         room = size - len(mine)
         # Navidrome's part of the page (one album at least: its envelope and its count).
@@ -135,9 +141,9 @@ class NewestReleases:
     async def missing(
         self, saved: tuple[CatalogRelease, ...], username: str
     ) -> list[CatalogRelease]:
-        """Of an account's saved releases, those the library does not show it, the newest
-        first: one in the library stays only while the account's selection hides its
-        album (``NewReleases.missing``)."""
+        """Of an account's saved releases, those the library does not show it, in their
+        order (best first): one in the library stays only while the account's selection
+        hides its album (``NewReleases.missing``)."""
         selection: Shown | None = None
         if self.selection is not None:
             try:
@@ -145,13 +151,8 @@ class NewestReleases:
             except Exception as exc:  # not told: releases in the library stay out
                 log.info("new releases: the selection not told (%s)", type(exc).__name__)
         kept = await self.additions.not_in_library(saved, [], selection)
-        return sorted(
-            kept,
-            key=lambda r: (
-                -(d.toordinal() if (d := released(r.release_date)) else 0),
-                fold(r.title),
-            ),
-        )
+        place = {r.ref: n for n, r in enumerate(saved)}
+        return sorted(kept, key=lambda r: place.get(r.ref, len(place)))
 
 
 def _plus(value: bytes, more: int) -> bytes:

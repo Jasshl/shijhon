@@ -225,8 +225,7 @@ class FakeAddon:
         self.cdn.start()
 
     def stop(self) -> None:
-        self.main.stop()
-        self.cdn.stop()
+        RunningServer.stop_all((self.main, self.cdn))
 
     @property
     def base_url(self) -> str:

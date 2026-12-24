@@ -40,7 +40,6 @@ from shijhon.placeholders import durable
 log = logging.getLogger(__name__)
 
 SNAPSHOTS = "snapshots"
-BACKUPS = "backups"
 # Free space a copy leaves, beyond its own size: the running service, the migration that
 # follows a snapshot and SQLite's journal need room too.
 MARGIN = 64 * 2**20

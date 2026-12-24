@@ -405,11 +405,14 @@ def test_a_damaged_database_is_not_copied_and_the_record_says_so(
     database = old_database(tmp_path / "shijhon.sqlite3")
     conn = sqlite3.connect(database)
     page_size = conn.execute("PRAGMA page_size").fetchone()[0]
-    pages = conn.execute("PRAGMA page_count").fetchone()[0]
+    # An index no upgrade reads (the header, and with it the schema, stays).
+    [root] = conn.execute(
+        "SELECT rootpage FROM sqlite_master WHERE name='playlist_edits_latest'"
+    ).fetchone()
     conn.close()
-    with database.open("r+b") as out:  # (the header, and with it the schema, stays)
-        out.seek(page_size * (pages // 2))
-        out.write(b"\xff" * page_size * 3)
+    with database.open("r+b") as out:
+        out.seek(page_size * (root - 1))
+        out.write(b"\xff" * page_size)
     found = _went_on(database, caplog, "damaged")
     assert "damaged" in caplog.text and found.damaged
     assert "may be damaged" in found.why() and "restore an earlier backup" in found.advice()

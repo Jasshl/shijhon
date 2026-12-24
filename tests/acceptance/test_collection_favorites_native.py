@@ -60,7 +60,7 @@ def test_the_collection_page_reads_the_account_s_favorites(
         assert browser.get("collection").status_code == 200
     finally:
         browser.close()
-    assert visible(w, ADMIN_USER, album) == set(album)  # the whole album, in All
+    assert visible(w, ADMIN_USER, album) == {album[1]}  # that song, in Your library
 
 
 def test_the_native_website_reads_the_account_s_favorites(
@@ -68,7 +68,9 @@ def test_the_native_website_reads_the_account_s_favorites(
 ) -> None:
     w, songs = world
     album = songs[SITE.title]
-    w.nd.client(WEB, PASSWORD).ok("star", {"id": album[0]})  # at Navidrome, past Shijhon
+    direct = w.nd.client(WEB, PASSWORD)
+    album_id = direct.ok("getSong", {"id": album[0]})["song"]["albumId"]
+    direct.ok("star", {"albumId": album_id})  # at Navidrome, past Shijhon
     assert visible(w, WEB, album) == set()
     token = w.nd.login(WEB, PASSWORD)["token"]
     deadline = time.monotonic() + 15

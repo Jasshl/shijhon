@@ -51,8 +51,12 @@ def native_token(claims: dict[str, Any] | str, header: str = '{"alg":"HS256"}') 
         (native_token({"uid": "someone-else", "sub": "owner", "ep": 3}), None),
         (native_token({"uid": "", "ep": 3}), None),
         # Unreadable in any way: no epoch (and no error), however deeply nested.
-        (native_token("[" * 100_000 + "]" * 100_000), None),
-        (native_token('{"uid": "owner-id", "ep": ' + "[" * 50_000 + "]" * 50_000 + "}"), None),
+        pytest.param(native_token("[" * 100_000 + "]" * 100_000), None, id="nested-array"),
+        pytest.param(
+            native_token('{"uid": "owner-id", "ep": ' + "[" * 50_000 + "]" * 50_000 + "}"),
+            None,
+            id="nested-epoch",
+        ),
         (native_token({"uid": "owner-id", "ep": True}), None),
         (native_token({"uid": "owner-id", "ep": -1}), None),
         (native_token({"uid": "owner-id", "ep": 1.5}), None),
@@ -64,7 +68,7 @@ def native_token(claims: dict[str, Any] | str, header: str = '{"alg":"HS256"}') 
         ("a.%%%.c", None),
         ("", None),
         (None, None),
-        ("x" * 20_000, None),
+        pytest.param("x" * 20_000, None, id="oversized"),
     ],
 )
 def test_token_epoch_is_read_from_navidromes_sign_in_token(token: Any, expected: Any) -> None:

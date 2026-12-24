@@ -1,32 +1,54 @@
 # ruff: noqa: S608 -- SQL identifiers are constants or validated; values are bound.
 """The library policy, shared by both native and REST queries.
 
-Each account has three built-in libraries; albums in them are whole:
+Each account has one built-in library, **Your library**: what the account keeps.
 
-- **Original imported library**: the account's own taste - its imports, the albums of the
-  playlists it imported through Shijhon and its favorites (``original_albums``).
-- **Shijhon library**: what Shijhon added from the catalog because of the account - the
-  catalog albums its apps played, favorited, rated, put into a playlist, downloaded,
-  shared or bookmarked, the audio it prepared and the playlists Shijhon published for it
-  (``shijhon_albums``).
-- **All**, the default in apps: the two together.
+- **Imported music files**, and the songs its imports were linked to: their whole albums
+  (every original while the library's originals are shared, ``legacy_shared``).
+- **Favorites**: a favorited song joins as that song; a favorited album joins whole. A
+  favorited artist adds nothing (the artists list shows it, below).
+- **Explicit adds** (``collection_reasons`` 'add': the dashboard's Search catalog and New
+  releases, an agent's ``add_to_library``): their whole albums.
+- **Hand choices** on the Collection page win, per song; a song added by hand brings its
+  whole album.
 
-Each also keeps the account's own hand choices on the Collection page, and a hand choice
-wins in its library. Custom libraries hold hand choices only. Another account's activity
-never changes an account's libraries."""
+Plays, ratings, playlists (also imported ones), Shijhon's publications, preparations,
+downloads, shares, bookmarks and queues add nothing. Taking a reason back (an unstar)
+takes out what it brought, unless another reason or a hand choice holds it.
+
+The lists of an app read the library at three levels (``levels``): songs (bit 1: song
+lists, shuffle, genres, searches' songs), albums (bit 2) and artists (bit 4). With the
+account's albums list ``whole`` (the default), an album is listed only when it is held as
+an album - own files, a favorited album, an explicit add, a hand-added album - and the
+artists list holds the artists of those albums and the artists the account favorited
+(``favorite_artists``: by each artist's own ID, as the lists' artist edges have it).
+With ``any``, every album and artist with a song in the library is listed.
+
+Custom libraries hold hand choices only, at every level. Another account's actions never
+change an account's library."""
 
 from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Mapping
 
-from shijhon.collection.contracts import MODES, CollectionError, Mode, Predicate
+from shijhon.collection.contracts import CollectionError, Predicate
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
 _EXPRESSION = re.compile(r"(?:[A-Za-z_][A-Za-z_0-9]*\.)?[A-Za-z_][A-Za-z_0-9]*\Z")
+_PLACE = re.compile(r"@(owner|library|profile|selected)\b")
 # Credit of an import whose song the library already had (``music_imports/overlap.py``):
 # the importer's own import, also when that song is a catalog song Shijhon added.
 LINK_GLOB = "link:*"
+# The selection of Your library, as ``collection_preferences.active_profile_id`` says it.
+LIBRARY = "library"
+LIBRARY_NAME = "Your library"
+# Levels of a song in a selection (``levels``): which lists show it.
+SONGS, ALBUMS, ARTISTS = 1, 2, 4
+EVERY_LEVEL = SONGS | ALBUMS | ARTISTS
+# The level each kind of the list cache's edges reads (``query_index``).
+EDGE_LEVEL = "CASE e.kind WHEN 'album' THEN 2 WHEN 'artist' THEN 4 ELSE 1 END"
 
 
 def own_sql(track: str, credit: str) -> str:
@@ -41,24 +63,9 @@ def own_sql(track: str, credit: str) -> str:
     )
 
 
-# The membership profile that holds each built-in library's hand choices: All's is the
-# account's original default profile.
-_BUILTIN_PREFIX = {"all": "default-", "original": "original-", "shijhon": "shijhon-"}
-
-
-def default_profile_id(owner_id: str) -> str:
-    """All's membership profile."""
-    return builtin_profile_id(owner_id, "all")
-
-
-def builtin_profile_id(owner_id: str, selection: str) -> str:
-    """The membership profile of a built-in library (``all``, ``original``, ``shijhon``)."""
-    return _BUILTIN_PREFIX[selection] + hashlib.sha256(owner_id.encode()).hexdigest()[:32]
-
-
-def builtin_selection(owner_id: str, profile_id: str) -> str:
-    """The built-in library whose membership profile ``profile_id`` is ('' if none)."""
-    return next((s for s in _BUILTIN_PREFIX if builtin_profile_id(owner_id, s) == profile_id), "")
+def library_profile_id(owner_id: str) -> str:
+    """The membership profile of the account's Your library: its hand choices."""
+    return "library-" + hashlib.sha256(owner_id.encode()).hexdigest()[:32]
 
 
 def real_audio_predicate(
@@ -86,125 +93,185 @@ def real_audio_predicate(
     )
 
 
-def _bound(
-    template: str, owner_id: str, library_id: str, keys: tuple[str, str] | None
+def _fill(
+    template: str, values: Mapping[str, str | None], keys: Mapping[str, str] | None = None
 ) -> Predicate:
-    """``template`` with its ``{owner}`` and ``{library}`` bound: as parameters, or as the
-    SQL expressions ``keys`` (owner, library) - then the subquery has no parameters."""
+    """``template`` with its ``@owner``, ``@library``, ``@profile`` and ``@selected``
+    bound: as parameters in their order, or as the SQL expressions ``keys`` gives (then the
+    subquery has no parameters)."""
     if keys is not None:
-        return Predicate(template.format(owner=keys[0], library=keys[1]), ())
-    order = [m.group(1) for m in re.finditer(r"\{(owner|library)\}", template)]
-    return Predicate(
-        template.format(owner="?", library="?"),
-        tuple(owner_id if name == "owner" else library_id for name in order),
-    )
+        return Predicate(_PLACE.sub(lambda m: keys[m.group(1)], template), ())
+    params = tuple(values[m.group(1)] for m in _PLACE.finditer(template))
+    return Predicate(_PLACE.sub("?", template), params)
 
 
-def _chosen(d: str, profile: str) -> str:
-    """A ``UNION`` term of a library's albums: those with a song the account added to it by
-    hand (``profile``: a condition on ``hm.profile_id``). A hand addition brings its whole
-    album; a hand removal of a song still leaves that song out."""
-    return (
-        f" UNION SELECT r.album_id FROM {d}.collection_membership hm JOIN {d}.collection_tracks r"
-        " ON r.library_id=hm.library_id AND r.track_key=hm.track_key"
-        " WHERE hm.owner_id={owner} AND hm.library_id={library} AND hm.saved=1"
-        f" AND {profile}"
-    )
-
-
-def original_albums(
-    owner_id: str,
-    library_id: str,
-    *,
-    database: str = "main",
-    keys: tuple[str, str] | None = None,
-) -> Predicate:
-    """The albums of ``library_id`` in ``owner_id``'s Original imported library by its rule,
-    as one uncorrelated subquery (one row per album; SQLite reads it once per statement):
-    those with one of the account's imports (every original while the library's originals
-    are shared, ``legacy_shared``; a song its import was linked to), with a song or album it
-    favorited (``collection_favorites``), with a song of a playlist it imported
-    (``collection_imported``), or with a song it added there by hand."""
+def _checked(database: str) -> str:
     if not _IDENTIFIER.fullmatch(database):
         raise CollectionError("Invalid collection query identifier.")
-    d = database
-    return _bound(
+    return database
+
+
+def kept_albums_sql(database: str = "main") -> str:
+    """The albums of ``@library`` that ``@owner``'s Your library holds as albums, as one
+    uncorrelated subquery (SQLite reads it once per statement): those with one of its
+    imports (every original while the originals are shared; a song its import was linked
+    to), the albums it favorited, the albums of its explicit adds, and the albums of songs
+    it added by hand (``@profile``: Your library's membership profile)."""
+    d = _checked(database)
+    return (
         f"SELECT r.album_id FROM {d}.collection_tracks r JOIN {d}.collection_library_policy rp"
-        " ON rp.library_id=r.library_id WHERE r.library_id={library} AND r.original=1"
+        " ON rp.library_id=r.library_id WHERE r.library_id=@library AND r.original=1"
         " AND r.present=1 AND rp.mode='legacy_shared'"
         f" UNION SELECT r.album_id FROM {d}.collection_originals ro JOIN {d}.collection_tracks r"
         " ON r.library_id=ro.library_id AND r.track_key=ro.track_key"
-        " WHERE ro.owner_id={owner} AND ro.library_id={library} AND r.present=1"
+        " WHERE ro.owner_id=@owner AND ro.library_id=@library AND r.present=1"
         f" AND (r.original=1 OR ro.provenance_id GLOB '{LINK_GLOB}')"
-        f" UNION SELECT r.album_id FROM {d}.collection_favorites f JOIN {d}.collection_tracks r"
-        " ON r.library_id=f.library_id AND r.song_id=f.item_id AND r.present=1"
-        " WHERE f.owner_id={owner} AND f.library_id={library} AND f.kind='song'"
         f" UNION SELECT f.item_id FROM {d}.collection_favorites f"
-        " WHERE f.owner_id={owner} AND f.library_id={library} AND f.kind='album'"
-        f" UNION SELECT r.album_id FROM {d}.collection_imported i JOIN {d}.collection_tracks r"
-        " ON r.library_id=i.library_id AND r.song_id=i.song_id AND r.present=1"
-        " WHERE i.owner_id={owner} AND i.library_id={library}"
-        + _chosen(d, f"hm.profile_id GLOB '{_BUILTIN_PREFIX['original']}*'"),
-        owner_id,
-        library_id,
+        " WHERE f.owner_id=@owner AND f.library_id=@library AND f.kind='album'"
+        # An explicit add: the album verified when it was added, and the album its release
+        # is now (its placeholders, the owned album it matched, its songs in the index).
+        f" UNION SELECT k.album_id FROM {d}.collection_reasons k"
+        " WHERE k.owner_id=@owner AND k.library_id=@library AND k.reason='add'"
+        " AND k.album_id<>''"
+        f" UNION SELECT r.album_id FROM {d}.collection_reasons k JOIN {d}.releases r"
+        " ON r.ref=k.item WHERE k.owner_id=@owner AND k.library_id=@library"
+        " AND k.reason='add'"
+        f" UNION SELECT m.album_id FROM {d}.collection_reasons k JOIN {d}.album_matches m"
+        " ON m.release_ref=k.item AND m.outcome='complete'"
+        " WHERE k.owner_id=@owner AND k.library_id=@library AND k.reason='add'"
+        # Look up the account's adds by release. With no table statistics SQLite
+        # can instead read every track in the library, even for an empty list.
+        f" UNION SELECT r.album_id FROM {d}.collection_reasons k"
+        f" CROSS JOIN {d}.collection_tracks r INDEXED BY collection_tracks_release"
+        " ON r.release_key=k.item AND r.library_id=k.library_id"
+        " WHERE k.owner_id=@owner AND k.library_id=@library AND k.reason='add'"
+        f" UNION SELECT r.album_id FROM {d}.collection_membership hm JOIN {d}.collection_tracks r"
+        " ON r.library_id=hm.library_id AND r.track_key=hm.track_key"
+        " WHERE hm.owner_id=@owner AND hm.library_id=@library AND hm.profile_id=@profile"
+        " AND hm.saved=1"
+    )
+
+
+def favorites_sql(kind: str, database: str = "main") -> str:
+    """The IDs of ``@owner``'s favorites of a kind (song, album, artist), one subquery."""
+    assert kind in ("song", "album", "artist")
+    return (
+        f"SELECT f.item_id FROM {_checked(database)}.collection_favorites f"
+        f" WHERE f.owner_id=@owner AND f.library_id=@library AND f.kind='{kind}'"
+    )
+
+
+def chosen_albums_sql(database: str = "main", profile: str = "@selected") -> str:
+    """The albums with a song ``@owner`` added by hand to the custom library ``profile``
+    (an SQL expression of its ID), as one subquery."""
+    d = _checked(database)
+    return (
+        f"SELECT r.album_id FROM {d}.collection_membership hm JOIN {d}.collection_tracks r"
+        " ON r.library_id=hm.library_id AND r.track_key=hm.track_key"
+        " WHERE hm.owner_id=@owner AND hm.library_id=@library AND hm.saved=1"
+        f" AND hm.profile_id={profile}"
+    )
+
+
+def kept_albums(
+    owner_id: str, library_id: str, *, database: str = "main", keys: Mapping[str, str] | None = None
+) -> Predicate:
+    """``kept_albums_sql`` bound."""
+    return _fill(
+        kept_albums_sql(database),
+        {"owner": owner_id, "library": library_id, "profile": library_profile_id(owner_id)},
         keys,
     )
 
 
-def shijhon_albums(
+def levels(
     owner_id: str,
     library_id: str,
     *,
+    song_expression: str = "id",
     database: str = "main",
-    keys: tuple[str, str] | None = None,
+    profile_id: str | None = None,
 ) -> Predicate:
-    """The albums of ``library_id`` in ``owner_id``'s Shijhon library by its rule, as one
-    uncorrelated subquery: those with a catalog song the account's activity recorded
-    (``collection_history.activity``: its apps' plays, favorites, ratings, playlists,
-    downloads, shares and bookmarks, its favorites read from Navidrome, the playlists
-    Shijhon published for it and the audio it prepared), the catalog albums carried over at
-    the upgrade that introduced these libraries when they were given to the account
-    (migration 0024, ``collection/carryover.py``), and those with a song it added there by
-    hand."""
-    if not _IDENTIFIER.fullmatch(database):
+    """The levels (``SONGS`` | ``ALBUMS`` | ``ARTISTS``) at which the account's selection
+    holds a song, as one SQL integer (0: not at all), inside the caller's SQLite snapshot.
+
+    Intersect current native permissions BEFORE counts/order/pagination. When
+    ``profile_id`` is omitted, SQL resolves the active selection inside the same read
+    transaction as the native list/count; no Python pre-read races activation. Your
+    library (``library``) by its rule and its hand choices, a custom library by its hand
+    choices (every level). Explicit foreign/archived/missing profiles fail closed. Values
+    are always bound; the only SQL interpolation is validated [alias.]column and database
+    identifiers."""
+    if not _IDENTIFIER.fullmatch(database) or not _EXPRESSION.fullmatch(song_expression):
         raise CollectionError("Invalid collection query identifier.")
     d = database
-    return _bound(
-        f"SELECT r.album_id FROM {d}.collection_history h JOIN {d}.collection_tracks r"
-        " ON r.library_id=h.library_id AND r.track_key=h.track_key AND r.present=1"
-        " AND r.original=0 WHERE h.owner_id={owner} AND h.library_id={library}"
-        " AND h.activity=1"
-        # From the carried-over albums, when given to the account, to their songs (CROSS
-        # JOIN: in this order).
-        f" UNION SELECT r.album_id FROM {d}.collection_carryover_owner a"
-        f" CROSS JOIN {d}.collection_carryover c CROSS JOIN {d}.collection_tracks r"
-        " ON r.release_key=c.release_ref AND r.library_id={library} AND r.present=1"
-        " WHERE a.owner_id={owner}"
-        + _chosen(d, f"hm.profile_id GLOB '{_BUILTIN_PREFIX['shijhon']}*'"),
-        owner_id,
-        library_id,
-        keys,
+    selection = (
+        f"(SELECT COALESCE(@selected,(SELECT active_profile_id FROM {d}.collection_preferences"
+        f" WHERE owner_id=@owner),'{LIBRARY}'))"
+    )
+    # Per song a few index lookups: the selection (and whether it is a custom library),
+    # the albums list choice and the rule's sets are each read once per statement.
+    held = "COALESCE(s.choice,s.kept OR s.favorite)"
+    template = (
+        f"COALESCE((SELECT CASE WHEN s.selected='{LIBRARY}' THEN CASE WHEN {held}"
+        " THEN CASE WHEN s.every OR s.kept THEN 7 ELSE 1 END ELSE 0 END"
+        " WHEN s.custom IS NOT NULL THEN 7*(COALESCE(s.custom_choice,s.custom_album)=1)"
+        " ELSE 0 END FROM (SELECT cv.id AS selected,cv.custom AS custom,"
+        "COALESCE(cv.every,0) AS every,"
+        f"ct.album_id IN ({kept_albums_sql(d)}) AS kept,"
+        f"(SELECT m.saved FROM {d}.collection_membership m WHERE m.owner_id=@owner"
+        " AND m.profile_id=@profile AND m.library_id=ct.library_id"
+        " AND m.track_key=ct.track_key) AS choice,"
+        f"ct.song_id IN ({favorites_sql('song', d)}) AS favorite,"
+        f"(SELECT mc.saved FROM {d}.collection_membership mc WHERE mc.owner_id=@owner"
+        " AND mc.profile_id=cv.id AND mc.library_id=ct.library_id"
+        " AND mc.track_key=ct.track_key) AS custom_choice,"
+        f"ct.album_id IN ({chosen_albums_sql(d, selection)}) AS custom_album"
+        " FROM (SELECT v.id,(SELECT 1 FROM "
+        f"{d}.collection_profiles cp WHERE cp.owner_id=@owner AND cp.id=v.id"
+        " AND cp.kind='custom' AND cp.archived=0) AS custom,"
+        f"(SELECT p.album_list='any' FROM {d}.collection_preferences p"
+        f" WHERE p.owner_id=@owner) AS every FROM (SELECT {selection} AS id) v) cv"
+        f" JOIN {d}.collection_tracks ct WHERE ct.library_id=@library"
+        f" AND ct.song_id={song_expression} AND ct.present=1"
+        f" AND EXISTS (SELECT 1 FROM {d}.collection_index ci WHERE ci.library_id=@library"
+        " AND ci.generation<>'' AND ci.updated_at>0)"
+        # (No policy for the library: nothing, fail closed.)
+        f" AND EXISTS (SELECT 1 FROM {d}.collection_library_policy lp"
+        " WHERE lp.library_id=@library)) s),0)"
+    )
+    return _fill(
+        template,
+        {
+            "owner": owner_id,
+            "library": library_id,
+            "profile": library_profile_id(owner_id),
+            "selected": profile_id,
+        },
     )
 
 
-def chosen_albums(
-    owner_id: str,
-    library_id: str,
-    profile: str,
-    *,
-    database: str = "main",
-    keys: tuple[str, str] | None = None,
+def favorite_artists(
+    owner_id: str, library_id: str, *, database: str = "main", profile_id: str | None = None
 ) -> Predicate:
-    """The albums with a song the account added by hand to All (``profile`` 'all') or to a
-    custom library (``profile``: an SQL expression of its ID), as one subquery."""
-    if not _IDENTIFIER.fullmatch(database):
-        raise CollectionError("Invalid collection query identifier.")
-    condition = (
-        f"hm.profile_id GLOB '{_BUILTIN_PREFIX['all']}*'"
-        if profile == "all"
-        else f"hm.profile_id={profile}"
+    """The artists the account's artists list shows because it favorited them, as one
+    subquery of Navidrome artist IDs: with Your library selected and its albums list
+    ``whole`` (with ``any`` the artists of the songs it keeps are listed, favorited or not;
+    a custom library holds its hand choices only). Each artist is matched by its own ID,
+    wherever it is credited - an album artist, a song's artist, a participant - never by
+    the artist of a song it shares. No policy for the library: none (fail closed)."""
+    d = _checked(database)
+    return _fill(
+        f"SELECT f.item_id FROM {d}.collection_favorites f"
+        " WHERE f.owner_id=@owner AND f.library_id=@library AND f.kind='artist'"
+        f" AND COALESCE(@selected,(SELECT active_profile_id FROM {d}.collection_preferences"
+        f" WHERE owner_id=@owner),'{LIBRARY}')='{LIBRARY}'"
+        f" AND COALESCE((SELECT p.album_list FROM {d}.collection_preferences p"
+        " WHERE p.owner_id=@owner),'whole')='whole'"
+        f" AND EXISTS (SELECT 1 FROM {d}.collection_library_policy lp"
+        " WHERE lp.library_id=@library)",
+        {"owner": owner_id, "library": library_id, "profile": None, "selected": profile_id},
     )
-    return _bound(_chosen(database, condition).removeprefix(" UNION "), owner_id, library_id, keys)
 
 
 def predicate(
@@ -213,105 +280,14 @@ def predicate(
     *,
     song_expression: str = "id",
     database: str = "main",
-    mode: Mode | None = None,
     profile_id: str | None = None,
 ) -> Predicate:
-    """Collection policy inside the caller's SQLite snapshot.
-
-    Intersect current native permissions BEFORE counts/order/pagination. When mode or
-    profile is omitted, SQL resolves the active profile and its mode inside the same
-    read transaction as the native list/count. No Python pre-read races activation.
-
-    Each built-in library is whole albums by its rule, then its own hand choices: a hand
-    addition or removal of a song wins in that library. Original imported library: the
-    account's imports and ``original_albums``; Shijhon library: ``shijhon_albums``; All
-    (the default): Original imported library and Shijhon library as the account left them,
-    then All's own hand choices. A custom library holds its hand choices only. A song added
-    by hand brings its whole album into that library. No visible profile is created by this
-    predicate. Explicit foreign/archived/missing profiles fail closed. Values are always
-    bound; the only SQL interpolation is validated [alias.]column and database identifiers.
-    """
-    if not _IDENTIFIER.fullmatch(database) or not _EXPRESSION.fullmatch(song_expression):
-        raise CollectionError("Invalid collection query identifier.")
-    if mode is not None and mode not in MODES:
-        raise CollectionError("Choose Original imported library, Shijhon library or All.")
-    d = database
-    own = own_sql("ct", "co")
-    selected = profile_id
-    if mode is not None:
-        selected = {"original": "original", "saved": "shijhon", "all": "all"}[mode]
-    original = original_albums(owner_id, library_id, database=d)
-    shijhon = shijhon_albums(owner_id, library_id, database=d)
-    in_all = chosen_albums(owner_id, library_id, "all", database=d)
-    # The selection, again where a subquery must not depend on a row (read once).
-    selection = (
-        f"(SELECT COALESCE(?,(SELECT active_profile_id FROM {d}.collection_preferences"
-        " WHERE owner_id=?),'all'))"
-    )
-    custom = chosen_albums(owner_id, library_id, selection, database=d)
-    sql: list[str] = []
-    params: list[str | None] = []
-
-    def add(text: str, *values: str | None) -> None:
-        sql.append(text)
-        params.extend(values)
-
-    # Per song only a few index lookups: the selection (and whether it is a custom
-    # library) and the account's hand choices in its three built-in libraries are each read
-    # once per statement, the choices as one set (``ch``) keyed by song.
-    choice = {
-        column: f"max(CASE WHEN m.profile_id GLOB '{_BUILTIN_PREFIX[library]}*' THEN m.saved END)"
-        for column, library in (("a", "all"), ("o", "original"), ("s", "shijhon"))
-    }
-    builtin = " OR ".join(f"m.profile_id GLOB '{prefix}*'" for prefix in _BUILTIN_PREFIX.values())
-    add(
-        "EXISTS (SELECT 1 FROM (SELECT v.id,(SELECT 1 FROM "
-        f"{d}.collection_profiles cp WHERE cp.owner_id=? AND cp.id=v.id AND cp.kind='custom' "
-        f"AND cp.archived=0) AS custom FROM (SELECT {selection} AS id) v) cv "
-        f"JOIN {d}.collection_tracks ct "
-        f"JOIN {d}.collection_library_policy lp ON lp.library_id=ct.library_id "
-        f"LEFT JOIN {d}.collection_originals co ON co.owner_id=? "
-        "AND co.library_id=ct.library_id AND co.track_key=ct.track_key ",
-        owner_id,
-        selected,
-        owner_id,
-        owner_id,
-    )
-    add(
-        f"LEFT JOIN (SELECT m.track_key,{choice['a']} AS a,{choice['o']} AS o,{choice['s']} AS s "
-        f"FROM {d}.collection_membership m WHERE m.owner_id=? AND m.library_id=? "
-        f"AND ({builtin}) GROUP BY m.track_key) ch ON ch.track_key=ct.track_key ",
+    """Whether the account's selection holds a song (its song level, ``levels``)."""
+    found = levels(
         owner_id,
         library_id,
+        song_expression=song_expression,
+        database=database,
+        profile_id=profile_id,
     )
-    add(
-        f"WHERE ct.library_id=? AND ct.song_id={song_expression} AND ct.present=1 ",
-        library_id,
-    )
-    # Each rule appears once (its subquery is read once per statement): All's own hand
-    # choice first, then Original imported library's and Shijhon library's rules with
-    # their own hand choices, and the albums added to All by hand - each only where the
-    # selection holds it. A custom library: its hand choices and their albums.
-    add(
-        "AND CASE WHEN cv.id IN ('original','shijhon','all') THEN COALESCE("
-        "CASE WHEN cv.id='all' THEN ch.a END,"
-        f"(cv.id IN ('original','all') AND COALESCE(ch.o,{own} OR ct.album_id IN "
-        f"({original.sql}))) OR (cv.id IN ('shijhon','all') AND COALESCE(ch.s,"
-        f"ct.album_id IN ({shijhon.sql}))) OR (cv.id='all' AND ct.album_id IN ({in_all.sql})))",
-        *original.params,
-        *shijhon.params,
-        *in_all.params,
-    )
-    add(
-        " ELSE cv.custom IS NOT NULL AND COALESCE((SELECT mc.saved FROM "
-        f"{d}.collection_membership mc WHERE mc.owner_id=? AND mc.profile_id=cv.id "
-        "AND mc.library_id=ct.library_id AND mc.track_key=ct.track_key),"
-        f"ct.album_id IN ({custom.sql}))=1 END AND EXISTS (SELECT 1 FROM {d}.collection_index ci "
-        "WHERE ci.library_id=? AND ci.generation<>'' AND ci.updated_at>0))",
-        owner_id,
-        *custom.params,
-        selected,
-        owner_id,
-        library_id,
-    )
-    return Predicate("".join(sql), tuple(params))
+    return Predicate(f"(({found.sql}) & {SONGS})<>0", found.params)

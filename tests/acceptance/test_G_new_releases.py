@@ -9,12 +9,12 @@ that gets no catalog entries (JSONP, ``HEAD``, the folder-based ``getAlbumList``
 
 Every test passes alone, in any order and with the file split across workers. What the
 tests read is set up once per world and never changed: the administrator favorited one
-artist, a second account favorited the same artist and played an album of another, and
-the administrator follows its artists (``scene``). The tests about an album that got
-into the library have a world of their own in which that happened (``used``). A test
-that needs more - the second account following, the feature off - sets it up itself and
-undoes it (``following``). Checks are the service's own background checks, waited for
-(``wait_checked``).
+artist and played an album of theirs, a second account favorited the same artist and
+played an album of another, and the administrator follows its artists (``scene``). The
+tests about an album that got into the library have a world of their own in which that
+happened (``used``). A test that needs more - the second account following, the feature
+off - sets it up itself and undoes it (``following``). Checks are the service's own
+background checks, waited for (``wait_checked``).
 """
 
 from __future__ import annotations
@@ -60,6 +60,9 @@ PLAYED = Album(BAND, "Field Notes", (Track("Low Fences", 1),))
 OTHER = "listener"
 PASSWORD = "fixture-password"
 NEW = [f"sh.al.demo.{WOLVES}", f"sh.al.demo.{WOLVES_EDITION}", f"sh.al.demo.{RESTLESS}"]
+# What the administrator's apps get first: at most two releases of an artist (RESTLESS, a
+# version and the artist's third, is saved, and shows once the other two are gone).
+SHOWN = NEW[:2]
 BAND_NEW = f"sh.al.demo.{LUNAR}"
 
 
@@ -192,10 +195,11 @@ def scene_of(
         account = nd.client(user, password)
         artist = account.ok("search3", {"query": ARTIST, "albumCount": 0, "songCount": 0})
         account.ok("star", {"artistId": artist["searchResult3"]["artist"][0]["id"]})
-        if user == OTHER:
-            song = account.ok("search3", {"query": "Low Fences", "artistCount": 0})
-            for _ in range(2):
-                account.ok("scrobble", {"id": song["searchResult3"]["song"][0]["id"]})
+        # The administrator played the artist, the second account another one.
+        title, plays = ("Low Fences", 2) if user == OTHER else ("Open Lanterns", 6)
+        song = account.ok("search3", {"query": title, "artistCount": 0})
+        for _ in range(plays):
+            account.ok("scrobble", {"id": song["searchResult3"]["song"][0]["id"]})
         account.close()
     with delivery_world(nd, tmp_path_factory.mktemp(name), catalog=replay.catalog()) as w:
         owner = prepare_collection(nd, w.server)
@@ -267,7 +271,7 @@ def catalog_ids(albums: list[dict[str, Any]]) -> list[str]:
 
 
 def followed(scene: Scene, owner: str) -> dict[str, tuple[bool, bool]]:
-    """The account's followed artists: (a favorite's, among the most played)."""
+    """The account's followed artists: (a favorite's, played)."""
     artists = scene.call(lambda: scene.releases.artists(owner))
     return {artist.name: (artist.favorite, artist.played) for artist in artists}
 
@@ -293,7 +297,7 @@ def kept_rows(scene: Scene, owner: str | None = None) -> int:
 
 def test_the_check_reads_the_account_and_asks_the_catalog_once_per_artist(scene: Scene) -> None:
     releases, owner = scene.releases, scene.owner
-    assert followed(scene, owner) == {ARTIST: (True, False)}
+    assert followed(scene, owner) == {ARTIST: (True, True)}
     # One search for the name and the one artist's list of releases.
     assert len(scene.first_check) == 2 and RELEASES in scene.first_check
     status = scene.call(lambda: releases.status(owner))
@@ -310,10 +314,11 @@ def test_new_releases_lead_the_newest_albums(scene: Scene, client: SubsonicClien
     before = len(scene.replay.log)
     own = ids(scene.navidrome().ok("getAlbumList2", {"type": "newest"})["albumList2"]["album"])
     albums = newest(client)
-    # The newest release first; the one not out yet, the one past the window and the
-    # edition of an album the library has stay out. Navidrome's list follows, as it is.
-    assert ids(albums)[: len(NEW)] == NEW
-    assert ids(albums)[len(NEW) :] == own
+    # The strongest first; the one not out yet, the one past the window and the edition
+    # of an album the library has stay out, and so does the artist's third release.
+    # Navidrome's list follows, as it is.
+    assert ids(albums)[: len(SHOWN)] == SHOWN
+    assert ids(albums)[len(SHOWN) :] == own
     assert len(scene.replay.log) == before  # answered from what was saved: no catalog request
     first = albums[0]
     assert first["name"] == "Iron Wolves" and first["artist"] == ARTIST
@@ -325,7 +330,7 @@ def test_an_entry_is_the_one_the_artist_page_shows(client: SubsonicClient) -> No
     artist = client.ok("search3", {"query": ARTIST, "albumCount": 0, "songCount": 0})
     page = client.ok("getArtist", {"id": artist["searchResult3"]["artist"][0]["id"]})["artist"]
     shared = [a for a in page["album"] if a["id"] in listed and a["id"].startswith("sh.al.")]
-    assert [a["id"] for a in shared] and {a["id"] for a in shared} == set(NEW)
+    assert [a["id"] for a in shared] and {a["id"] for a in shared} == set(SHOWN)
     for album in shared:  # the same catalog album, field for field
         assert album == listed[album["id"]]
     # ... and it opens as any catalog album does.
@@ -335,7 +340,7 @@ def test_an_entry_is_the_one_the_artist_page_shows(client: SubsonicClient) -> No
 
 def test_pages_neither_repeat_nor_skip(scene: Scene, client: SubsonicClient) -> None:
     whole = ids(newest(client, size=500))
-    assert len(whole) == len(set(whole)) == len(NEW) + len(OWNED) + 1
+    assert len(whole) == len(set(whole)) == len(SHOWN) + len(OWNED) + 1
     for size in (1, 2, 3):
         paged: list[str] = []
         for offset in range(0, len(whole) + size, size):
@@ -345,7 +350,7 @@ def test_pages_neither_repeat_nor_skip(scene: Scene, client: SubsonicClient) -> 
         assert paged == whole, size
     total = client.request("getAlbumList2", {"type": "newest", "size": 1})
     native = scene.navidrome().request("getAlbumList2", {"type": "newest", "size": 1})
-    assert int(total.headers["x-total-count"]) == int(native.headers["x-total-count"]) + len(NEW)
+    assert int(total.headers["x-total-count"]) == int(native.headers["x-total-count"]) + len(SHOWN)
     # A form request (POST) pages the same way.
     posted = client.request(
         "getAlbumList2", {"type": "newest", "size": 2, "offset": 2}, http_method="POST"
@@ -367,7 +372,7 @@ def test_the_xml_answer_is_valid_and_holds_the_same_data(client: SubsonicClient)
         listed = [a.get("id") for a in root.iter(NS + "album")]
         assert listed == ids(as_json["albumList2"].get("album", []))
     first = client.request("getAlbumList2", {"type": "newest"}, fmt="xml")
-    assert [a.get("id") for a in ET.fromstring(first.content).iter(NS + "album")][:3] == NEW  # noqa: S314
+    assert [a.get("id") for a in ET.fromstring(first.content).iter(NS + "album")][:2] == SHOWN  # noqa: S314
 
 
 def test_the_folder_list_leads_with_the_same_releases(scene: Scene, client: SubsonicClient) -> None:
@@ -378,10 +383,10 @@ def test_the_folder_list_leads_with_the_same_releases(scene: Scene, client: Subs
     own = scene.navidrome().ok("getAlbumList", asked)["albumList"]["album"]
     listed = client.ok("getAlbumList", asked)["albumList"]["album"]
     assert ids(listed) == ids(newest(client, size=500))
-    assert listed[len(NEW) :] == own  # Navidrome's entries, as they are
+    assert listed[len(SHOWN) :] == own  # Navidrome's entries, as they are
     assert len(scene.replay.log) == before
     by_id = {a["id"]: a for a in newest(client, size=500)}
-    for child in listed[: len(NEW)]:
+    for child in listed[: len(SHOWN)]:
         album = by_id[child["id"]]
         assert child["isDir"] is True and child["mediaType"] == "album"
         assert set(own[0]) - {"starred", "playCount", "played", "userRating", "coverArt"} <= set(
@@ -402,7 +407,7 @@ def test_the_folder_list_leads_with_the_same_releases(scene: Scene, client: Subs
         assert paged == whole, size
     total = client.request("getAlbumList", {"type": "newest", "size": 1})
     native = scene.navidrome().request("getAlbumList", {"type": "newest", "size": 1})
-    assert int(total.headers["x-total-count"]) == int(native.headers["x-total-count"]) + len(NEW)
+    assert int(total.headers["x-total-count"]) == int(native.headers["x-total-count"]) + len(SHOWN)
     as_json = client.request("getAlbumList", asked, fmt="json").json()["subsonic-response"]
     as_xml = client.request("getAlbumList", asked, fmt="xml")
     assert xsd.valid(as_xml.content)
@@ -442,27 +447,35 @@ def test_other_lists_formats_and_accounts_get_navidromes_answer(
             scene.call(lambda: releases.seen(scene.owner, ADMIN_USER))
     finally:
         other.close()
-    assert catalog_ids(newest(client, size=50)) == NEW
+    assert catalog_ids(newest(client, size=50)) == SHOWN
     # A list of another music folder is Navidrome's (here: its error for one it lacks).
     assert client.error_code("getAlbumList2", {"type": "newest", "musicFolderId": 2}) == 70
-    assert ids(newest(client, musicFolderId=1))[: len(NEW)] == NEW
+    assert ids(newest(client, musicFolderId=1))[: len(SHOWN)] == SHOWN
 
 
-def test_the_most_played_artists_are_followed_without_a_favorite(
+def test_artists_are_followed_by_how_much_each_person_likes_them(
     scene: Scene, client: SubsonicClient
 ) -> None:
-    """Navidrome's own record of the account's plays decides: the artist of an album
-    the account played is followed, and only for that account."""
+    """Each person's taste decides: the artist of an album the account played is followed
+    without a favorite, and only for that account. Its releases rank by how strongly the
+    person likes the artist, and a release that scores too low for the apps' list (the
+    third of an artist only favorited, and the oldest) stays saved for the dashboard."""
     theirs = scene.app(OTHER, PASSWORD)
     try:
         with following(scene, scene.other, OTHER):
-            assert followed(scene, scene.other) == {ARTIST: (True, False), BAND: (False, True)}
-            assert catalog_ids(newest(theirs, size=50)) == [BAND_NEW, *NEW]
-            # The administrator never played it: checked again, the band is not among
+            assert followed(scene, scene.other) == {BAND: (False, True), ARTIST: (True, False)}
+            assert catalog_ids(newest(theirs, size=50)) == [BAND_NEW, *NEW[:2]]
+            ranking = scene.call(lambda: scene.releases.ranking(scene.other))
+            scores = {ref.rsplit(":", 1)[-1]: ranked.score for ref, ranked in ranking.items()}
+            assert scores[RESTLESS] < 1.5 <= scores[WOLVES_EDITION] < scores[WOLVES]
+            assert scores[LUNAR] > scores[WOLVES]
+            assert ranking[f"demo:{LUNAR}"].role == "lead"
+            assert ranking[f"demo:{RESTLESS}"].reason.endswith("a version of another release")
+            # The administrator never played the band: checked again, it is not among
             # theirs, and neither is its release.
             scene.call(lambda: scene.releases.check(scene.owner))
-            assert followed(scene, scene.owner) == {ARTIST: (True, False)}
-            assert catalog_ids(newest(client, size=50)) == NEW
+            assert followed(scene, scene.owner) == {ARTIST: (True, True)}
+            assert catalog_ids(newest(client, size=50)) == SHOWN
         # Off again, the second account's list is Navidrome's and nothing of it is kept.
         assert catalog_ids(newest(theirs, size=50)) == []
         assert kept_rows(scene, scene.other) == 0
@@ -474,7 +487,7 @@ def test_turned_off_the_list_is_navidromes_and_nothing_is_kept(
     scene: Scene, client: SubsonicClient
 ) -> None:
     releases, owner = scene.releases, scene.owner
-    assert catalog_ids(newest(client, size=50)) == NEW
+    assert catalog_ids(newest(client, size=50)) == SHOWN
     scene.call(lambda: releases.turn_off(owner))
     try:
         assert catalog_ids(newest(client, size=50)) == []
@@ -482,7 +495,7 @@ def test_turned_off_the_list_is_navidromes_and_nothing_is_kept(
     finally:  # as every test finds it: on, and checked
         scene.call(lambda: releases.turn_on(owner, ADMIN_USER))
         wait_checked(scene.world, owner)
-    assert catalog_ids(newest(client, size=50)) == NEW
+    assert catalog_ids(newest(client, size=50)) == SHOWN
 
 
 # --- a library that got one of the new releases -------------------------------------------
@@ -490,7 +503,7 @@ def test_turned_off_the_list_is_navidromes_and_nothing_is_kept(
 
 def test_a_release_in_the_library_leaves_the_list(used: Used) -> None:
     scene = used.scene
-    assert used.before[: len(NEW)] == NEW and used.album == NEW[0]  # it led the list
+    assert used.before[: len(SHOWN)] == SHOWN and used.album == NEW[0]  # it led the list
     client = scene.app()
     try:
         listed = newest(client, size=50)
@@ -500,7 +513,7 @@ def test_a_release_in_the_library_leaves_the_list(used: Used) -> None:
         assert catalog_ids(listed) == NEW[2:]
         assert ids(listed)[0] == NEW[2]
         assert [a["name"] for a in listed].count("Iron Wolves") == 1
-        own_before = len(used.before) - len(NEW)
+        own_before = len(used.before) - len(SHOWN)
         assert len(listed) - 1 == own_before + 1  # one more of the library's own
         total = client.request("getAlbumList2", {"type": "newest", "size": 1})
         native = scene.navidrome().request("getAlbumList2", {"type": "newest", "size": 1})
@@ -519,6 +532,8 @@ def test_an_album_another_account_added_still_leads_for_one_who_lacks_it(used: U
         with following(scene, scene.other, OTHER):
             refresh_collection(scene.world.server, scene.other)
             listed = newest(theirs, size=50)
+            # (Its third release, of an artist this account only favorited, scores too
+            # low for the apps' list, but joins as one of the best five.)
             assert catalog_ids(listed) == [BAND_NEW, NEW[0], NEW[2]]
             assert [a["name"] for a in listed].count("Iron Wolves") == 1  # the card alone
             # The administrator's list is its own: without the album it has.
@@ -550,26 +565,30 @@ def test_each_person_turns_it_on_and_sees_their_list_on_the_dashboard(used: Used
             go()
             wait_checked(scene.world, other)
         page = listener.get("new-releases").text
-        # Its favorite artist, and the one it played.
+        # The artist it played, and its favorite artist, the strongest first with why.
         assert "2 artists followed." in page and "Last checked" in page
-        assert f'<li><span>{ARTIST}</span> <span class="field-help">favorite</span>' in page
-        assert f'<li><span>{BAND}</span> <span class="field-help">most played</span>' in page
-        # The list is the one the account's apps get: here with the album another
-        # account added, which this one lacks.
-        assert "3 releases from the last 30 days" in page
-        assert (
-            page.index(">Lunar 6 (Deluxe Edition)</p>")
-            < page.index(">Iron Wolves</p>")
-            < page.index("RESTLESS (Pale Mirrors 3)")
-        )
-        assert '<span class="tag">Single</span>' in page
-        day = (date.today() - timedelta(days=3)).isoformat()
-        assert f'<time datetime="{day}">' in page
-        # The administrator's page shows the administrator's own list.
+        played = f"<strong>{BAND}</strong>"
+        favorite = f"<strong>{ARTIST}</strong>"
+        assert played in page and favorite in page
+        assert page.index(played) < page.index(favorite)
+        assert f"you played {BAND} 2 times" in page and "favorited artist" in page
+        # One newest release per artist, with the result of the cut into apps.
+        assert "Lunar 6 (Deluxe Edition) · Shown in newest albums" in page
+        assert "Iron Wolves" in page and "RESTLESS (Pale Mirrors 3)" not in page
+        assert "Always follow" in page and "Stop following" in page
         assert admin.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
         theirs = admin.get("new-releases").text
-        assert "1 release from the last 30 days" in theirs and ">Iron Wolves</p>" not in theirs
-        assert BAND not in theirs
+        assert BAND not in theirs and "Outside the newest picks" in theirs
+        artist = next(a for a in scene.call(lambda: releases.artists(other)) if a.name == BAND)
+        for choice in ("always", "never", "auto"):
+            result = listener.post(
+                "new-releases/follow",
+                {"csrf": listener.csrf(), "artist": artist.artist_id, "follow": choice},
+            )
+            assert result.status_code == 303, result.text
+            saved = scene.call(lambda: releases.follows(other))
+            assert saved.get(artist.artist_id, ("", "auto"))[1] == choice
+        assert not scene.call(lambda: releases.follows(scene.owner))
         # Off again: the switch says so, and nothing of the account is kept.
         off = listener.submit("new-releases", {"follow": "off"}, "new-releases/follow")
         assert off.status_code == 303

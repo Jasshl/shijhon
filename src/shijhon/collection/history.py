@@ -1,11 +1,13 @@
 # ruff: noqa: S608 -- Fixed insert column names; all caller values are bound.
-"""Trusted, positive account attribution independent of profile and native lifetimes."""
+"""Trusted, positive account attribution independent of profile and native lifetimes: the
+account's activity (``collection_history``: what it played, rated, put into playlists...,
+which brings nothing into a library, and when it last played a song)."""
 
 from __future__ import annotations
 
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 import aiosqlite
@@ -47,8 +49,6 @@ async def record_positive(db: aiosqlite.Connection, owner: str, library: str, ke
     )
 
 
-# What an accepted action names, as its parameter: a song, an album, or either.
-PENDING_PARAMS = ("id", "albumId", "songId")
 # An action's parameter as the queue keeps it: a song, an album, or either.
 _AS_PENDING = {
     "id": "id",
@@ -67,26 +67,29 @@ async def queue_pending(
     items: Sequence[tuple[str, str]],
     *,
     limit: int | None = MAX_PENDING,
+    played: Mapping[str, float] | None = None,
 ) -> int:
     """Keep an accepted action's songs or albums to record as the account's activity
     (``collection_pending``), in the caller's transaction: the action is durable with
     whatever accepted it. ``CollectionRequests.drain`` records them. ``items`` name them
     by the action's own parameters (``songIdToAdd`` and ``mediaId`` name songs); ``limit``
-    bounds one action (None: every item, as a favorites read keeps them). Keeping an item
-    already kept makes it due again. The account's identity must have been verified for
-    the action; nothing is fetched here."""
+    bounds one action (None: every item, as a favorites read keeps them). ``played``: when
+    the items of a play were played, by item. Keeping an item already kept makes it due
+    again (with the latest play either said). The account's identity must have been
+    verified for the action; nothing is fetched here."""
     now = time.time()
+    played = played or {}
     rows = [
-        (owner, library, _AS_PENDING[param], item, now)
+        (owner, library, _AS_PENDING[param], item, now, played.get(item, 0.0))
         for param, item in dict.fromkeys(items)
         if param in _AS_PENDING and 0 < len(item) <= 300
     ]
     if limit is not None:
         rows = rows[:limit]
     await db.executemany(
-        "INSERT INTO collection_pending(owner_id,library_id,param,item,queued_at)"
-        " VALUES (?,?,?,?,?) ON CONFLICT(owner_id,library_id,param,item)"
-        " DO UPDATE SET next_at=0",
+        "INSERT INTO collection_pending(owner_id,library_id,param,item,queued_at,played)"
+        " VALUES (?,?,?,?,?,?) ON CONFLICT(owner_id,library_id,param,item)"
+        " DO UPDATE SET next_at=0,played=max(played,excluded.played)",
         rows,
     )
     return len(rows)
@@ -124,10 +127,12 @@ class History:
         tracks: Sequence[CatalogTrack],
         *,
         db: aiosqlite.Connection | None = None,
+        played_at: float | None = None,
     ) -> None:
         """Record an already verified, accepted explicit request/addition: the account's
         activity (an app's action, a publication for it, audio it prepared), which brings
-        the songs' albums into its Shijhon library.
+        nothing into a library; ``played_at``: when the songs were played (for "Recently
+        played").
 
         Actor MUST come from the current authenticated request; never accept browser
         owner assertions or call this from search, browsing, warm-ahead or listen
@@ -151,9 +156,9 @@ class History:
             snapshots.append((track, data))
         if db is None:
             async with self.store.transaction() as conn:
-                await self._record(conn, actor, library_id, snapshots)
+                await self._record(conn, actor, library_id, snapshots, played_at)
         else:
-            await self._record(db, actor, library_id, snapshots)
+            await self._record(db, actor, library_id, snapshots, played_at)
 
     async def _record(
         self,
@@ -161,6 +166,7 @@ class History:
         actor: Actor,
         library: str,
         snapshots: Sequence[tuple[CatalogTrack, str]],
+        played_at: float | None,
     ) -> None:
         for track, data in snapshots:
             alias = "catalog:" + str(track.ref)
@@ -213,14 +219,14 @@ class History:
                 "INSERT OR IGNORE INTO collection_track_aliases VALUES (?,?,?)",
                 [library, alias, key],
             )
-            # The account's activity: its album joins the account's Shijhon library.
+            # The account's activity (and its last play).
             await db.execute(
                 "INSERT INTO collection_history(owner_id,library_id,track_key,added_at,"
-                "catalog_data,activity) VALUES (?,?,?,?,?,1)"
+                "catalog_data,activity,played_at) VALUES (?,?,?,?,?,1,?)"
                 " ON CONFLICT(owner_id,library_id,track_key) DO UPDATE SET activity=1,"
                 "catalog_data=CASE WHEN catalog_data='{}' THEN excluded.catalog_data"
-                " ELSE catalog_data END",
-                [actor.owner_id, library, key, now, data],
+                " ELSE catalog_data END,played_at=max(played_at,excluded.played_at)",
+                [actor.owner_id, library, key, now, data, played_at or 0.0],
             )
 
     async def snapshots(

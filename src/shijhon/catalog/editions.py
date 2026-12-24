@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import cache
 
 from shijhon.catalog.model import CatalogRelease, CatalogTrack, ReleaseKind, Twins
 from shijhon.matching.normalize import (
@@ -37,7 +38,7 @@ from shijhon.matching.normalize import (
     edition_marked,
     fold,
     name_key,
-    same_title,
+    recording_key,
     title_key,
 )
 
@@ -251,20 +252,28 @@ def merge_twins(tracks: Iterable[CatalogTrack], twins: Twins) -> list[CatalogTra
     each appeared; "both" keeps flagged twins apart."""
     tracks = list(tracks)
     flagged = any(t.clean or t.explicit for t in tracks)
+    if len(tracks) < 2 or (flagged and twins is Twins.BOTH):
+        return tracks
+    # Keep groups in first-appearance order, even when a later twin wins. Compare
+    # against the first song of each group, only among matching nonempty titles.
     groups: list[list[CatalogTrack]] = []
+    by_title: dict[str, list[list[CatalogTrack]]] = {}
+    names = cache(artist_names)  # parse repeated credits only within this batch
     for track in tracks:
-        for group in groups:
+        key = recording_key(track.title)
+        for group in by_title.get(key, ()):
             first = group[0]
             if (
-                same_title(first.title, track.title)
-                and artist_names(first.artist) & artist_names(track.artist)
+                (not flagged or (len(group) == 1 and first.clean != track.clean))
                 and close_duration(first.duration_ms, track.duration_ms, int(TWIN_SECONDS * 1000))
-                and (not flagged or (twins is not Twins.BOTH and first.clean != track.clean))
-                and len(group) < (2 if flagged else len(tracks))
+                and not names(first.artist).isdisjoint(names(track.artist))
             ):
                 group.append(track)
                 break
         else:
-            groups.append([track])
+            group = [track]
+            groups.append(group)
+            if key:
+                by_title.setdefault(key, []).append(group)
     prefer = Twins.EXPLICIT if twins is Twins.BOTH else twins
     return [max(group, key=lambda t: _preferred(t, prefer)) for group in groups]

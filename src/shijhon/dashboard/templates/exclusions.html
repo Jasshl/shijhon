@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% from "_discovery.html" import tabs %}
+{% from "_songs.html" import song_tools with context %}
+{% set title = "Exclude from my taste" %}
+{% set path = prefix ~ "/discovery/exclusions" %}
+{% block main %}
+{{ tabs(prefix, 'taste') }}
+<div class="page-head">
+  <div class="page-title">
+    <h1>Exclude from my taste</h1>
+    <p class="page-summary">Past and future plays and skips of these songs won’t shape your suggestions, wherever you play them. Your listening history, favorites and ratings stay intact.</p>
+  </div>
+  <a class="btn" href="{{ prefix }}/discovery/taste">Your taste</a>
+</div>
+{% if notice %}<p role="status" class="notice notice-{{ notice.tone }}">{{ notice.words }}</p>{% endif %}
+{% if error %}<p role="alert" class="notice notice-error">{{ error }}</p>{% endif %}
+<section class="group" aria-labelledby="playlist-heading">
+  <div class="group-head"><h2 id="playlist-heading">Songs in a playlist</h2></div>
+  <p class="group-help">Shijhon saves the playlist’s current songs. If you add or remove songs later, choose Refresh to update the exclusion.</p>
+  {% if playlists %}
+  <form class="row discovery-row" method="post" action="{{ path }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="discovery-copy">
+      <label for="playlist">Playlist</label>
+      <select id="playlist" name="item" required>
+        <option value="">Choose a playlist</option>
+        {% for p in playlists %}<option value="{{ p.id }}">{{ p.get('name') or 'Untitled playlist' }}{% if p.get('owner') %} · {{ p.owner }}{% endif %}{% if p.get('songCount') is not none %} · {{ p.songCount }} song{{ 's' if p.songCount != 1 }}{% endif %}</option>{% endfor %}
+      </select>
+    </div>
+    <button class="btn-primary" name="action" value="playlist">Exclude songs</button>
+  </form>
+  {% elif not error %}<p class="group-help">No more playlists to choose from.</p>{% endif %}
+</section>
+<section class="group" aria-labelledby="song-heading">
+  <div class="group-head"><h2 id="song-heading">Individual songs</h2></div>
+  <form class="row discovery-search" method="get" action="{{ path }}">
+    <label for="song-search">Find a song</label>
+    <input id="song-search" type="search" name="q" value="{{ query }}" placeholder="Song or artist" maxlength="200" required>
+    <button>Search</button>
+  </form>
+  {% if songs %}
+  <ul class="rows discovery-list">
+    {% for song in songs %}
+    <li class="row discovery-row">
+      <div class="discovery-copy"><strong>{{ song.title }}</strong><p class="field-help">{{ song.get('artist', '') }}{% if song.get('album') %} · {{ song.album }}{% endif %}</p></div>
+      {{ song_tools(song, exclude=false) }}
+      {% if song.id in individual %}<span class="tag">Excluded</span>{% else %}
+      <form method="post" action="{{ path }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="item" value="{{ song.id }}"><input type="hidden" name="q" value="{{ query }}">
+        <button class="btn-small" name="action" value="song" aria-label="Exclude {{ song.title }}">Exclude</button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% elif query and not error %}<p class="group-help">No songs found.</p>{% endif %}
+  {% if previous is not none or following is not none %}
+  <nav class="form-actions" aria-label="Song results">{% for number, label in [(previous, 'Previous'), (following, 'Next')] %}{% if number is not none %}<a class="btn" href="{{ path }}?q={{ query|urlencode }}&amp;offset={{ number }}">{{ label }}</a>{% endif %}{% endfor %}</nav>
+  {% endif %}
+</section>
+<section class="group" aria-labelledby="current-heading">
+  <div class="group-head"><h2 id="current-heading">Current exclusions</h2></div>
+  {% if choices %}
+  <p class="group-help">Undo lets your listening count again unless another exclusion covers the same song.</p>
+  <ul class="rows discovery-list">
+    {% for choice in choices %}
+    <li class="row discovery-row">
+      <div class="discovery-copy"><strong>{{ choice.name }}</strong>
+        <p class="field-help">{% if choice.kind == 'playlist' %}Playlist · {{ choice.songs }} song{{ 's' if choice.songs != 1 }}{% else %}Song{% endif %} · {{ choice.updated_at|when }}</p>
+      </div>
+      <form method="post" class="discovery-actions" action="{{ path }}" aria-label="{{ choice.name }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="token" value="{{ choice.token }}"><input type="hidden" name="item" value="{{ choice.item_id }}">
+        {% if choice.kind == 'playlist' %}<button class="btn-small" name="action" value="refresh">Refresh</button>{% endif %}
+        <button class="btn-small" name="action" value="undo">Undo</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}<p class="group-help">You haven’t excluded any songs.</p>{% endif %}
+</section>
+{% endblock %}

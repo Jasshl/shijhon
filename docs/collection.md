@@ -1,78 +1,52 @@
 # Your collection
 
-Open **Collection** in Shijhon to choose your music. Each account has three libraries of
-its own, while the music files stay shared:
+Open **Collection** in Shijhon to choose your music. Each account has its own library,
+**Your library**, while the music files stay shared. It holds what you keep:
 
-- **All** is what apps show by default: everything you collected, the other two together.
-- **Original imported library** holds the music you imported, the albums of playlists you
-  imported with **Import a playlist**, and the songs and albums you starred.
-- **Shijhon library** holds the catalog albums Shijhon added because of you. These are
-  albums your apps played, starred, rated, put into a playlist, downloaded, shared or
-  bookmarked. They also include the albums of playlists whose audio you prepared on the
-  **Downloads** page, and of playlists Shijhon made for you (discovery mixes, described
-  playlists, agent requests).
+- the music you import, and the songs your imports were linked to,
+- the songs you favorite, each song on its own,
+- the albums you favorite, whole,
+- the albums you add, here, in **Search catalog** or through a
+  connected agent, whole.
 
-Albums in a library are always whole, including the songs Shijhon added to complete them,
-whether or not their audio is downloaded. On this page you can add albums and songs to
-each library and remove them. A song you add brings its whole album. What you remove
-stays out of that library, even when something would otherwise bring it back in. So an
-album you took songs out of can stay partial. All holds what the other two hold after
-your changes to them, and you can also add to All or remove from it directly. For a named
-selection that changes only when you change it, make a
+Playing, rating and putting music into playlists add nothing, and neither do imported
+playlists, the **Downloads** page, app downloads, shares or bookmarks. Favoriting an artist
+adds no music, but shows the artist in your apps' artist list. When you take back a
+favorite, what it brought in leaves again unless something else keeps it.
+
+On this page you can add albums and songs to Your library and remove them. A song you add
+brings its whole album, and what you remove stays out, even when something would otherwise
+bring it back in. For a named selection that changes only when you change it, make a
 [custom library](#optional-custom-libraries).
 
 The page says which library your music apps and the native website show. Under
 **Change**, choosing a library lets you look at it without changing your apps, and **Use
-in my apps** switches your apps to it. The switch applies to your whole account on every device, and other accounts keep
-their own choices.
+in my apps** switches your apps to it. The switch applies to your whole account on every
+device, and other accounts keep their own choices.
+
+**Change** also sets what album lists in your apps show while they use Your library. By
+default they show the albums
+you keep as albums, and their artists together with the artists you favorited, so a
+favorite song shows among your songs without its album. Choose **Every album with a song
+you keep** to list those albums too. An album opened in an app always shows all its songs.
 
 Right after installation or an upgrade, apps can say for a few minutes that the library
 is being prepared. Music added to your folder later shows up by itself, and **More → Refresh
 music** shows it at once.
 
-Imported music joins the importer's Original imported library and All. When an import
-contains songs the library already had, catalog songs included, those songs join these
-libraries too. Until an administrator completes personal library setup in **Collection →
-Import music**, the library's existing music files are shared: their albums appear in
-every account's Original imported library and All. After that setup, new accounts start
-with empty libraries. Another account's music, plays and choices do not change yours.
-Someone else's imports enter your libraries when you add them, or when something you do
-brings in their album.
+Until an administrator completes personal library setup in **Collection → Import music**,
+the library's existing music files are shared and count as every account's imports. After
+that setup, new accounts start with an empty library. Another account's music, plays and
+choices do not change yours, and someone else's imports enter Your library when you add
+them.
 
-## What brings music in
-
-A library grows by itself when you do something with music. Each action counts as soon as
-Navidrome accepts it:
-
-| You | Original imported library | Shijhon library |
-|---|---|---|
-| import music files | the albums | - |
-| import a playlist (**Import a playlist**) | its songs' albums | its catalog songs' albums |
-| favorite a song or album | its album, while it is a favorite | a catalog album |
-| play a catalog song (your app reports the play) | - | its album |
-| rate, put into a playlist in an app, download (the app's download), share or bookmark a catalog song | - | its album |
-| prepare a playlist's audio on the **Downloads** page | - | its catalog songs' albums |
-| get a playlist Shijhon made for you (a discovery mix, a described playlist, an agent's request) | - | its catalog songs' albums |
-| ask a connected agent to add an album or an artist's releases ([agent access](agent-access.md)) | - | the albums |
-
-When an administrator has set a
+A favorite counts even when made in Navidrome directly. Shijhon picks those up when it
+reads your favorites, at most every five minutes while you use your apps, the native website
+or this page. When an administrator has set a
 [daily cap on adding](how-it-works.md#the-daily-cap-on-adding), the Collection page says
 how many catalog releases you have added within 24 hours as you near it, and at the cap,
-from when you can add more.
-
-A favorite counts in both libraries, even one made in Navidrome directly or before
-Shijhon recorded favorites. Shijhon picks those up when it reads your favorites, at most
-every five minutes while you use your apps, the native website or this page. When you
-take back a favorite, its album leaves Original imported library unless something else
-keeps it there. What the favorite brought into Shijhon library stays, like everything
-Shijhon added for you.
-
-Browsing, searching and opening an album bring nothing in. Neither does streaming or
-fetching audio, including fetching ahead, unless your app reports a play. Songs Shijhon
-newly adds to the library, such as the rest of an album it completes, usually reach apps'
-lists within a minute. The
-[detailed rules](reference/library-visibility.md#collection-rules) cover playlists you
-change later and catalog albums from before Shijhon recorded who added them.
+from when you can add more. The [detailed rules](reference/library-visibility.md#collection-rules)
+list every action.
 
 ## Import your files
 
@@ -89,13 +63,16 @@ or as a playlist file such as M3U or CSV ([details](playlist-imports.md)).
 
 Albums and artists start in a grid with their artwork, and List gives a compact view.
 Search across artist, album and song names, then filter and sort the results.
-**Source** and **Sort** are under **More filters**.
+**Source** and **Sort** are under **More filters**. In Earlier additions, **Sort → Most
+played and liked** puts what you play and favorite first, to help you decide what to keep.
 
 - **Show → In this library**, the default, lists the music in the library you picked.
 - **Show → Not in this library** lists the music you collected that the picked library
   does not hold. Music you collected is what your libraries hold or held, and everything
-  you added or that was added for you. An album or artist appears when at least one of
-  its songs is outside the library, and its count includes only those songs.
+  you played, rated or put into a playlist. An album or artist appears when at least one
+  of its songs is outside the library, and its count includes only those songs.
+- **Show → Recently played** lists the catalog music you played in the last 90 days that
+  Your library does not hold, last played first, to keep what you liked.
 - **Show → Everything on the server** lists all music in the library, also what other
   accounts imported or collected, so you can add it to your libraries. It is for browsing
   only, not a library your apps can use.
@@ -128,21 +105,19 @@ outside the library you chose. It appears once, and playing or opening it uses t
 
 ## Search the catalog
 
-**Search catalog**, at the top of the Collection page, finds catalog albums without an
-app. It helps when your app searches only on the device or browses by folders, and so never
-shows the catalog. Type an album or an artist, open an album to see its songs, and press
-**Add to my library**. Your app shows the album after its next sync, so refresh the app's
-library if it syncs rarely. Albums play in the app, not on this page.
+In **Search catalog**, look up a song, album or artist. Open an artist to browse
+releases or follow them if you use **New releases**. You can play a song and
+open its album when the catalog lists one. Choose **Add to my library** on the
+album. Your app shows it after its next sync.
 
-An album added this way joins your Shijhon library like an album you favorited, and it
-counts toward the [daily cap on adding](how-it-works.md#the-daily-cap-on-adding) when an
+An album added this way joins Your library whole, and it counts toward the [daily cap on adding](how-it-works.md#the-daily-cap-on-adding) when an
 administrator set one. Music with a declared open license shows its license and credit,
 and **Licenses and credits**, under **More**, lists all such albums in the library.
 
 ## Bulk changes
 
-Every library can be changed, Original imported library and your own imports included. A
-removed import stays out of that library and keeps its file. Removing music from a
+Every library can be changed, Your library and your own imports included. A removed import
+stays out of that library and keeps its file. Removing music from a
 library never deletes or moves files, and favorites, playlists and listening history stay.
 Large changes open a review first, while small ones start at once and offer Undo. **Back
 to browsing** returns to the view you came from, and each library lists its own **Recent
@@ -164,8 +139,8 @@ work.
 
 ## Optional custom libraries
 
-Choose **Change**, then **Create custom library**, and start from a copy of
-Original imported library, an empty selection or a copy of another library. Rename it,
+Choose **Change**, then **Create custom library**, and start from a copy of Your
+library, an empty selection or a copy of another library. Rename it,
 choose its songs, and switch apps to it with **Use in my apps** when it is ready. A
 library started empty opens on **Not in this library**, ready for choosing its music,
 and the library your apps use stays as it was.
@@ -179,12 +154,9 @@ back. Switch apps to another library before archiving the one they use.
 
 ## New releases
 
-**New releases**, under Music beside Collection, follows the artists you favorite and
-play most. Turn it on there, and their releases of the last 30 days that your library
-lacks come first among the newest albums in your apps. The page lists the same
-releases, the artists followed and when they were last checked.
+Turn on **Discovery → New releases** to see recent releases from your artists at the top of
+the newest albums in your apps. The page shows whom you follow and why. Choose
+**Always follow** or **Stop following** to override the automatic choices.
 
-Showing a new release brings nothing into your libraries. Once you play, favorite,
-rate or add it, it joins your Shijhon library like any catalog album, and leaves the list
-of new releases. The [details](how-it-works.md#new-releases) cover who is followed and
-when the catalog is asked.
+To hear one song from each release, make a [New from your artists
+mix](playlists.md#discovery-playlists). Favorite an album to keep it in Your library.

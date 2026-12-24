@@ -244,7 +244,7 @@ def test_pages_need_a_signed_in_admin(browser: Browser, world: DeliveryWorld) ->
 def test_personal_users_sign_in_and_wrong_passwords_are_refused(browser: Browser) -> None:
     accepted = browser.sign_in(LISTENER, LISTENER_PASSWORD)
     assert accepted.status_code == 303
-    assert accepted.headers["location"] == f"{PATH}/collection"
+    assert accepted.headers["location"] == f"{PATH}/home"
     assert browser.get("addons").status_code == 403
     assert browser.get("playlists").status_code == 200
     assert browser.post("sign-out", {"csrf": browser.csrf()}).status_code == 303
@@ -361,7 +361,7 @@ def test_every_page_names_its_author_its_license_and_its_source(
 
 
 def test_every_page_renders(admin: Browser) -> None:
-    assert admin.get("").headers["location"] == f"{PATH}/addons"
+    assert admin.get("").headers["location"] == f"{PATH}/home"
     for page, heading in PAGES.items():
         response = admin.get(page)
         assert response.status_code == 200, (page, response.text)
@@ -2411,11 +2411,11 @@ def test_every_form_needs_an_admin_session_and_its_token(
     ("target", "lands"),
     [
         (f"{PATH}/diagnostics", f"{PATH}/diagnostics"),
-        ("//evil.example/x", f"{PATH}/addons"),
-        ("https://evil.example/", f"{PATH}/addons"),
-        (f"{PATH}//evil.example", f"{PATH}/addons"),
-        (f"{PATH}\\evil", f"{PATH}/addons"),
-        ("/app/", f"{PATH}/addons"),
+        ("//evil.example/x", f"{PATH}/home"),
+        ("https://evil.example/", f"{PATH}/home"),
+        (f"{PATH}//evil.example", f"{PATH}/home"),
+        (f"{PATH}\\evil", f"{PATH}/home"),
+        ("/app/", f"{PATH}/home"),
     ],
 )
 def test_sign_in_returns_only_within_the_dashboard(

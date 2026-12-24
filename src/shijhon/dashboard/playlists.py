@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import csv
 import hashlib
 import json
 import secrets
@@ -16,24 +17,33 @@ from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 
 from shijhon.config import LOOPBACK_HOSTS
-from shijhon.dashboard import sections
+from shijhon.dashboard import editions, picker, sections
 from shijhon.dashboard.auth import Session
 from shijhon.dashboard.core import HEADERS
+from shijhon.dashboard.discovery import lead_artist
+from shijhon.dashboard.home import RELEASES, starters
 from shijhon.dashboard.playlist_imports import Pages as ImportPages
 from shijhon.dashboard.playlist_requests import Pages as RequestPages
-from shijhon.dashboard.playlist_requests import edits_view
+from shijhon.dashboard.playlist_requests import confirm_short, edits_view
 from shijhon.dashboard.saved import PLAYLIST_KEYS
 from shijhon.dashboard.times import day
-from shijhon.playlists.edits import forget, remembered
+from shijhon.matching.normalize import fold
+from shijhon.playlists import preview_edits
+from shijhon.playlists.edits import forget, keep, remembered
 from shijhon.playlists.model import (
     NO_SAVED_SIGN_IN,
     SIGN_IN_MESSAGES,
     Connection,
     Definition,
     PlaylistError,
+    Track,
 )
+from shijhon.playlists.presets import PRESETS, preset_definition
 from shijhon.playlists.repository import AI_FIELDS
 from shijhon.playlists.service import Playlists
+from shijhon.taste.genres import genres
+from shijhon.taste.steering import Settings
+from shijhon.taste.tuning import RELEASE_LIMIT
 
 if TYPE_CHECKING:
     from shijhon.dashboard.app import Dashboard
@@ -43,6 +53,8 @@ if TYPE_CHECKING:
 AGENT_CAN = {
     "create": "make playlists",
     "status": "check playlist jobs",
+    "steer": "steer suggestions",
+    "ratings": "read your ratings",
     "library": "read your library",
     "history": "read your listening history",
     "settings": "choose your AI model",
@@ -52,7 +64,20 @@ AGENT_CAN = {
 }
 
 
-LISTED = 100  # the account's Shijhon playlists listed, newest first
+LISTED = 100  # the account's Shijhon playlists listed, outstanding decisions first
+# Reading and dismissing notices have the same account, library and latest-run
+# boundaries as the playlist list. A failed earlier selection needs no action.
+_FAILURES = """
+    FROM playlist_failure_notices n
+    JOIN playlist_runs a ON a.id=n.run
+    JOIN playlist_mixes m ON m.id=a.mix
+    LEFT JOIN playlist_requests r ON r.id=m.id
+    LEFT JOIN playlist_imports i ON i.id=m.id
+    WHERE m.owner=? AND (r.id IS NULL OR r.library=?) AND (i.id IS NULL OR i.library=?)
+      AND a.state='failed' AND a.id=(
+          SELECT id FROM playlist_runs WHERE mix=m.id ORDER BY created DESC LIMIT 1
+      )
+"""
 UNFINISHED = ("queued", "generating", "publishing")  # work still running
 # A playlist's latest run, in a few words, when it says more than "it is in your apps".
 STATES = {
@@ -103,15 +128,41 @@ def allowed(scopes: str) -> str:
 
 
 def definition(form: dict[str, str]) -> Definition:
+    seeds = []
+    try:
+        for row in csv.reader(form.get("seed_songs", "").splitlines(), delimiter="|", strict=True):
+            if not row:
+                continue
+            if not 2 <= len(row) <= 4:
+                raise PlaylistError("Enter each song on its own line as Artist | Song | Album.")
+            seeds.append(dict(zip(("artist", "title", "album", "version"), row, strict=False)))
+    except csv.Error as exc:
+        raise PlaylistError("Check the song titles and their quotation marks.") from exc
+    preset = form.get("preset", "")
+    if preset and (preset not in PRESETS or form.get("new_from_artists") == "true"):
+        raise PlaylistError("Choose a mix from Made for you.")
+    defaults = preset_definition(preset) if preset else Definition()
+    refresh = form.get("refresh", "manual")
+    if refresh not in ("manual", "daily", "weekly"):
+        raise PlaylistError("Choose when to refresh the mix.")
     spec = Definition.model_validate(
         {
             "name": form.get("name", ""),
             "count": form.get("count", "30"),
-            "unfamiliar_percent": form.get("unfamiliar_percent", "70"),
-            "max_per_artist": form.get("max_per_artist", "2"),
-            "exclude_days": form.get("exclude_days", "14"),
-            "repeat_days": form.get("repeat_days", "28"),
-            "cadence": form.get("cadence", "weekly"),
+            "preset": preset,
+            "unfamiliar_percent": form.get("unfamiliar_percent", str(defaults.unfamiliar_percent)),
+            "new_from_artists": form.get("new_from_artists") == "true",
+            "seed_songs": seeds,
+            "seed_artists": [
+                line.strip() for line in form.get("seed_artists", "").splitlines() if line.strip()
+            ],
+            "exclude_genres": [
+                line.strip() for line in form.get("exclude_genres", "").splitlines() if line.strip()
+            ],
+            "max_per_artist": form.get("max_per_artist", str(defaults.max_per_artist)),
+            "exclude_days": form.get("exclude_days", str(defaults.exclude_days)),
+            "repeat_days": form.get("repeat_days", str(defaults.repeat_days)),
+            "cadence": refresh,
             "brief": form.get("brief", "") if form.get("ai") == "true" else "",
             "ai": form.get("ai") == "true",
             # Direct publication needs the controls shown by this form. A page
@@ -120,8 +171,8 @@ def definition(form: dict[str, str]) -> Definition:
             or form.get("review_before_publishing") == "true",
         }
     )
-    if form.get("enable") == "true" and not spec.interval:
-        raise PlaylistError("Choose every day or every week to enable regular refreshes.")
+    if spec.new_from_artists and spec.count > RELEASE_LIMIT:
+        raise PlaylistError(f"Choose up to {RELEASE_LIMIT} songs for New from your artists.")
     return spec
 
 
@@ -151,6 +202,8 @@ class Pages:
             Route("/playlists/forget", page(self.forget), methods=["POST"]),
             # Revoking an agent only takes access away: the session is enough (``agents``).
             Route("/playlists/agents", page(self.agents, verify=False), methods=["POST"]),
+            *editions.Pages(self).routes(),
+            *picker.Pages(self.dashboard).routes(),
             *RequestPages(self.dashboard).routes(),
             *ImportPages(self.dashboard).routes(),
             Route("/playlists/{mix}", page(self.detail), methods=["GET", "POST"]),
@@ -225,27 +278,69 @@ class Pages:
             "revoked": len(grants) - len(active),
         }
 
-    async def listing(self, owner: str) -> list[dict[str, Any]]:
-        """Every Shijhon playlist of the account in this library, newest first, however it
-        was made: as the agents' list_playlist_requests reads them."""
+    async def failures(self, owner: str, offset: int, limit: int) -> list[dict[str, Any]]:
+        service = self.service
+        library = service.requests.library
+        rows = await service.repo.store.fetchall(
+            "SELECT n.id, m.id AS mix, a.error, m.definition, count(*) OVER () AS total,"
+            " max(n.id) OVER () AS latest " + _FAILURES + " ORDER BY n.id DESC LIMIT ? OFFSET ?",
+            [owner, library, library, limit, offset],
+        )
+        failures = []
+        for row in rows:
+            spec = Definition.model_validate_json(row["definition"])
+            failures.append(
+                {
+                    "id": row["id"],
+                    "name": spec.name,
+                    "href": address(spec.mode, row["mix"]),
+                    "error": row["error"],
+                    "total": row["total"],
+                    "latest": row["latest"],
+                }
+            )
+        return failures
+
+    async def dismiss_failures(self, owner: str, notice: int, *, through: bool) -> int:
+        """A bulk dismissal stops at the last notice visible when the page loaded."""
+        service = self.service
+        library = service.requests.library
+        async with service.repo.store.transaction() as db:
+            cursor = await db.execute(
+                "DELETE FROM playlist_failure_notices WHERE id IN (SELECT n.id "  # noqa: S608
+                + _FAILURES
+                + " AND n.id BETWEEN ? AND ?)",
+                [owner, library, library, 1 if through else notice, notice],
+            )
+            return cursor.rowcount
+
+    async def listing(
+        self, owner: str, *, mixes: bool = False, home: bool = False, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """Show outstanding decisions before applying the page limit, even for old mixes."""
         service = self.service
         library = service.requests.library
         rows = await service.repo.store.fetchall(
             "SELECT m.id,m.definition,m.playlist_id,m.enabled,"
             " coalesce(r.creator,d.creator) AS creator,g.name AS agent,"
-            " (SELECT state FROM playlist_runs WHERE mix=m.id"
-            "  ORDER BY created DESC LIMIT 1) AS state,"
-            " (SELECT json_extract(data,'$.skipped') FROM playlist_runs WHERE mix=m.id"
-            "  ORDER BY created DESC LIMIT 1) AS missing"
+            " a.state,a.error, json_extract(a.data,'$.skipped') AS missing,"
+            " json_extract(a.data,'$.short') AS short, json_extract(a.data,'$.minimum') AS minimum,"
+            " json_array_length(a.data,'$.selected') AS found, m.due"
             " FROM playlist_mixes m"
+            " LEFT JOIN playlist_runs a ON a.id=(SELECT id FROM playlist_runs"
+            " WHERE mix=m.id ORDER BY created DESC LIMIT 1)"
             " LEFT JOIN playlist_requests r ON r.id=m.id"
             " LEFT JOIN playlist_imports i ON i.id=m.id"
             " LEFT JOIN playlist_discovery_requests d ON d.id=m.id"
             " LEFT JOIN playlist_agent_tokens g ON g.id=coalesce(r.creator,d.creator)"
             " WHERE m.owner=? AND (r.id IS NULL OR r.library=?)"
             " AND (i.id IS NULL OR i.library=?)"
-            " ORDER BY m.rowid DESC LIMIT ?",
-            [owner, library, library, LISTED + 1],
+            " AND (?=0 OR json_extract(m.definition,'$.mode')='discovery')"
+            " ORDER BY CASE WHEN a.state='preview' THEN 0"
+            " WHEN a.state='uncertain' OR (a.state='failed' AND NOT ?) THEN 1"
+            " WHEN ? AND json_extract(m.definition,'$.mode')='discovery' THEN 2 ELSE 3 END,"
+            " m.rowid DESC LIMIT ? OFFSET ?",
+            [owner, library, library, mixes, home, home, LISTED + 1, offset],
         )
         shown = []
         for row in rows:
@@ -260,7 +355,18 @@ class Pages:
                     "made": made(spec.mode, row["creator"], row["agent"]),
                     "count": spec.count if spec.mode != "import" else 0,
                     "state": STATES.get(state, ""),
+                    "new_music": spec.new_from_artists,
+                    "mix": spec.mode == "discovery",
+                    "preset": spec.preset,
+                    "preview": state == "preview",
+                    "short": bool(state == "preview" and row["short"]),
+                    "found": row["found"],
+                    "minimum": row["minimum"],
+                    "previous": bool(row["playlist_id"]),
+                    "due": row["due"],
+                    "error": row["error"] if state == "postponed" else "",
                     "attention": state in ("preview", "failed", "uncertain"),
+                    "failed": state == "failed",
                     "running": state in UNFINISHED,
                     "refreshes": CADENCES.get(spec.cadence, "") if row["enabled"] else "",
                     "missing": missing if isinstance(missing, int) and missing > 0 else 0,
@@ -316,6 +422,9 @@ class Pages:
         mix: dict[str, Any] | None = None,
         form: dict[str, str] | None = None,
         rules_form: dict[str, str] | None = None,
+        discovery: str = "",
+        prefill: dict[str, str] | None = None,
+        offset: int = 0,
     ) -> Response:
         service = self.service
         connection = await service.repo.connection(session.user_id)
@@ -325,14 +434,34 @@ class Pages:
                 error
                 or "A previous account's playlist settings must be forgotten before reconnecting."
             )
-        listed = await self.listing(connection.user_id) if connection and mix is None else []
+        listed = (
+            await self.listing(connection.user_id, mixes=bool(discovery), offset=offset)
+            if connection and mix is None and discovery != "settings"
+            else []
+        )
+        taste = getattr(service, "taste", None)
+        owner = session.user_id
+        prefs = await taste.steering.settings(owner) if taste and (mix or discovery) else Settings()
+        tags = {}
+        strengths = []
+        pending_hides: set[str] = set()
+        if taste and discovery == "settings":
+            tags = {e.item_id: e for e in await taste.steering.entries(owner) if e.kind == "genre"}
+            strengths = [(name, tags.get(fold(name))) for name, _ in await genres(taste, owner)]
+        releases = getattr(service, "new_releases", None)
+        follows = bool(releases and discovery == "mixes" and (await releases.status(owner)).enabled)
         runs = await service.repo.runs(mix["id"]) if mix else []
+        edits = await remembered(service.repo.store, mix["id"]) if mix else None
+        if mix and runs and taste:
+            pending_hides = await taste.steering.hidden_tracks(
+                owner, [Track.model_validate(t) for t in runs[0]["data"].get("selected", [])]
+            )
         learning = (
             edits_view(
                 runs[0]["data"].get("edits") if runs else None,
-                await remembered(service.repo.store, mix["id"]),
+                edits,
             )
-            if mix
+            if edits
             else None
         )
         chosen = connection or Connection.model_construct()
@@ -359,21 +488,53 @@ class Pages:
         choices = await service.ai_choices(session.user_id)
         spec = Definition.model_validate_json(mix["definition"]) if mix else Definition()
         rules_values = spec.model_dump()
-        rules_enabled = bool(mix and mix["enabled"])
+        rules_values.update(
+            preset=spec.preset,
+            seed_songs=picker.songs_text(spec.seed_songs),
+            seed_artists="\n".join(spec.seed_artists),
+            exclude_genres="\n".join(spec.exclude_genres),
+        )
+        if prefill and mix is None:
+            rules_values.update(prefill)
+        pending_refresh = any(
+            r["data"].get("enable_after")
+            and r["state"] in ("queued", "generating", "preview", "publishing", "uncertain")
+            for r in runs
+        )
+        rules_enabled = bool(mix and (mix["enabled"] or pending_refresh))
         if rules_form is not None:
             for key in rules_values:
                 if key in rules_form:
                     rules_values[key] = rules_form[key]
+            rules_values["new_from_artists"] = rules_form.get("new_from_artists") == "true"
+            if rules_values["preset"] not in PRESETS:
+                rules_values["preset"] = ""
             rules_values["ai"] = rules_form.get("ai") == "true"
             rules_values["review_before_publishing"] = (
                 rules_form.get("publication_mode") != "direct"
                 or rules_form.get("review_before_publishing") == "true"
             )
-            rules_enabled = rules_form.get("enable") == "true"
+            rules_enabled = rules_form.get("refresh", "manual") != "manual"
+            rules_values["cadence"] = rules_form.get("refresh", "manual")
         return await self.dashboard._render(
-            "playlists.html",
+            "discovery.html" if discovery else "playlists.html",
             session=session,
-            current="playlists",
+            current="discovery" if discovery or mix else "playlists",
+            discovery=discovery,
+            prefs=prefs,
+            preset_names=PRESETS,
+            starters=starters(listed, prefs) if discovery == "mixes" else [],
+            edition=await editions.current(service, mix) if mix else None,
+            preview_edits=preview_edits.controls(runs[0] if runs else None),
+            ready=bool(taste),
+            tags=strengths,
+            follows=follows,
+            new_music_key=secrets.token_hex(16),
+            notice=self.dashboard._flash_for(session, "settings")
+            if discovery == "settings"
+            else None,
+            leaves=edits.ids if edits else set(),
+            hidden=pending_hides,
             error=error,
             # A refused or missing saved sign-in: a new sign-in renews it.
             sign_in_again=error in SIGN_IN_MESSAGES,
@@ -415,41 +576,81 @@ class Pages:
             allowed_models="\n".join(shared.get("allowed_models", [])) if session.is_admin else "",
             listed=listed[:LISTED],
             more=len(listed) > LISTED,
+            previous=max(0, offset - LISTED) if offset else None,
+            following=offset + LISTED if len(listed) > LISTED else None,
             describing=await service.describing(connection, is_admin=session.is_admin),
-            new_mix_open=rules_form is not None and mix is None,
+            new_mix_open=(bool(prefill) or rules_form is not None) and mix is None,
             mix=mix,
             learning=learning,
             definition=spec,
             rules_definition=rules_values,
+            release_limit=RELEASE_LIMIT,
             rules_enabled=rules_enabled,
             request_key=(rules_form or {}).get("request_key") or secrets.token_hex(16),
             mix_version=version(mix["definition"]) if mix else "",
             runs=runs,
-            pending_refresh=any(
-                r["data"].get("enable_after")
-                and r["state"] in ("queued", "generating", "preview", "publishing", "uncertain")
-                for r in runs
+            pending_refresh=pending_refresh,
+            agent=await self.agent_access(session) if mix is None and not discovery else None,
+            local_ai=(
+                await self.local_ai_row()
+                if session.is_admin and mix is None and not discovery
+                else None
             ),
-            agent=await self.agent_access(session) if mix is None else None,
-            local_ai=(await self.local_ai_row() if session.is_admin and mix is None else None),
             cli_enabled=service.settings.allow_cli,
             history_days=service.settings.history_days,
         )
 
     async def index(self, request: Request, session: Session) -> Response:
         if request.method != "POST":
-            return await self.render(session)
+            start = request.query_params.get("offset", "0")[:7]
+            return await self.render(session, offset=int(start) if start.isdecimal() else 0)
         try:
             service = self.service
             connection = await self.owned_connection(session)
-            connection.require_history()
-            spec = definition(request.state.form)
             async with service.changes:
+                form = request.state.form
+                start = form.get("start")
+                card = start or (RELEASES if form.get("new_from_artists") == "true" else "")
+                if card:
+                    if card != RELEASES and card not in PRESETS:
+                        raise PlaylistError("Choose a mix from Made for you.")
+                    # Two tabs can show the same unstarted card. Only the first activates it.
+                    existing = await service.repo.store.fetchone(
+                        "SELECT id FROM playlist_mixes WHERE owner=? AND"
+                        " ((? AND json_extract(definition,'$.new_from_artists')=1)"
+                        " OR json_extract(definition,'$.preset')=?) ORDER BY rowid DESC LIMIT 1",
+                        [session.user_id, card == RELEASES, card],
+                    )
+                    if existing:
+                        return self.dashboard._see(f"/playlists/{existing['id']}")
+                if start:
+                    if start == RELEASES:
+                        spec = await self.rules(
+                            {
+                                "new_from_artists": "true",
+                                "publication_mode": "direct",
+                                "name": "New from your artists",
+                                "refresh": request.state.form.get("refresh", ""),
+                            },
+                            connection,
+                        )
+                    else:
+                        connection.require_history()
+                        if start in ("on_repeat", "rediscover", "hidden_gems") and service.taste:
+                            prefs = await service.taste.steering.settings(session.user_id)
+                            if prefs.stop_learning:
+                                raise PlaylistError(
+                                    "This mix needs listening history. Check Discovery settings."
+                                )
+                        spec = preset_definition(start)
+                else:
+                    spec = await self.rules(request.state.form, connection)
                 ident = await service.repo.create_discovery(
                     connection.user_id,
                     request.state.form.get("request_key", ""),
                     spec,
-                    enable_after=request.state.form.get("enable") == "true",
+                    enable_after=bool(start)
+                    or request.state.form.get("refresh", "manual") != "manual",
                 )
                 service.notify()
             return self.dashboard._see(f"/playlists/{ident}")
@@ -459,7 +660,30 @@ class Pages:
                 if isinstance(exc, PlaylistError)
                 else "Check the mix rules. A brief requires AI curation."
             )
-            return await self.render(session, error=error, rules_form=request.state.form)
+            return await self.render(
+                session,
+                error=error,
+                rules_form=None if request.state.form.get("start") else request.state.form,
+                discovery="mixes" if request.state.form.get("origin") == "discovery" else "",
+            )
+
+    async def rules(self, form: dict[str, str], connection: Connection) -> Definition:
+        if form.get("new_from_artists") == "true":
+            releases = self.service.new_releases
+            if (
+                not releases
+                or not self.service.taste
+                or not (await releases.status(connection.user_id)).enabled
+            ):
+                raise PlaylistError("Turn on release checks on New releases first.")
+            prefs = await self.service.taste.steering.settings(connection.user_id)
+            cadence = "daily" if prefs.new_music == "rolling" else "weekly"
+            if form.get("refresh", "manual") not in ("manual", cadence):
+                raise PlaylistError("The release schedule changed. Reload the page.")
+            form = {**form, "refresh": cadence}
+        else:
+            connection.require_history()
+        return definition(form)
 
     async def history_key(
         self, form: dict[str, str], old: Connection, source: str, user: str
@@ -586,10 +810,17 @@ class Pages:
             # A key in use that is new, or that Last.fm refused, is asked about once: the
             # page then says so when Last.fm refuses it (``key_refused``).
             await service.history.recheck(connection)
-            return self.dashboard._see("/playlists")
+            return self.dashboard._see(
+                "/discovery/settings" if form.get("origin") == "discovery" else "/playlists"
+            )
         except (PlaylistError, ValidationError) as exc:
             error = str(exc) if isinstance(exc, PlaylistError) else "Check the connection fields."
-            return await self.render(session, error=error, form=form)
+            return await self.render(
+                session,
+                error=error,
+                form=form,
+                discovery="settings" if form.get("origin") == "discovery" else "",
+            )
 
     async def private_ai(self, request: Request, session: Session) -> Response:
         if not session.is_admin:
@@ -715,16 +946,23 @@ class Pages:
             async with service.changes:
                 mix = await service.repo.mix(request.path_params["mix"], connection.user_id)
                 if Definition.model_validate_json(mix["definition"]).mode != "discovery":
+                    mix = None
                     raise PlaylistError("Use this request's Describe a playlist page.")
                 if request.method == "POST":
                     if request.state.form.get("version") != version(mix["definition"]):
                         raise PlaylistError("This mix changed. Reload the page before saving.")
                     active = await service.repo.runs(mix["id"])
+                    preview_edits.protect(active)
                     if any(r["state"] in ("publishing", "uncertain") for r in active):
                         raise PlaylistError(
                             "Finish checking the current publication before changing the mix."
                         )
-                    spec = definition(request.state.form)
+                    spec = await self.rules(request.state.form, connection)
+                    if (
+                        spec.new_from_artists
+                        != Definition.model_validate_json(mix["definition"]).new_from_artists
+                    ):
+                        raise PlaylistError("Reload the mix before changing its rules.")
                     await service.repo.store.execute(
                         "UPDATE playlist_runs SET state='discarded' WHERE mix=?"
                         " AND state IN ('queued','generating','preview')",
@@ -736,7 +974,7 @@ class Pages:
                     )
                     await service.repo.enqueue(
                         mix["id"],
-                        enable_after=request.state.form.get("enable") == "true",
+                        enable_after=request.state.form.get("refresh", "manual") != "manual",
                         actor="",  # (the owner's: ``Requests.guard``)
                     )
                     service.notify()
@@ -760,9 +998,18 @@ class Pages:
         mix: dict[str, Any] | None = None
         try:
             connection = await self.owned_connection(session)
+            if request.state.form.get("action") in ("remove", "replace", "undo_remove"):
+                ident = request.path_params["mix"]
+                current = await service.repo.mix(ident, connection.user_id)
+                if Definition.model_validate_json(current["definition"]).mode != "discovery":
+                    raise PlaylistError("Use this request's Describe a playlist page.")
+                mix = current
+                await preview_edits.edit(service, connection, ident, request.state.form)
+                return self.dashboard._see(f"/playlists/{ident}")
             async with service.changes:
                 mix = await service.repo.mix(request.path_params["mix"], connection.user_id)
                 if Definition.model_validate_json(mix["definition"]).mode != "discovery":
+                    mix = None
                     raise PlaylistError("Use this request's Describe a playlist page.")
                 form = request.state.form
                 action = form.get("action")
@@ -785,17 +1032,54 @@ class Pages:
                             "UPDATE playlist_mixes SET enabled=1,due=? WHERE id=?",
                             [time.time() + spec.interval, mix["id"]],
                         )
+                elif action == "delete":
+                    if form.get("version") != version(mix["definition"]):
+                        raise PlaylistError("Reload the mix before deleting it.")
+                    active = await service.repo.runs(mix["id"])
+                    preview_edits.protect(active)
+                    if any(r["state"] in (*UNFINISHED, "uncertain") for r in active):
+                        raise PlaylistError("Finish the current run before deleting this mix.")
+                    await service.repo.store.execute(
+                        "DELETE FROM playlist_mixes WHERE owner=? AND id=?",
+                        [session.user_id, mix["id"]],
+                    )
+                    return self.dashboard._see("/discovery")
                 elif action == "forget_edits":
                     await forget(service.repo.store, mix["id"])
                 else:
                     run = await service.repo.run(form.get("run", ""))
                     if run["mix"] != mix["id"]:
                         raise PlaylistError("That run does not belong to this mix.")
+                    preview_edits.check_revision(run, form)
                     # The owner publishes or rechecks with their own authority, also a run
                     # of a mix an agent made or asked for (and was disconnected since).
                     run["data"]["actor"] = ""
-                    if action == "publish" and run["state"] == "preview":
-                        run["data"]["enable_after"] = form.get("enable") == "true"
+                    if action in ("leave", "undo_leave", "hide_song", "hide_artist"):
+                        await self.change_track(session.user_id, mix["id"], run, form)
+                    elif (
+                        action == "loosen"
+                        and run["state"] == "preview"
+                        and run["data"].get("loosen")
+                    ):
+                        await service.loosen(session.user_id, run["id"])
+                    elif action == "publish" and run["state"] == "preview":
+                        if run["data"].get("clear_inbox") and form.get("clear") != "yes":
+                            raise PlaylistError("Confirm clearing this inbox before publishing.")
+                        confirm_short(form, run["data"])
+                        schedule = Definition.model_validate_json(mix["definition"]).cadence
+                        refresh = form.get("refresh", "manual")
+                        current_refresh = (
+                            schedule
+                            if mix["enabled"] or run["data"].get("enable_after")
+                            else "manual"
+                        )
+                        if form.get("original_refresh", refresh) != current_refresh:
+                            raise PlaylistError(
+                                "The refresh schedule changed. Reload this preview."
+                            )
+                        if refresh not in ("manual", schedule):
+                            raise PlaylistError("Choose when to refresh the mix.")
+                        run["data"]["enable_after"] = refresh != "manual"
                         if not run["data"]["enable_after"]:
                             await service.repo.store.execute(
                                 "UPDATE playlist_mixes SET enabled=0 WHERE id=?", [mix["id"]]
@@ -804,7 +1088,7 @@ class Pages:
                     elif (
                         action == "recheck"
                         and run["state"] in ("failed", "uncertain")
-                        and run["data"].get("selected")
+                        and (run["data"].get("selected") or run["data"].get("clear_inbox"))
                     ):
                         if Definition.model_validate(
                             run["data"]["definition"]
@@ -831,3 +1115,49 @@ class Pages:
             return self.dashboard._see(f"/playlists/{mix['id']}")
         except PlaylistError as exc:
             return await self.render(session, error=str(exc), mix=mix)
+
+    async def change_track(
+        self, owner: str, mix: str, run: dict[str, Any], form: dict[str, str]
+    ) -> None:
+        """Use only the owner's saved selection for song identities and credits."""
+        service = self.service
+        data = run["data"]
+        selected = data.get("selected", [])
+        pos = form.get("position", "")
+        if (
+            run["state"] not in ("published", "preview")
+            or not pos.isdecimal()
+            or len(pos) > 3
+            or int(pos) >= len(selected)
+            or (await service.repo.runs(mix))[0]["id"] != run["id"]
+        ):
+            raise PlaylistError("Check the latest selection for this mix.")
+        index = int(pos)
+        track = Track.model_validate(selected[index])
+        action = form["action"]
+        if action == "leave":
+            async with service.repo.store.transaction() as db:
+                await keep(db, mix, "dashboard:" + run["id"], time.time(), [track], [])
+        elif action == "undo_leave":
+            await forget(service.repo.store, mix, [track.id])
+        elif service.taste:
+            native_ids = data.get("native_ids", [])
+            native = native_ids[index] if index < len(native_ids) else ""
+            if action == "hide_artist":
+                artist = await lead_artist(service.taste, owner, track, native)
+                if not artist:
+                    raise PlaylistError("This song's artist could not be identified yet.")
+                await service.taste.steering.steer(
+                    owner, "hide", "artist", artist, source="dashboard", name=track.artist
+                )
+            else:
+                await service.taste.steering.steer(
+                    owner,
+                    "hide",
+                    "song",
+                    track.id,
+                    source="dashboard",
+                    name=f"{track.title} · {track.artist}",
+                )
+        else:
+            raise PlaylistError("Discovery is starting.")

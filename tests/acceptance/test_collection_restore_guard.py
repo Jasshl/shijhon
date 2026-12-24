@@ -55,7 +55,7 @@ def test_archiving_approved_target_while_engine_waits_publishes_nothing_and_can_
                             target = await collection.create_profile(
                                 owner, "Guard target", start="empty"
                             )
-                            assert (await collection.profile(owner))["selection_id"] == "all"
+                            assert (await collection.profile(owner))["selection_id"] == "library"
                             operation = await collection.prepare(
                                 owner,
                                 "1",
@@ -106,7 +106,7 @@ def test_archiving_approved_target_while_engine_waits_publishes_nothing_and_can_
                 assert listing["rows"][0]["item_key"] == key
                 assert listing["rows"][0]["available_tracks"] == 1
                 assert listing["rows"][0]["saved"] == 1
-                assert (await collection.profile(owner))["selection_id"] == "all"
+                assert (await collection.profile(owner))["selection_id"] == "library"
                 count = await store.fetchone("SELECT count(*) n FROM placeholders")
                 assert count is not None and count["n"] == 1
                 assert len(world.placeholder_files()) == 1

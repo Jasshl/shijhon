@@ -87,12 +87,12 @@ def test_apps_get_library_lists_without_anyone_signing_in(world: DeliveryWorld) 
 
 def test_each_account_keeps_its_own_library_choice(world: DeliveryWorld) -> None:
     """The index the service account prepared is the library's; what each account sees is
-    still its own choice: the household member's Shijhon library holds nothing yet."""
+    still its own choice: the household member's empty custom library holds nothing."""
     listener_id = str(world.nd.login(*LISTENER)["id"])
 
     async def choose(profile: str) -> None:
         await world.services.store.execute(
-            "INSERT INTO collection_preferences VALUES (?,?,0) ON CONFLICT(owner_id)"
+            "INSERT INTO collection_preferences VALUES (?,?,0,'whole') ON CONFLICT(owner_id)"
             " DO UPDATE SET active_profile_id=excluded.active_profile_id",
             [listener_id, profile],
         )
@@ -101,10 +101,13 @@ def test_each_account_keeps_its_own_library_choice(world: DeliveryWorld) -> None
     admin = world.client()
     try:
         answered(listener, "getAlbumList2", {"type": "newest"}, "json")
-        world.server.call(lambda: choose("shijhon"))
+        empty = world.server.call(
+            lambda: world.services.collection.profiles.create(listener_id, "Empty", start="empty")
+        )
+        world.server.call(lambda: choose(empty))
         assert album_titles(listener) == set()
         assert {"Glass Weather", "Tidewater Signals"} <= album_titles(admin)
-        world.server.call(lambda: choose("all"))
+        world.server.call(lambda: choose("library"))
         assert {"Glass Weather", "Tidewater Signals"} <= album_titles(listener)
     finally:
         listener.close()
@@ -114,6 +117,7 @@ def test_each_account_keeps_its_own_library_choice(world: DeliveryWorld) -> None
 def test_music_added_to_the_folder_joins_the_lists_by_itself(world: DeliveryWorld) -> None:
     refresher = world.services.collection_refresh
     assert refresher is not None
+    world.wait_for_index()  # the addition must come after the initial snapshot
     write_album(world.nd.music, LATER)
     world.nd.scan()
 
@@ -154,6 +158,7 @@ def test_shijhon_s_own_files_start_no_full_refresh_and_someone_else_s_do(
         if refresher._updated_at != before:
             refreshes.append(refresher._updated_at)
 
+    world.wait_for_index()  # this can be the first test on its worker
     world.server.call(look)  # (whatever is pending from earlier tests)
     refreshes.clear()
     write_album(

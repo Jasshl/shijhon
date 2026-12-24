@@ -48,7 +48,8 @@ CREATE TABLE playlist (id TEXT, name TEXT, owner_id TEXT);
 CREATE TABLE playlist_tracks (id INTEGER, playlist_id TEXT, media_file_id TEXT);
 CREATE TABLE bookmark (user_id TEXT, item_id TEXT, comment TEXT, position INTEGER);
 CREATE TABLE playqueue (id TEXT, user_id TEXT, current TEXT, items TEXT);
-CREATE TABLE share (id TEXT, user_id TEXT, description TEXT, resource_ids TEXT);
+CREATE TABLE share (id TEXT, user_id TEXT, description TEXT, resource_ids TEXT,
+    expires_at TEXT);
 CREATE TABLE scrobbles (media_file_id TEXT, user_id TEXT, submission_time INTEGER);
 CREATE TABLE media_file (id TEXT, path TEXT, title TEXT, missing INTEGER, album_id TEXT,
                          artist_id TEXT, album_artist_id TEXT, lyrics TEXT);
@@ -61,7 +62,7 @@ INSERT INTO playlist VALUES ('pl1', 'a private playlist name', 'user-1');
 INSERT INTO playlist_tracks VALUES (1, 'pl1', 's2');
 INSERT INTO bookmark VALUES ('user-1', 's3', 'a private comment', 7);
 INSERT INTO playqueue VALUES ('q1', 'user-1', 's4', 's4,s5');
-INSERT INTO share VALUES ('SHARE-LINK-KEY', 'user-1', 'a private description', 'pl1');
+INSERT INTO share VALUES ('SHARE-LINK-KEY', 'user-1', 'a private description', 'pl1', NULL);
 INSERT INTO scrobbles VALUES ('s6', 'user-1', 1), ('s6', 'user-1', 2);
 INSERT INTO media_file VALUES ('s1', 'a/1.flac', 'One', 0, 'al1', 'ar1', 'ar1', 'words');
 INSERT INTO album VALUES ('al1', 'Album', 'Artist', 'ar1', 'private notes');
@@ -97,9 +98,10 @@ def test_the_export_holds_only_what_the_checks_read(tmp_path: Path) -> None:
     assert tables.pop(META) == ["format", "snapshot_at", "answers", "source"]
     assert tables == {table: list(columns) for table, (columns, _) in COPIED.items()}
     assert conn.execute("SELECT * FROM shijhon_usage_export").fetchall() == [
-        (1, taken.at, "", taken.source)
+        (2, taken.at, "", taken.source)
     ]
-    assert conn.execute("SELECT * FROM scrobbles").fetchall() == [("s6",)]  # each song once
+    # each song once, at its latest play
+    assert conn.execute("SELECT * FROM scrobbles").fetchall() == [("s6", 2)]
     conn.close()
     content = out.read_bytes()
     for secret in PRIVATE:  # no users, no secrets, no share keys, no names

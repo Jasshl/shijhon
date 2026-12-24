@@ -1,0 +1,156 @@
+{% macro tabs(prefix, current) %}
+<link rel="stylesheet" href="{{ prefix }}/static/discovery.css">
+<nav class="subnav discovery-nav" aria-label="Discovery pages">
+  {% for key, path, label in [('mixes','discovery','Mixes'), ('taste','discovery/taste','Your taste'), ('releases','new-releases','New releases'), ('settings','discovery/settings','Settings')] %}
+  <a href="{{ prefix }}/{{ path }}"{% if current == key %} aria-current="page"{% endif %}>{{ label }}</a>
+  {% endfor %}
+</nav>
+{% endmacro %}
+
+{% macro level(prefix, csrf, kind, key, name, entry) %}
+<form method="post" class="discovery-actions" action="{{ prefix }}/discovery/steer" aria-label="Suggestions for {{ name }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="kind" value="{{ kind }}">
+  <input type="hidden" name="item" value="{{ key }}">
+  <input type="hidden" name="name" value="{{ name }}">
+  {% if entry %}<input type="hidden" name="entry" value="{{ entry.id }}">{% endif %}
+  {% for action, label in [('boost', 'Boost'), ('turn_off', 'Less')] %}
+  {% set active = entry and entry.action == action %}
+  <button class="btn-small" name="action" value="{{ 'undo' if active else action }}" aria-pressed="{{ 'true' if active else 'false' }}">{{ label }}</button>
+  {% endfor %}
+  {% if kind == 'artist' %}<button class="btn-quiet btn-small" name="action" value="hide">Hide</button>{% endif %}
+</form>
+{% endmacro %}
+
+{% macro shortfall(found, total, needed, previous, why='') %}
+<p>Found {{ found }} of {{ total }} songs. This playlist needs {{ needed }} to publish automatically.{% if previous %} Your apps keep the last playlist.{% endif %}{% if why %} {{ why }}{% endif %}</p>
+{% endmacro %}
+
+{% macro publish(data) %}
+  {% if data.get('clear_inbox') %}
+    <input type="hidden" name="clear" value="yes">
+    <button class="btn-primary" name="action" value="publish">Clear this inbox in my apps</button>
+  {% elif data.get('short') %}
+    {% if data.selected %}
+    <input type="hidden" name="confirm_count" value="{{ data.selected|length }}">
+    <button class="btn-primary" name="action" value="publish">Publish {{ data.selected|length }} song{{ 's' if data.selected|length != 1 }}</button>
+    {% endif %}
+  {% else %}
+    <button class="btn-primary" name="action" value="publish">Publish playlist</button>
+  {% endif %}
+{% endmacro %}
+
+{% macro refresh(cadence, enabled, fixed=false) %}
+<label>Refresh<select name="refresh">
+  {% for key, label in [('manual','Manual'),('daily','Daily'),('weekly','Weekly')] %}
+    {% if not fixed or key == 'manual' or key == cadence %}
+    <option value="{{ key }}"{% if key == (cadence if enabled else 'manual') %} selected{% endif %}>{{ label }}</option>
+    {% endif %}
+  {% endfor %}
+</select></label>
+{% endmacro %}
+
+{% macro picker(spec) %}
+<div class="mix-wide mix-picker" data-picker="{{ prefix }}/discovery/picker"{% if spec.preset in ['on_repeat', 'rediscover'] %} data-show-for="preset" data-values=""{% endif %}>
+  <div data-picker-tools hidden>
+    <div class="picker-selected" role="group" aria-label="Starting points" data-selected></div>
+    <template data-preview>
+      <a class="btn btn-small btn-quiet song-preview" data-song-preview title="Play">
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M5 2.8v14.4L17 10z"/></svg>
+      </a>
+    </template>
+    <div class="picker-search">
+      <label>Start from artists or songs
+        <input type="search" data-query maxlength="200" placeholder="Name or title" autocomplete="off">
+      </label>
+      <button type="button" data-search>Search</button>
+    </div>
+    <p class="field-help">Search your collection and the catalog.</p>
+    <p class="field-help" data-status role="status"></p>
+    <div class="picker-results" data-results></div>
+  </div>
+  <details class="form-more" data-manual open>
+    <summary>Type or paste artists and songs</summary>
+    {% if spec.preset in ['on_repeat', 'rediscover'] %}<noscript><p class="field-help">Select “Use custom rules” to choose starting points.</p></noscript>{% endif %}
+    <div class="mix-fields">
+      <label>Artists<textarea name="seed_artists" rows="2" placeholder="One artist per line">{{ spec.seed_artists }}</textarea></label>
+      <label>Songs<textarea name="seed_songs" rows="2" placeholder="Artist | Song | Album">{{ spec.seed_songs }}</textarea></label>
+    </div>
+    <p class="field-help">Up to 20 artists and 20 songs, one per line. Separate the artist and song with a vertical bar. Album is optional.</p>
+  </details>
+</div>
+{% endmacro %}
+
+{% macro rules(spec, refresh_enabled=false) %}
+<link rel="stylesheet" href="{{ prefix }}/static/picker.css">
+<input type="hidden" name="publication_mode" value="direct">
+<div class="mix-fields">
+  <label>Playlist name<input name="name" value="{{ spec.name }}" required maxlength="100"></label>
+  <label>{{ 'At most' if spec.new_from_artists else 'Tracks' }}<input name="count" type="number" min="1" max="{{ release_limit if spec.new_from_artists else 100 }}" value="{{ spec.count }}" required></label>
+  {% if spec.new_from_artists %}
+  <input type="hidden" name="new_from_artists" value="true">
+  {{ refresh('daily' if prefs.new_music == 'rolling' else 'weekly', refresh_enabled, true) }}
+  {% else %}
+  {{ refresh(spec.cadence, refresh_enabled) }}
+  <div class="mix-wide mix-fields">
+    {% if spec.preset in preset_names %}
+    <label>Mix rules<select name="preset">
+      <option value="{{ spec.preset }}" selected>{{ preset_names[spec.preset] }}</option>
+      <option value="">Use custom rules</option>
+    </select></label>
+    {% endif %}
+    <label>Maximum songs per artist<input name="max_per_artist" type="number" min="1" max="10" value="{{ spec.max_per_artist }}" required><span class="field-help">Choose fewer songs per artist for more variety.</span></label>
+    <label class="adventure"{% if spec.preset in preset_names and spec.preset != 'daily_mix' %} data-show-for="preset" data-values=""{% endif %}>How adventurous?
+      <select name="unfamiliar_percent" data-adventure>
+      {% if spec.unfamiliar_percent|int not in [20,35,50,70,85] %}<option value="{{ spec.unfamiliar_percent }}" selected>{{ spec.unfamiliar_percent }}% from new artists</option>{% endif %}
+      {% for n, label in [(20,'Familiar'), (35,'Mostly familiar'), (50,'Balanced'), (70,'Mostly new'), (85,'Adventurous')] %}
+        <option value="{{ n }}"{% if spec.unfamiliar_percent|int == n %} selected{% endif %}>{{ label }} · {{ n }}% from new artists</option>
+      {% endfor %}
+      </select>
+      {% if spec.preset in preset_names and spec.preset != 'daily_mix' %}<noscript><span class="field-help">Applies only with custom rules.</span></noscript>{% endif %}
+    </label>
+  </div>
+  {{ picker(spec) }}
+  {% endif %}
+  <div class="mix-wide mix-options">
+    <div><label class="mix-check"><input name="review_before_publishing" type="checkbox" value="true"{% if spec.review_before_publishing %} checked{% endif %}> Review before publishing</label><p class="field-help">Preview each selection, including scheduled refreshes, before it goes to your apps.</p></div>
+    {% if not spec.new_from_artists %}<div><label class="mix-check"><input name="ai" type="checkbox" value="true"{% if spec.ai %} checked{% endif %}> Use AI curation</label><p class="field-help">The AI chooses songs to fit your brief.</p></div>{% endif %}
+  </div>
+  {% if not spec.new_from_artists %}<label class="mix-wide" data-show-for="ai" data-values="true">Music brief<textarea name="brief" rows="3" maxlength="2000" placeholder="Melodic, adventurous music for an evening walk">{{ spec.brief }}</textarea></label>{% endif %}
+</div>
+<details class="form-more"><summary>Advanced settings</summary>
+  <div class="mix-fields">
+    {% if not spec.new_from_artists %}
+    <label>Leave out music heard in the last (days)<input name="exclude_days" type="number" min="0" max="365" value="{{ spec.exclude_days }}" required></label>
+    <label>Leave out this mix’s earlier songs for (days)<input name="repeat_days" type="number" min="0" max="365" value="{{ spec.repeat_days }}" required></label>
+    {% endif %}
+    <label class="mix-wide">Never include these genres<textarea name="exclude_genres" rows="2" placeholder="One genre per line">{{ spec.exclude_genres }}</textarea><span class="field-help">Applies only to this mix. Enter up to 20 genres.</span></label>
+  </div>
+</details>
+<p class="field-help">Publishing puts the playlist in your apps. It adds nothing to Your library.</p>
+{% endmacro %}
+
+{% macro sources() %}
+<section class="group" aria-labelledby="connection-title">
+  <div class="group-head"><h2 id="connection-title">Your connection</h2><p class="group-help">Connected as {{ user }} with your sign-in.</p></div>
+  <form class="rows playlist-form" method="post" action="{{ prefix }}/playlists/connection">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if discovery %}<input type="hidden" name="origin" value="discovery">{% endif %}
+    <div class="mix-fields">
+      {% if key_refused %}<p class="notice notice-warn mix-wide" role="status">Last.fm refuses this key because the key's account does not have Last.fm Pro. The free choices are Shijhon’s play log, Navidrome’s plays or ListenBrainz for listening history, ListenBrainz or Navidrome's own for similar songs, and MusicBrainz for tags.</p>{% endif %}
+      <label>Listening history<select name="listens_source">{% for key, label in [('shijhon', 'Shijhon’s play log'),('navidrome', "Navidrome's plays"),('listenbrainz','ListenBrainz'),('lastfm','Last.fm (needs Last.fm Pro)')] %}<option value="{{ key }}"{% if listens_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><span class="field-help">For discovery mixes and agents with access. Imports start with {{ history_days }} days of listens.</span></label>
+      <label data-show-for="listens_source" data-values="listenbrainz">ListenBrainz username<input name="listenbrainz_user" value="{{ listenbrainz_user }}" maxlength="100" data-required-for="listens_source" data-required-values="listenbrainz"><span class="field-help">Its public listens are read.</span></label>
+      <label data-show-for="listens_source" data-values="lastfm">Last.fm username<input name="history_user" value="{{ history_user }}" maxlength="100" data-required-for="listens_source" data-required-values="lastfm"></label>
+      <label>Similar songs<select name="similar_source">{% for key, label in [('listenbrainz','ListenBrainz'),('navidrome', "Navidrome's own"),('lastfm','Last.fm (needs Last.fm Pro)')] %}<option value="{{ key }}"{% if similar_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><span class="field-help">For {% if radio %}radio and similar artists in your apps, {% endif %}discovery mixes and agents.<span data-show-for="similar_source" data-values="navidrome"> Navidrome's own covers music in your library.</span></span></label>
+      <label>Tags<select name="tags_source">{% for key, label in [('musicbrainz','MusicBrainz'),('lastfm','Last.fm (needs Last.fm Pro)'),('none','None')] %}<option value="{{ key }}"{% if tags_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><span class="field-help">Describe songs for described playlists and agents.</span></label>
+      {% if not listening %}<p class="field-help mix-wide" data-show-for="listens_source similar_source tags_source" data-values="listenbrainz musicbrainz">ListenBrainz is turned off on this server. Until an administrator turns it on, ListenBrainz listens and MusicBrainz tags give nothing, and similar songs come from Navidrome's own.</p>{% endif %}
+      <label data-show-for="listens_source similar_source tags_source" data-values="lastfm">Last.fm API key source<select name="history_source">{% for key, label in [('navidrome', "Navidrome's key"),('manual','An API key')] %}<option value="{{ key }}"{% if history_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+      <div class="mix-wide" data-show-for="listens_source similar_source tags_source" data-values="lastfm">
+        <p class="field-help" data-show-for="history_source" data-values="navidrome">Shijhon reads the Last.fm key set up in Navidrome when you save.</p>
+        <label data-show-for="history_source" data-values="manual">Last.fm API key<input type="password" name="history_key" autocomplete="off">{% if saved_history_source == 'manual' %}<span class="field-help">Blank keeps the saved key.</span>{% endif %}</label>
+      </div>
+    </div>
+    <div class="form-actions"><button>Save connection</button></div>
+  </form>
+</section>
+{% endmacro %}

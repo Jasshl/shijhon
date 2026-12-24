@@ -38,6 +38,7 @@ OWNED = {
 def owned(navidrome: NavidromeInstance) -> dict[str, list[Path]]:
     files = {key: write_album(navidrome.music, album) for key, album in OWNED.items()}
     navidrome.scan(full=True)
+    navidrome.wait_artwork()  # the covers' IDs settle after the scan
     return files
 
 
@@ -90,6 +91,7 @@ async def test_fill_leaves_owned_presentation(
         )
         assert not (folder / "cover.jpg").exists()
 
+    navidrome.wait_artwork()
     after = presentation(navidrome, target)
     new_songs = set(after.pop("songs")) - set(before["songs"])
     assert len(new_songs) == 2

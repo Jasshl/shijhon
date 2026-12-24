@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -588,7 +589,13 @@ def test_new_standalone_intent_and_pause_survive_initial_authorization(
                 await service.repo.update(run, "published", data)
 
             service.client.validate = validate
-            service.generate = AsyncMock(return_value={"selected": []})
+            saved = await service.repo.mix(ident, "owner")
+            service.generate = AsyncMock(
+                return_value={
+                    "definition": json.loads(saved["definition"]),
+                    "selected": [Track(id="dawn", title="Dawn", artist="Meadow").model_dump()],
+                }
+            )
             service.publish = publish
             await service.process(run_id)
             assert (await service.repo.run(run_id))["state"] == "published"

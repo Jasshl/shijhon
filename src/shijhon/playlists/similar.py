@@ -133,7 +133,7 @@ class Similarity:
                 return Listed(await listening.similar_artists(artist, await titles(), limit))
             except ListeningUnavailable:
                 raise SimilarUnavailable from None
-        names = await self._lastfm_artists(key, artist, limit)
+        names = await self.lastfm_artists(key, artist, limit)
         known = listening.known_artists(artist) if listening is not None else None
         waiting = listening is not None and known is None
         return Listed(in_turn([names, list(known or ())], fold)[:limit], waiting)
@@ -168,7 +168,7 @@ class Similarity:
                 found.setdefault(pair)
         return list(found)[:limit]
 
-    async def _lastfm_artists(self, key: SecretStr, artist: str, limit: int) -> list[str]:
+    async def lastfm_artists(self, key: SecretStr, artist: str, limit: int) -> list[str]:
         data = await self._ask(key, "artist.getSimilar", artist=artist, limit=limit)
         similar = data.get("similarartists") if data is not None else {}
         if not isinstance(similar, dict):

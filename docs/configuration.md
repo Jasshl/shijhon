@@ -124,7 +124,7 @@ On the dashboard's Catalog page.
 | `[search] budget_seconds` (8) | The longest a search, the page of an artist in your library, an artist's top songs or a radio waits for the catalog ([catalogs.md](catalogs.md#a-catalog-that-answers-slowly)). 120 at most |
 | `[search] radio_max_age_days` (1) | Saved radios and artists' similar artists are refreshed in the background after this many days ([how-it-works.md](how-it-works.md#radio-and-similar-artists)) |
 | `[search] radio_varied_picks` (on) | An app that asks a saved radio for fewer songs than it holds gets a random pick of its most similar songs. Off: the radio's first songs, in order |
-| `[search] radio` (on) | Radio and similar artists of songs, albums and artists, in your library or only in the catalog, from the source of similar songs each person chose on the Playlists page ([how-it-works.md](how-it-works.md#radio-and-similar-artists)). Off: Navidrome's own answer (empty for music that is only in the catalog). Set in the configuration file or the environment |
+| `[search] radio` (on) | Radio and similar artists of songs, albums and artists, in your library or only in the catalog, from the source of similar songs each person chose in **Discovery → Settings** ([how-it-works.md](how-it-works.md#radio-and-similar-artists)). Off: Navidrome's own answer (empty for music that is only in the catalog). Set in the configuration file or the environment |
 
 More catalogs for the artist lists, and a report of what the artist lists would write
 before they write anything, are in the
@@ -169,7 +169,7 @@ On the dashboard's ListenBrainz page. ListenBrainz gives similar songs and artis
 ones its listeners play together, to radio and similar artists, discovery mixes and agents
 ([how it works](how-it-works.md#radio-and-similar-artists)). It also gives MusicBrainz's
 tags of songs, and the listening history of people who choose their ListenBrainz listens
-on the Playlists page. It is on by default and needs no setup or account. Only artist and
+in **Discovery → Settings**. It is on by default and needs no setup or account. Only artist and
 song names, the MusicBrainz IDs ListenBrainz gives for them and the usernames people enter
 for their listens are sent ([privacy](privacy-and-security.md#network)). These settings
 apply at once.
@@ -197,6 +197,7 @@ settings apply at once.
 | `usage_export` (on) | The cleanup asked for a new usage export and none arrived in time |
 | `import_review` (on) | A music import is checked and waits for its person's review |
 | `playlist_refresh` (on) | A playlist's scheduled refresh failed, which pauses its refreshes |
+| `short_mix` (off) | Too few songs matched a playlist and its selection is waiting for review |
 | `snapshot_skipped` (on) | A start upgraded the database without the snapshot `upgrade_snapshots` asks for, because the snapshot could not be written ([upgrades](deployment.md#upgrades)) |
 
 Each of these is sent once when it begins, and not again while it lasts. When it ends and
@@ -237,7 +238,7 @@ address.
   an admin there, to create the service account. Accounts Navidrome has already are kept,
   with their passwords.
 - `shijhon carry-over`: shows the catalog albums carried over at the upgrade to schema 24
-  and who has them; `--account <name>` gives them to that Navidrome account's Shijhon
+  and who has them; `--account <name>` gives them to that Navidrome account's Your
   library, and another account later needs `--replace` ([upgrades](deployment.md#upgrades)).
 - `shijhon version`.
 
@@ -257,9 +258,13 @@ that need a look there, and one beside **Add-ons** the add-ons that need their o
 sign in. Each settings page shows the settings most people change first, the rest under
 **Advanced settings**, and **Find a setting** finds any of them by name or key. Times are shown in your browser's time zone.
 
+To install the dashboard as an app, open **Home** over HTTPS and choose
+**Install Shijhon** or use **Add to Home Screen** in your browser. The app opens
+on Home and needs a connection to your server.
+
 Under Music, **Collection**, **Playlists** and **Downloads** are your own music, playlists
-and audio prepared for your apps, and **New releases** follows your artists
-([how it works](how-it-works.md#new-releases)). Under Server:
+and audio prepared for your apps. In **Discovery**, you can make mixes, tune
+suggestions and [follow your artists](how-it-works.md#new-releases). Under Server:
 
 - **Add-ons**: add, order (by dragging), enable, disable or remove add-ons, switch them
   all on or off, and their settings.
@@ -269,9 +274,9 @@ and audio prepared for your apps, and **New releases** follows your artists
   network ([agent access](agent-access.md#turn-on-agent-access)).
 - **Library**: albums you own part of, shown complete in your apps
   ([how it works](how-it-works.md#completing-albums-you-own-part-of)). **Needs a look**
-  has the albums Shijhon cannot complete safely by itself. **Completed albums** shows each
-  album's edition, and **Change edition** or **Don't complete** work until someone uses one
-  of the added songs. **Not completed** says why for each album, with **Check again**.
+  lists missing songs you can replace from the catalog or leave out. **Completed albums**
+  shows each edition. You can change it until someone uses an added song. **Not completed**
+  explains why an album is incomplete and lets you revisit earlier choices.
 - **Cleanup**: what Shijhon added, the cleanup's settings, what its last check took out
   or would take out, and the **Saved audio** settings (keeping streamed songs, and how
   long and how much saved audio is kept). A change that lets it take out
@@ -285,13 +290,11 @@ and audio prepared for your apps, and **New releases** follows your artists
   the latest song starts, backups, versions, recent errors, and **Restart Shijhon**.
 
 **Appearance** and **Audio quality**, at the foot of the sidebar, set the dashboard's colors
-and the lowest quality you hear ([Audio quality](#audio-quality)). On **Playlists**, each
-person chooses where their listening history comes from (Navidrome's plays by default,
-ListenBrainz or Last.fm), their similar songs (ListenBrainz by default, Navidrome's own or
-Last.fm) and their tags (MusicBrainz by default, Last.fm or none), and their AI
-preferences. [Discovery playlists](playlists.md#discovery-playlists) explains the choices,
-and [the playlists guide](playlists.md) covers AI connections, runtime limits and the
-optional `[playlists]` configuration.
+and the lowest quality you hear ([Audio quality](#audio-quality)). In
+**Discovery → Settings**, choose your listening history, similar songs and tags.
+Choose your AI preferences on **Playlists**. See the [playlists guide](playlists.md)
+for music sources, AI connections, runtime limits and the optional `[playlists]`
+configuration.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/dashboard-library-review-dark.png">

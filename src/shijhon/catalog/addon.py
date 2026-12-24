@@ -784,6 +784,7 @@ class AddonCatalog:
             self.identity.partition(".") if self.identity else (self.addon_key, "", "")
         )
         self._full = False
+        self._discovery: Kinds = frozenset()
         self._client_artwork = False
         self.registry = registry
         self.http = http
@@ -886,6 +887,11 @@ class AddonCatalog:
         if self.identity and (declared is None or declared.identity != self.identity):
             raise CatalogError("invalid", IDENTITY_CHANGED)
         self._full = declared is not None
+        self._discovery = frozenset(
+            kind
+            for kind, resource in (("artist", "similarartists"), ("track", "similartracks"))
+            if resource in manifest.resources
+        )
         self._client_artwork = declared is not None and declared.client_artwork
         return self._space(_service(manifest))
 
@@ -1163,6 +1169,40 @@ class AddonCatalog:
                 self._keep(t for t in release.tracks if t.ref == track.ref)
                 return release.ref
         return None
+
+    async def discovery_kinds(self) -> Kinds:
+        await self._current()
+        return self._discovery
+
+    async def similar_artists(self, artist_id: str, limit: int) -> tuple[CatalogArtist, ...]:
+        if limit <= 0 or "artist" not in await self.discovery_kinds():
+            return ()
+        own, service = await self._real(artist_id)
+        limit = min(MAX_LISTED, limit)
+        data, space = await self._ask(
+            lambda addon: addon.catalog_similar("artist", own, limit), service=service or None
+        )
+        if not isinstance(data, Mapping) or not isinstance(data.get("artists"), list):
+            raise CatalogError("invalid", "the add-on gave no list of related artists")
+        return _each(data["artists"], lambda item: read_artist(space, item), limit)
+
+    async def similar_songs(self, song_id: str, limit: int) -> tuple[CatalogTrack, ...]:
+        if limit <= 0 or "track" not in await self.discovery_kinds():
+            return ()
+        space = await self._current()
+        own = space.own(song_id)
+        if own is None:
+            raise CatalogError("not_found", "not a song of the add-on")
+        limit = min(MAX_LISTED, limit)
+        data, space = await self._ask(
+            lambda addon: addon.catalog_similar("track", own, limit),
+            service=None if space.direct else song_id[:SERVICE_TAG],
+        )
+        if not isinstance(data, Mapping) or not isinstance(data.get("tracks"), list):
+            raise CatalogError("invalid", "the add-on gave no list of related tracks")
+        songs = _each(data["tracks"], lambda item: read_track(space, item), limit)
+        self._keep(songs)
+        return songs
 
     async def songs_by_isrc(self, isrc: str) -> tuple[CatalogTrack, ...]:
         if not self._full and not self.identity:

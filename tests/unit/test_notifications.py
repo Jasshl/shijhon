@@ -605,4 +605,20 @@ async def test_an_upgrade_without_a_snapshot_follows_its_switch_and_the_address(
 
 def test_the_test_notification_names_every_kind() -> None:
     assert "without its snapshot" in module.TEST_NOTICE.body
-    assert len(module.EVENTS) == 6 and SNAPSHOT in module.EVENTS
+    assert len(module.EVENTS) == 7 and SNAPSHOT in module.EVENTS
+
+
+async def test_short_selection_notification_is_opt_in_and_does_not_name_music(store: Store) -> None:
+    assert not settings().short_mix
+    notices, sent = await made(store, Recorder(), Clock(), config=settings(short_mix=True))
+    await add_playlist(store, "mix", "u1", "alice", [("preview", 1)])
+    await notices.poll()
+    assert not sent.sent
+    await store.execute("UPDATE playlist_runs SET data=? WHERE mix='mix'", ['{"short":true}'])
+    await notices.poll()
+    await notices.poll()
+    assert len(sent.sent) == 1
+    assert "alice" in sent.sent[0][1].body and "Secret Garden" not in sent.sent[0][1].body
+    await store.execute("UPDATE playlist_runs SET state='published' WHERE mix='mix'")
+    await notices.poll()
+    assert not notices.states["short:mix"].active

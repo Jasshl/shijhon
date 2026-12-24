@@ -35,6 +35,7 @@ from shijhon.agents.songs import (
     summary,
     unique,
 )
+from shijhon.agents.taste import register_taste_tools, visible_reason
 from shijhon.catalog.model import CatalogRelease
 from shijhon.downloads import Preparation
 from shijhon.downloads.model import (
@@ -76,6 +77,7 @@ from shijhon.playlists.similar import (
     song_key,
 )
 from shijhon.playlists.sound import SongSound, Sound, SoundUnavailable
+from shijhon.taste.tuning import AGENT_BATCH_SIZE, AGENT_CHANGES_PER_DAY
 from shijhon.views.entries import album_name
 from shijhon.views.ids import album_id
 
@@ -158,7 +160,7 @@ class Tools:
         self.releases_url = oauth.base + "/shijhon/new-releases"
         self.managed = PlaylistTools(self)
 
-    async def auth(self, *scopes: str) -> AccessToken:
+    async def auth(self, *scopes: str, discovery: bool = False) -> AccessToken:
         current = get_access_token()
         token = await self.oauth.verify_token(current.token) if current else None
         if not token:
@@ -167,6 +169,12 @@ class Tools:
             raise PermissionRequired(
                 [scope for scope in scopes if scope not in token.scopes],
                 list(dict.fromkeys([*token.scopes, *scopes])),
+            )
+        if discovery and not (token.claims or {}).get("discovery_consent"):
+            # The token predates the expanded status/history descriptions. Refreshing
+            # it is insufficient; show the current consent screen first.
+            raise PermissionRequired(
+                [s for s in scopes if s in ("history", "status")], list(token.scopes)
             )
         return token
 
@@ -271,6 +279,7 @@ class Tools:
 
         listens = connection.listens_source
         listens_missing = {
+            "shijhon": [],
             "navidrome": [],
             "lastfm": lastfm(True),
             "listenbrainz": [LISTENBRAINZ_OFF]
@@ -392,9 +401,37 @@ class Tools:
         )
         administration = feature(("admin",), [])
         administration["ready"] = administration["ready"] and administrator
+        taste = self.service.taste
+        preferences = await self.service.preferences(connection.user_id)
+        taste_missing = [] if taste else ["Discovery is starting."]
+        renewed = bool((token.claims or {}).get("discovery_consent"))
+
+        def discovery(scope: str) -> dict[str, Any]:
+            result = feature((scope,), taste_missing)
+            if not renewed:
+                result.update(
+                    permitted=False, ready=False, missing_permissions=[scope], reconnect=True
+                )
+            return result
+
         return {
             "permissions": token.scopes,
+            "done_percent": {
+                "agent": preferences.agent_percent,
+                "described": preferences.prompt_percent,
+                "discovery": preferences.mix_percent,
+            },
             "features": {
+                "taste": {
+                    **discovery("history"),
+                    "tools": ["get_taste", "get_suggestions"],
+                },
+                "playlist_feedback": {
+                    **discovery("status"),
+                    "tools": ["get_playlist_feedback"],
+                },
+                "steer": {**feature(("steer",), taste_missing), "tools": ["steer"]},
+                "ratings": feature(("ratings",), taste_missing),
                 "library": feature(("library",), []),
                 "library_additions": {
                     **feature(("add",), adding_missing),
@@ -529,6 +566,8 @@ class Tools:
                 ],
             },
             "limits": {
+                "steering_changes_per_day": AGENT_CHANGES_PER_DAY,
+                "steering_changes_per_call": AGENT_BATCH_SIZE,
                 "playlist_tracks": 100,
                 "playlist_additions": ADDITIONS,
                 "import_entries": getattr(self.service.settings, "import_max_entries", MAX_ROWS),
@@ -558,8 +597,8 @@ class Tools:
                 "Song facts, tags and sound analysis are approximate hints and many "
                 "songs have none. Your own musical knowledge comes first; a missing fact is "
                 "never a reason to drop a song.",
-                "Explicit tracks publish what resolves; the request's tracks report each "
-                "one's outcome and why any was left out (require_all publishes all or none).",
+                "Explicit tracks stay in order. Check done_percent, minimum and short. "
+                "Short selections wait for review. require_all publishes all or none.",
                 *(
                     [
                         "This account may add a limited number of catalog releases to the "
@@ -881,6 +920,7 @@ class Tools:
             # Navidrome's plays: songs last played within the window, each with its plays over
             # all time; the others: the listens within the window, one by one.
             "source": {
+                "shijhon": "shijhon_plays",
                 "navidrome": "navidrome_plays",
                 "listenbrainz": "listenbrainz_listens",
                 "lastfm": "lastfm_listens",
@@ -915,10 +955,12 @@ class Tools:
                 "can, on the New releases page of the dashboard.",
             }
         listed = await service.listed(connection.user_id, connection.username)
-        await self.auth("library", "history")
+        ranking = await service.ranking(connection.user_id)
+        token = await self.auth("library", "history")
 
         def item(release: CatalogRelease) -> dict[str, Any]:
             day = released(release.release_date)
+            ranked = ranking.get(str(release.ref))
             return {
                 "album_id": album_id(release.ref),
                 "title": album_name(release),
@@ -926,6 +968,11 @@ class Tools:
                 "type": release.kind.value,
                 "release_date": day.isoformat() if day is not None else "",
                 "tracks": release.track_count or len(release.tracks),
+                "score": round(ranked.score, 2) if ranked is not None else 0.0,
+                "role": ranked.role if ranked is not None else "unclear",
+                "reason": visible_reason(ranked.reason, "ratings" in token.scopes)
+                if ranked
+                else "",
             }
 
         return {
@@ -947,8 +994,8 @@ class Tools:
             }[status.state]
             if status.checked_at is not None or status.state
             else "first check pending",
-            "source": "the user's favorite and most played artists, checked daily against "
-            "the catalog; releases not in their library",
+            "source": "the artists the user plays, favorites and keeps albums of most, "
+            "checked daily against the catalog; releases not in their library, best first",
         }
 
     async def playlists(
@@ -1306,13 +1353,14 @@ class Tools:
     async def create(self, request: PlaylistRequest, idempotency_key: str) -> dict[str, Any]:
         token = await self.auth(
             "create",
-            *(("history",) if request.use_history else ()),
+            *(("history",) if request.use_history or request.picks else ()),
             # Chosen references are library reads, like the library context.
             *(
                 ("library",)
                 if request.use_library or request.reference_playlists or request.reference_songs
                 else ()
             ),
+            discovery=request.picks,
         )
         async with self.service.changing():
             ident, created = await self.service.requests.create(
@@ -1322,7 +1370,23 @@ class Tools:
                 creator=self.grant(token),
                 scopes=token.scopes,
             )
-        return {"created": created, "request": await self.managed.answer(ident)}
+        answer = await self.managed.answer(ident)
+        settings = await self.service.preferences(str(token.subject))
+        share = (
+            100
+            if request.require_all
+            else (settings.agent_percent if request.tracks else settings.prompt_percent)
+        )
+        percent = answer.get("done_percent", share)
+        target = answer.get("target_count", answer["count"])
+        minimum = answer.get("minimum", (target * percent + 99) // 100)
+        return {
+            "created": created,
+            "request": answer,
+            "done_percent": percent,
+            "minimum": minimum,
+            "counts_as_done": answer["state"] == "published" and len(answer["selected"]) >= minimum,
+        }
 
     async def request(
         self, ident: str, action: str = "status", songs: list[str] | None = None
@@ -1362,7 +1426,9 @@ class Tools:
                     *(("library",) if definition.use_library else ()),
                 )
                 if discovery:
-                    await self.managed.changes.discovery(owner)
+                    await self.managed.changes.discovery(
+                        owner, releases=definition.new_from_artists
+                    )
                 if action == "resume":
                     # Scheduled refreshes run with the authority the playlist was made with.
                     try:
@@ -1480,9 +1546,11 @@ def register_tools(
 
     @mcp.tool(annotations=read)
     async def get_new_releases(limit: int = 30) -> CallToolResult:
-        """New releases of the artists the user follows: their favorite and most played
-        artists' albums, singles and EPs from the last weeks that are not in their library,
-        the newest first, as their music apps' newest albums start with them. Requires
+        """New releases of the artists the user follows (those they play, favorite and keep
+        albums of most): albums, singles and EPs from the last weeks that are not in their
+        library, best first. Each has a score (how much the artist means to the user, times
+        the artist's role - lead, first, co or featured - and how new it is), its role and a
+        one-line reason. Their music apps' newest albums start with the strongest. Requires
         library and history permission and the user's request to use them. Says when the
         user has not turned following on (only they can, on the dashboard); the list is
         from Shijhon's daily check and may be empty.
@@ -1643,7 +1711,8 @@ def register_tools(
     @mcp.tool(annotations=write)
     async def create_playlist(request: PlaylistRequest, idempotency_key: str) -> CallToolResult:
         """Create and publish exactly the requested playlist. The main path: choose the
-        songs yourself and send them as ordered artist/title `tracks`, with the user's wish
+        songs yourself and send them as ordered artist/title `tracks`, or tracks with just
+        a `ref` from get_suggestions (requires history permission), with the user's wish
         and constraints in `prompt` (saved as the playlist's brief). A description alone
         needs Shijhon's server AI. When the user relates the request to a playlist or songs
         they have ("more energetic than my Evening mix"), find them with
@@ -1656,15 +1725,17 @@ def register_tools(
         review (review_playlist_preview or the dashboard).
         Every field, including name and tracks, goes inside `request`. max_per_artist
         defaults to 2 and goes up to 10; pass a higher value when your tracks repeat an
-        artist. With explicit tracks, `count` is ignored and the number of tracks is used.
+        artist. With explicit tracks, `count` defaults to their number. Send the user's
+        larger target to check how many tracks count as done.
         The answer waits a few seconds for the work to finish. If `state` is not yet
         final, `next` says what to call, and `playlist_id` stays empty until the first
         publication.
         Explicit tracks: each resolves to the library's recording, else the catalog's (the
-        original release when several versions match). The tracks that resolve are
-        published in order; get_playlist_request's `tracks` reports every track's outcome
-        and, for a left-out one, its reason and candidates. Fix gaps with
-        add_playlist_tracks, not a new request. require_all=true publishes all or none.
+        original release when several versions match). Explicit hidden choices stay and
+        are labeled. Check done_percent and minimum. A short list waits for review in a
+        preview. get_playlist_request's `tracks` reports every track's outcome
+        and, for a left-out one, its reason and candidates. Discard a short preview
+        before adding or replacing tracks. require_all=true publishes all or none.
         """
         return await tools.guarded(lambda: tools.create(request, idempotency_key))
 
@@ -1746,6 +1817,7 @@ def register_tools(
         return await tools.guarded(lambda: tools.request(request_id, action, song_ids))
 
     register_playlist_tools(mcp, tools)
+    register_taste_tools(mcp, tools)
     register_library_tools(mcp, tools)
     register_admin_tools(mcp, tools)
 

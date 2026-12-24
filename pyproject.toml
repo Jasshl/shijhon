@@ -1,6 +1,6 @@
 [project]
 name = "shijhon"
-version = "0.12.1"
+version = "0.13.0"
 description = "Blend your own music library with a music catalog, for Subsonic clients"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -75,7 +75,8 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra --strict-markers -m 'not live'"
+# Keep neighboring cases together, but let idle workers share the longer suites.
+addopts = "-ra --strict-markers --dist=worksteal -m 'not live'"
 markers = [
     "canary: suite P - D, E, C, the entry contract (SHIJHON_NAVIDROME_VERSION: a candidate)",
     "live: opt-in tests against real add-ons or catalogs (private config)",

@@ -1,27 +1,26 @@
 """New releases of the artists an account follows (each person's own choice, off until
 they turn it on on the dashboard's New releases page).
 
-**Who is followed.** The artists the account favorited in Navidrome, the artists of the
-albums and songs it favorited, and its most played artists: the ``[catalog]
-new_releases_most_played`` artists (25) with the most plays among the albums the account
-played within the last ``PLAYED_DAYS`` (90) days. Navidrome keeps a play count and the
-last play of an album, not each play: an artist's plays are the play counts of those
-albums, whenever the plays were. Both are read from Navidrome as the account, with the
-sign-in the dashboard saved for it (``getStarred2`` and one page of ``getAlbumList2`` by
-last play: two requests a check). "Various Artists" and the like are no artists.
+**Who is followed.** The artists of the account's taste profile (``taste/profile.py``) whose
+affinity is at least ``FOLLOW_MIN`` (the ``MIN_FOLLOWED`` strongest when fewer reach it),
+besides those the person set to Always follow; Stop following always wins. A hidden
+artist, or one rated one star while rating steering is on, is not followed automatically.
+"Various Artists" and the like are no artists. The check computes the profile first when
+it is not recent, reading Navidrome as the account with the sign-in its dashboard saved.
 
-**The check.** Once a day for each account that turned it on (and right after it does), in
-the background, one account at a time. For each followed artist it takes the artist's
-releases as the artist's page shows them: the saved discography when it was fetched
-within the last ``FRESH_SECONDS``, else the catalog's (``CatalogAdditions.discography``:
-the artist of that name, among several the one whose releases share the most titles with
-the library's), asked at the background pace the library pass shares, as background work,
-and saved as that page's discography. That is a search and one list of releases for an
-artist (up to three lists when several artists share the name). At most ``[catalog]
-new_releases_artists_per_day`` artists are asked about in one check, those not looked at
-for the longest first, so that many followed artists are covered over several days. A
-catalog that fails or rests ends the check: what was saved stays, and the check is tried
-again in an hour.
+**The check.** Once a day for each account that turned it on (and right after it does, or
+after it set an artist to Always follow), in the background, one account at a time. For
+each followed artist it takes the artist's releases as the artist's page shows them: the
+saved discography when it was fetched within the last ``FRESH_SECONDS``, else the
+catalog's (``CatalogAdditions.discography``: the artist of that name, among several the one
+whose releases share the most titles with the library's), asked at the background pace the
+library pass shares, as background work, and saved as that page's discography. That is a
+search and one list of releases for an artist (up to three lists when several artists share
+the name). At most ``[catalog] new_releases_artists_per_day`` artists are asked about in one
+check, the strongest first (one set to Always follow as at least ``ALWAYS_AFFINITY``);
+artists not looked at for a week go ahead of them for at most a quarter of those
+(``STALE_SHARE``), so that none waits for ever. A catalog that fails or rests ends the
+check: what was saved stays, and the check is tried again in an hour.
 
 **What is new.** Of an artist's releases, those the artist's page would add to the library's
 (one card per album by the edition rules, none for an album the library has) that were
@@ -31,57 +30,120 @@ new. Releases dated ahead are kept and show from their day on. A release that is
 library is kept too: the newest list decides by the account's own selection whether it
 stands for the library's copy (``views/newest.py``).
 
-**What is kept.** The followed artists and the releases found, per account, in Shijhon's
-database. Nothing is written to the library. Turning it off removes all of it. Log lines
-carry counts, never an artist's or an account's name.
+**The order.** The check ranks every saved release (``taste/releases.py``: affinity x role
+x version x freshness, repeat damping) and keeps its score and a one-line reason, ranked
+again when the person changes an artist's follow choice. Lists are read best first, in
+the order the last ranking kept (a request computes nothing); the apps' newest list
+starts with at most ``SHOWN_MAX`` of them with a score of at least ``SHOWN_MIN_SCORE`` and
+at most ``SHOWN_PER_ARTIST`` through the same artist, counted after the releases the
+library shows drop out; when fewer pass, the best ``MIN_SHOWN`` all the same.
+
+**What is kept.** The followed artists, the releases found and their ranking, per account,
+in Shijhon's database, and the person's Always follow and Stop following choices. Nothing
+is written to the library. Turning it off removes the artists, releases and ranking (the
+choices stay). Log lines carry counts, never an artist's or an account's name.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from typing import Any
 
 import anyio
 
 from shijhon.catalog.base import Catalog, CatalogError, PartialReleases
 from shijhon.catalog.base import scope as catalog_scope
-from shijhon.catalog.model import CatalogRelease, release_data, release_from_data
-from shijhon.matching.normalize import fold
+from shijhon.catalog.model import (
+    CatalogRef,
+    CatalogRelease,
+    item_artist,
+    release_data,
+    release_from_data,
+)
+from shijhon.matching.normalize import artist_names, fold
 from shijhon.navidrome.client import NavidromeError, NavidromeService
 from shijhon.store import Store
+from shijhon.taste import changes
+from shijhon.taste.account import Account, NotSignedIn, Read, Unavailable, dicts, people
+from shijhon.taste.profile import TasteProfiles
+from shijhon.taste.releases import Ranked, candidate, rank
+from shijhon.taste.steering import Hidden
+from shijhon.taste.tuning import (
+    ALWAYS_AFFINITY,
+    FOLLOW_MIN,
+    MIN_FOLLOWED,
+    MIN_SHOWN,
+    SHOWN_MAX,
+    SHOWN_MIN_SCORE,
+    SHOWN_PER_ARTIST,
+    STALE_SHARE,
+)
 from shijhon.views.additions import CatalogAdditions, nobody
 from shijhon.views.discographies import Discographies
+from shijhon.views.ids import CatalogId, album_id
+from shijhon.views.ids import artist_id as catalog_artist_id
+from shijhon.views.shown import discography_artist
 
 log = logging.getLogger(__name__)
+
+__all__ = [
+    "Account",
+    "Followed",
+    "NewReleases",
+    "NotSignedIn",
+    "Read",
+    "Status",
+    "Unavailable",
+    "people",
+    "released",
+]
 
 CHECK_SECONDS = 86400.0  # an account's artists are checked this often
 RETRY_SECONDS = 3600.0  # after a check Navidrome or the catalog ended
 FIRST_SECONDS = 120.0  # after a start: startup work and the first requests go first
 LOOK_SECONDS = 600.0  # how often the accounts due are looked for
 FRESH_SECONDS = 20 * 3600.0  # a discography saved this recently is not asked for again
-PLAYED_DAYS = 90  # albums played within these days count for the most played artists
-RECENT_ALBUMS = 500  # albums read of the account's list by last play (one page)
+STALE_SECONDS = 7 * 86400.0  # an artist not looked at for this long goes ahead (a share)
 FAILURES_IN_A_ROW = 3  # end a check: Navidrome or the catalog is down
 NOT_FOUND = 70  # Navidrome's error code for an item it does not have
-
-# Asks Navidrome as the account: (method, parameters) -> its "subsonic-response".
-Read = Callable[[str, Sequence[tuple[str, str]]], Awaitable[dict[str, Any]]]
-# An account's saved sign-in, checked now: its reader.
-Account = Callable[[str], Awaitable[Read]]
+# An artist set to Always follow ranks at least as one with this affinity (as favoriting
+# the artist adds): a fresh release they lead passes the newest list's minimum.
+MODES = ("auto", "always", "never")
 
 
-class NotSignedIn(Exception):
-    """The account has no saved sign-in that Navidrome accepts for this library."""
+@dataclass(frozen=True)
+class _List:
+    day: date
+    releases: tuple[CatalogRelease, ...]  # best first
+    names: dict[CatalogRef, str]
+    ranking: dict[str, Ranked]
+    artists: dict[CatalogRef, set[str]]  # every followed artist behind a shared release
 
-
-class Unavailable(Exception):
-    """Navidrome did not answer for the account; nothing is known about its sign-in."""
+    def visible(self, hidden: Hidden) -> tuple[CatalogRelease, ...]:
+        """A hide or a one-star rating applies even to Always follow. Keep the saved
+        ranking intact so that Undo works immediately too."""
+        if not (hidden.albums or hidden.artists or hidden.artist_names):
+            return self.releases
+        return tuple(
+            r
+            for r in self.releases
+            if album_id(r.ref) not in hidden.albums
+            and hidden.artists.isdisjoint(self.artists[r.ref])
+            and (
+                not hidden.artist_names
+                or (
+                    hidden.artist_names.isdisjoint(artist_names(r.artist))
+                    and hidden.artist_names.isdisjoint(map(fold, r.artists))
+                )
+            )
+        )
 
 
 class _TurnedOff(Exception):
@@ -92,8 +154,11 @@ class _TurnedOff(Exception):
 class Followed:
     artist_id: str  # Navidrome's
     name: str
-    favorite: bool
-    played: bool
+    favorite: bool  # any of the artist's songs or albums, or the artist, is favorited
+    played: bool  # the person played them
+    affinity: float = 0.0
+    reason: str = ""
+    always: bool = False  # set to Always follow
 
 
 @dataclass(frozen=True)
@@ -117,27 +182,6 @@ def released(text: str | None) -> date | None:
         return None
 
 
-def people(entry: dict[str, Any]) -> list[tuple[str, str]]:
-    """The artists (ID, name) of one of Navidrome's album or song entries: each artist it
-    lists, else the one it names."""
-    listed = entry.get("artists")
-    found = [
-        (str(a["id"]), str(a["name"]))
-        for a in (listed if isinstance(listed, list) else [])
-        if isinstance(a, dict) and a.get("id") and a.get("name")
-    ]
-    if not found and entry.get("artistId") and entry.get("artist"):
-        found = [(str(entry["artistId"]), str(entry["artist"]))]
-    return found
-
-
-def _played_at(value: Any) -> float | None:
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
-
-
 class NewReleases:
     def __init__(
         self,
@@ -148,8 +192,8 @@ class NewReleases:
         discographies: Discographies,
         account: Account,
         *,
+        taste: TasteProfiles,
         days: int = 30,
-        most_played: int = 25,
         artists_per_day: int = 150,
         stopping: Callable[[], bool] = lambda: False,
         clock: Callable[[], float] = time.time,
@@ -161,8 +205,9 @@ class NewReleases:
         self.additions = additions
         self.discographies = discographies
         self.account = account
+        self.taste = taste
+        taste.steering.follows_changed = self._follows_changed
         self._days = days
-        self.most_played = most_played
         self.artists_per_day = artists_per_day
         self.stopping = stopping
         self.clock = clock
@@ -172,8 +217,12 @@ class NewReleases:
         # (compared without case, as Navidrome compares them).
         self._accounts: dict[str, str] = {}
         self._checking: set[str] = set()
-        # Each account's list as last read, for the day it was read on.
-        self._lists: dict[str, tuple[date, tuple[CatalogRelease, ...]]] = {}
+        self._check_again: set[str] = set()
+        self._scoring: dict[str, object] = {}
+        # Each account's list as last read, for the day it was read on, best first: the
+        # releases, the names of the catalog artists its followed artists' releases were
+        # listed for (``names``), and each release's ranking by its ref (``ranking``).
+        self._lists: dict[str, _List] = {}
         self.checks = 0  # observable in tests: checks that read an account's artists
         # Of an account's saved releases (and its name), those its library does not show
         # it (``views.newest.NewestReleases.missing``); without it, all of them.
@@ -221,12 +270,26 @@ class NewReleases:
         self._wake.set()
 
     async def turn_off(self, owner: str) -> None:
-        """Turn it off: the account's followed artists and releases go."""
+        """Turn it off: the account's followed artists, releases and their ranking go (its
+        Always follow and Stop following choices stay)."""
         async with self.store.transaction() as db:
-            for table in ("new_releases", "new_release_artists", "new_release_accounts"):
+            for table in (
+                "new_releases",
+                "new_release_scores",
+                "new_release_artists",
+                "new_release_accounts",
+            ):
                 await db.execute(f"DELETE FROM {table} WHERE owner_id = ?", [owner])  # noqa: S608
         self._accounts = {name: o for name, o in self._accounts.items() if o != owner}
         self._lists.pop(owner, None)
+        self._scoring.pop(owner, None)
+
+    def forgotten(self, owner: str) -> None:
+        """An account the sweep removed (its rows already gone): nothing of it stays in
+        memory."""
+        self._accounts = {name: o for name, o in self._accounts.items() if o != owner}
+        self._lists.pop(owner, None)
+        self._scoring.pop(owner, None)
 
     async def seen(self, owner: str, username: str) -> None:
         """The account's current name, as its dashboard session has it (a renamed account
@@ -261,63 +324,203 @@ class NewReleases:
         )
 
     async def artists(self, owner: str) -> list[Followed]:
-        """The artists the account follows, as its last check read them, by name."""
+        """The artists the account follows, as its last check read them, the strongest
+        first."""
         rows = await self.store.fetchall(
-            "SELECT artist_id, name, favorite, played FROM new_release_artists"
-            " WHERE owner_id = ? ORDER BY name COLLATE NOCASE, artist_id",
+            "SELECT a.artist_id, a.name, a.favorite, a.played, COALESCE(t.affinity, 0) AS affinity,"
+            " COALESCE(t.reason, '') AS reason, f.mode = 'always' AS always"
+            " FROM new_release_artists a LEFT JOIN taste_artists t"
+            " ON t.owner_id = a.owner_id AND t.artist_id = a.artist_id"
+            " LEFT JOIN new_release_follows f"
+            " ON f.owner_id = a.owner_id AND f.artist_id = a.artist_id"
+            " WHERE a.owner_id = ? ORDER BY always DESC, affinity DESC, a.name COLLATE NOCASE,"
+            " a.artist_id",
             [owner],
         )
         return [
-            Followed(str(r["artist_id"]), str(r["name"]), bool(r["favorite"]), bool(r["played"]))
+            Followed(
+                str(r["artist_id"]),
+                str(r["name"]),
+                bool(r["favorite"]),
+                bool(r["played"]),
+                float(r["affinity"]),
+                str(r["reason"]),
+                bool(r["always"]),
+            )
             for r in rows
+            if r["always"] or r["affinity"] > 0 or not self.taste.steering.stopped(owner)
         ]
+
+    # --- the person's own choices --------------------------------------------------------
+
+    async def follows(self, owner: str) -> dict[str, tuple[str, str]]:
+        """The artists the person set to Always follow or Stop following: by artist ID,
+        (name, mode)."""
+        rows = await self.store.fetchall(
+            "SELECT artist_id, name, mode FROM new_release_follows WHERE owner_id = ?", [owner]
+        )
+        return {str(r["artist_id"]): (str(r["name"]), str(r["mode"])) for r in rows}
+
+    async def follow(
+        self, owner: str, artist_id: str, name: str, mode: str, *, source: str
+    ) -> None:
+        """Set an artist to Always follow, Stop following, or back to Automatic ('auto').
+        Stop following takes the artist's releases out at once; Always follow brings the
+        account's next check forward."""
+        if mode not in MODES or source not in ("app", "dashboard", "agent"):
+            raise ValueError("Choose Automatic, Always follow or Stop following.")
+        if not artist_id or len(artist_id) > 300:
+            raise ValueError("Choose an artist.")
+        async with self.store.transaction() as db:
+            await changes.personal(db, owner, ("follow", "artist", artist_id))
+            await changes.follow(db, owner, artist_id, name, mode, source, self.clock())
+        await self._follows_changed(owner)
+
+    async def _follows_changed(self, owner: str) -> None:
+        if owner in self._checking:
+            self._check_again.add(owner)
+        self._lists.pop(owner, None)
+        self._scoring.pop(owner, None)
+        self._wake.set()
+        if self.catalog is not None and self.days > 0:
+            await self._score(owner, catalog_scope(self.catalog))
 
     # --- the saved list ------------------------------------------------------------------
 
-    async def releases(self, owner: str) -> tuple[CatalogRelease, ...]:
-        """The account's saved releases within the window, the newest first, each once:
-        what its newest list starts with, before the library's own copies are told. A local
-        read; nothing is asked of the catalog or Navidrome."""
+    async def _list(self, owner: str) -> _List:
+        """The account's saved releases within the window, best first, each once, with
+        their ranking: what its newest list starts with, before the library's own copies
+        are told. A local read, kept for the day; nothing is asked of the catalog or
+        Navidrome."""
         catalog = self.catalog
-        if catalog is None or self.days <= 0:
-            return ()
         today = self.today()
+        if catalog is None or self.days <= 0:
+            return _List(today, (), {}, {}, {})
         known = self._lists.get(owner)
-        if known is not None and known[0] == today:
-            return known[1]
+        if known is not None and known.day == today:
+            return known
         rows = await self.store.fetchall(
-            "SELECT ref, data FROM new_releases WHERE owner_id = ? AND scope = ?"
-            " ORDER BY found_at, artist_id",
+            "SELECT r.ref, r.artist_id, r.data, a.name, s.artist_id AS via, s.role, s.base,"
+            " s.score, s.reason"
+            " FROM new_releases r LEFT JOIN new_release_artists a"
+            " ON a.owner_id = r.owner_id AND a.artist_id = r.artist_id"
+            " LEFT JOIN new_release_scores s ON s.owner_id = r.owner_id AND s.ref = r.ref"
+            " WHERE r.owner_id = ? AND r.scope = ? ORDER BY r.found_at, r.artist_id",
             [owner, catalog_scope(catalog)],
         )
         first = today - timedelta(days=self.days)
         found: dict[str, tuple[date, CatalogRelease]] = {}
+        scores: list[Ranked] = []
+        by_artist: dict[str, list[CatalogRelease]] = {}
+        artists: dict[CatalogRef, set[str]] = {}
+        stopped = self.taste.steering.stopped(owner)
         for row in rows:
-            if str(row["ref"]) in found:
-                continue
+            if stopped and not row["via"]:
+                continue  # never suggest a saved release based on pre-pause listening
             try:
                 release = release_from_data(json.loads(row["data"]))
             except Exception as exc:  # written by another version, or damaged
                 log.info("a saved new release unreadable: %s", type(exc).__name__)
                 continue
+            by_artist.setdefault(str(row["name"] or ""), []).append(release)
+            ids = artists.setdefault(release.ref, set())
+            ids.add(str(row["artist_id"]))
+            ref = str(row["ref"])
+            if ref in found:
+                continue
             day = released(release.release_date)
             if day is not None and first <= day <= today:
-                found[str(row["ref"])] = (day, release)
-        ordered = sorted(found.values(), key=lambda f: (-f[0].toordinal(), fold(f[1].title)))
-        releases = tuple(release for _, release in ordered)
+                found[ref] = (day, release)
+                ids.update(catalog_artist_id(credit) for credit in release.artist_refs)
+                if not release.artist_refs or len(release.artist_refs) != len(release.artists):
+                    ids.update(
+                        catalog_artist_id(item_artist(release.ref, "a", index))
+                        for index in range(max(1, len(release.artists)))
+                    )
+                scores.append(
+                    Ranked(
+                        ref,
+                        str(row["via"] or ""),
+                        str(row["role"] or "unclear"),
+                        float(row["base"] or 0.0),
+                        float(row["score"] or 0.0),
+                        str(row["reason"] or ""),
+                    )
+                )
+        # As the check ranked them (ties: the newest first); one it has not ranked yet last.
+        by_date = sorted(found, key=lambda r: (-found[r][0].toordinal(), fold(found[r][1].title)))
+        position = {ref: n for n, ref in enumerate(by_date)}
+        ranked = sorted(scores, key=lambda r: (-r.score, position[r.ref], r.ref))
+        listed = _List(
+            today,
+            tuple(found[r.ref][1] for r in ranked),
+            _listed_names(by_artist),
+            {r.ref: r for r in ranked},
+            artists,
+        )
         if len(self._lists) > 1024:
             self._lists.clear()
-        self._lists[owner] = (today, releases)
-        return releases
+        self._lists[owner] = listed
+        return listed
+
+    async def releases(self, owner: str) -> tuple[CatalogRelease, ...]:
+        """The account's saved releases within the window, best first (``_list``)."""
+        return (await self._list(owner)).visible(self.taste.steering.hidden_now(owner))
+
+    async def ranking(self, owner: str) -> dict[str, Ranked]:
+        """Each saved release's ranking for today, by its ref (a local read, as
+        ``releases``)."""
+        return (await self._list(owner)).ranking
+
+    async def names(self, owner: str) -> dict[CatalogRef, str]:
+        """The names of the catalog artists the account's saved releases were listed for:
+        each followed artist's (``discography_artist``), for the artist references of their
+        entries. A local read, as ``releases``."""
+        return (await self._list(owner)).names
 
     async def listed(self, owner: str, username: str) -> list[CatalogRelease]:
-        """The account's new releases as its apps' newest list, the dashboard and the
-        agent tool show them: the saved ones its library does not show it. ``username``:
-        the account's name as Navidrome just gave it."""
-        saved = await self.releases(owner)
+        """The account's new releases as the dashboard and the agent tool show them: the
+        saved ones its library does not show it, best first. ``username``: the account's
+        name as Navidrome just gave it."""
+        return await self._missing(await self._list(owner), owner, username)
+
+    async def _missing(self, snapshot: _List, owner: str, username: str) -> list[CatalogRelease]:
+        hidden = self.taste.steering.hidden_now(owner)
+        saved = snapshot.visible(hidden)
         if not saved or self.missing is None:
             return list(saved)
-        return await self.missing(saved, username)
+        missing = await self.missing(saved, username)
+        if self._lists.get(owner) is not snapshot:
+            return []  # turned off, removed or rescored during the library lookup
+        current = self.taste.steering.hidden_now(owner)
+        if current != hidden:
+            visible = {r.ref for r in snapshot.visible(current)}
+            missing = [r for r in missing if r.ref in visible]
+        return missing
+
+    async def newest(self, owner: str, username: str) -> list[CatalogRelease]:
+        """What the apps' newest list starts with: of ``listed``, at most ``SHOWN_MAX``
+        releases with a score of at least ``SHOWN_MIN_SCORE``, at most ``SHOWN_PER_ARTIST``
+        of them reached through the same artist, best first; when fewer pass the score, the
+        best ``MIN_SHOWN`` (with the same limit per artist)."""
+        # Keep the releases and scores from the same check across the library lookup.
+        snapshot = await self._list(owner)
+        listed = await self._missing(snapshot, owner, username)
+        shown: list[CatalogRelease] = []
+        per_artist: Counter[str] = Counter()
+        for release in listed:  # already in descending score order
+            found = snapshot.ranking.get(str(release.ref))
+            if found is None or not found.artist_id:  # waiting for the first ranking
+                continue
+            if len(shown) >= MIN_SHOWN and found.score < SHOWN_MIN_SCORE:
+                break
+            if per_artist[found.artist_id] >= SHOWN_PER_ARTIST:
+                continue
+            per_artist[found.artist_id] += 1
+            shown.append(release)
+            if len(shown) >= SHOWN_MAX:
+                break
+        return shown
 
     # --- the check -----------------------------------------------------------------------
 
@@ -366,12 +569,19 @@ class NewReleases:
         finally:
             self._checking.discard(owner)
             self._lists.pop(owner, None)
+            if owner in self._check_again:
+                self._check_again.discard(owner)
+                # The check may have advanced the due date after a new personal choice.
+                await self.store.execute(
+                    "UPDATE new_release_accounts SET next_at=0 WHERE owner_id=?", [owner]
+                )
+                self._wake.set()
 
     async def _check(self, owner: str, catalog: Catalog) -> None:
         started = self.clock()
         try:
             read = await self.account(owner)
-            followed = await self._followed(read)
+            followed = await self._followed(owner, read)
         except NotSignedIn:
             log.info("new releases: an account's saved sign-in was not accepted; not checked")
             await self._ended(owner, "sign_in", started + CHECK_SECONDS)
@@ -383,20 +593,35 @@ class NewReleases:
         self.checks += 1
         await self._keep_artists(owner, followed)
         rows = await self.store.fetchall(
-            "SELECT artist_id, name FROM new_release_artists WHERE owner_id = ?"
-            " ORDER BY checked_at IS NOT NULL, checked_at, name, artist_id",
+            "SELECT a.artist_id, a.name, a.checked_at, COALESCE(t.affinity, 0) AS affinity,"
+            " COALESCE(f.mode = 'always', 0) AS always FROM new_release_artists a"
+            " LEFT JOIN taste_artists t ON t.owner_id = a.owner_id AND t.artist_id = a.artist_id"
+            " LEFT JOIN new_release_follows f"
+            " ON f.owner_id = a.owner_id AND f.artist_id = a.artist_id WHERE a.owner_id = ?",
             [owner],
+        )
+        order = check_order(
+            [
+                (
+                    str(r["artist_id"]),
+                    str(r["name"]),
+                    max(float(r["affinity"]), ALWAYS_AFFINITY if r["always"] else 0.0),
+                    r["checked_at"] is None or float(r["checked_at"]) < started - STALE_SECONDS,
+                )
+                for r in rows
+            ],
+            self.artists_per_day,
         )
         scope = catalog_scope(catalog)
         asked = looked = failures = 0
         state = ""
-        for row in rows:
-            if self.stopping():
-                return  # the check goes on after the restart
+        for artist_id, name in order:
+            if owner in self._check_again or self.stopping():
+                return  # interrupted by a preference change or shutdown
             if asked >= self.artists_per_day:
-                break  # the others at the next check, those waiting longest first
+                break  # the others at the next check
             try:
-                asked += await self._artist(owner, str(row["artist_id"]), str(row["name"]), catalog)
+                asked += await self._artist(owner, artist_id, name, catalog)
                 looked += 1
                 failures = 0
             except CatalogError as exc:
@@ -421,6 +646,7 @@ class NewReleases:
                 " (length(release_date) >= 10 AND release_date < ?))",
                 [owner, scope, first],
             )
+        await self._score(owner, scope)
         saved = await self.store.fetchone(
             "SELECT COUNT(DISTINCT ref) AS n FROM new_releases WHERE owner_id = ?", [owner]
         )
@@ -446,53 +672,134 @@ class NewReleases:
             [state, next_at, int(finished), self.clock(), owner],
         )
 
-    async def _followed(self, read: Read) -> dict[str, Followed]:
-        """The artists the account follows now, read from Navidrome as the account."""
-        library = str(self.navidrome.library_id)
+    async def _followed(self, owner: str, read: Read) -> dict[str, Followed]:
+        """The artists the account follows now: its profile (computed first when it is not
+        recent, reading Navidrome as the account) and its own choices."""
+        await self.taste.refresh(owner, read)
+        choices = await self.follows(owner)
+        hidden = await self.taste.steering.hidden(owner)
         found: dict[str, Followed] = {}
-
-        def follow(ident: str, name: str, *, favorite: bool = False, played: bool = False) -> None:
-            if nobody(name):
-                return
-            known = found.get(ident)
-            found[ident] = Followed(
-                ident,
-                name,
-                favorite or (known is not None and known.favorite),
-                played or (known is not None and known.played),
+        profile = await self.taste.artists(owner)  # the strongest first
+        # Followed by themselves: those at the minimum, or the strongest when too few are.
+        candidates = [
+            a
+            for a in profile
+            if a.affinity > 0
+            and a.artist_id not in hidden.artists
+            and fold(a.name) not in hidden.artist_names
+            and not nobody(a.name)
+            and choices.get(a.artist_id, ("", "auto"))[1] != "never"
+        ]
+        reached = [a for a in candidates if a.affinity >= FOLLOW_MIN]
+        if len(reached) < MIN_FOLLOWED:
+            reached = candidates[:MIN_FOLLOWED]
+        automatic = {a.artist_id for a in reached}
+        for artist in profile:
+            mode = choices.get(artist.artist_id, ("", "auto"))[1]
+            if mode == "never" or not (mode == "always" or artist.artist_id in automatic):
+                continue
+            found[artist.artist_id] = Followed(
+                artist.artist_id,
+                artist.name,
+                artist.favorite or artist.favorites > 0 or artist.favorite_albums > 0,
+                artist.play_count + artist.guest_count > 0,
+                artist.affinity,
+                artist.reason,
+                mode == "always",
             )
-
-        starred = (await read("getStarred2", [("musicFolderId", library)])).get("starred2")
-        starred = starred if isinstance(starred, dict) else {}
-        for artist in _dicts(starred.get("artist")):
-            if artist.get("id") and artist.get("name"):
-                follow(str(artist["id"]), str(artist["name"]), favorite=True)
-        for kind in ("album", "song"):
-            for entry in _dicts(starred.get(kind)):
-                for ident, name in people(entry):
-                    follow(ident, name, favorite=True)
-        if self.most_played > 0:
-            answer = await read(
-                "getAlbumList2",
-                [("type", "recent"), ("size", str(RECENT_ALBUMS)), ("musicFolderId", library)],
-            )
-            listed = answer.get("albumList2")
-            since = self.clock() - PLAYED_DAYS * 86400
-            plays: Counter[str] = Counter()
-            names: dict[str, str] = {}
-            for album in _dicts(listed.get("album") if isinstance(listed, dict) else None):
-                at = _played_at(album.get("played"))
-                count = album.get("playCount")
-                if at is None or at < since or not isinstance(count, int) or count <= 0:
-                    continue
-                for ident, name in people(album):
-                    if not nobody(name):
-                        plays[ident] += count
-                        names[ident] = name
-            most = sorted(plays, key=lambda i: (-plays[i], fold(names[i]), i))
-            for ident in most[: self.most_played]:
-                follow(ident, names[ident], played=True)
+        for ident, (name, mode) in choices.items():
+            if mode == "always" and ident not in found:
+                found[ident] = Followed(ident, name, False, False, 0.0, "", True)
         return found
+
+    async def _score(self, owner: str, scope: str) -> None:
+        """Rank every saved release the list shows today and keep the ranking
+        (``taste/releases.py``): through each followed artist it was found for, the
+        best."""
+        # A newer ranking (for instance after Stop following) supersedes this one.
+        ticket = self._scoring[owner] = object()
+        stopped = self.taste.steering.stopped(owner)
+        rows = await self.store.fetchall(
+            "SELECT r.ref, r.artist_id, r.data, a.name, COALESCE(t.affinity, 0) AS affinity,"
+            " COALESCE(t.reason, '') AS reason, f.mode = 'always' AS always"
+            " FROM new_releases r LEFT JOIN new_release_artists a"
+            " ON a.owner_id = r.owner_id AND a.artist_id = r.artist_id"
+            " LEFT JOIN taste_artists t ON t.owner_id = r.owner_id AND t.artist_id = r.artist_id"
+            " LEFT JOIN new_release_follows f"
+            " ON f.owner_id = r.owner_id AND f.artist_id = r.artist_id"
+            " WHERE r.owner_id = ? AND r.scope = ?",
+            [owner, scope],
+        )
+        today = self.today()
+        first = today - timedelta(days=self.days)
+        days: dict[str, date] = {}
+        candidates: list[Ranked] = []
+        levels = await self.taste.steering.levels(owner)
+        for row in rows:
+            try:
+                release = release_from_data(json.loads(row["data"]))
+            except Exception as exc:  # written by another version, or damaged
+                log.info("a saved new release unreadable: %s", type(exc).__name__)
+                continue
+            day = released(release.release_date)
+            if day is None or not first <= day <= today:
+                continue  # (one dated ahead is ranked by the check on or after its day)
+            ref = str(row["ref"])
+            days[ref] = day
+            # Boost and Less affect the next ranking, without changing who the
+            # person follows. Always follow retains its explicit minimum.
+            value = levels.affinity(
+                str(row["artist_id"]), str(row["name"] or ""), float(row["affinity"])
+            )
+            why = str(row["reason"])
+            if not row["always"] and value <= 0:
+                continue  # no remaining evidence, including after stopping learning
+            if row["always"]:
+                value = max(value, ALWAYS_AFFINITY)
+                why = why or "you follow them always"
+            candidates.append(
+                candidate(
+                    ref,
+                    str(row["artist_id"]),
+                    str(row["name"] or ""),
+                    release.artist,
+                    release.title,
+                    value,
+                    why,
+                )
+            )
+        ranked = rank(candidates, days, today, self.days)
+        async with self.store.transaction() as db:
+            if self._scoring.get(owner) is not ticket:
+                return
+            del self._scoring[owner]
+            if stopped != self.taste.steering.stopped(owner):
+                return
+            cursor = await db.execute(
+                "SELECT 1 FROM new_release_accounts WHERE owner_id=?", [owner]
+            )
+            if await cursor.fetchone() is None:
+                return  # turned off or removed since the score inputs were read
+            await db.execute("DELETE FROM new_release_scores WHERE owner_id = ?", [owner])
+            await db.executemany(
+                "INSERT INTO new_release_scores"
+                " (owner_id, ref, artist_id, role, base, score, reason, computed_on)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        owner,
+                        r.ref,
+                        r.artist_id,
+                        r.role,
+                        r.base,
+                        r.score,
+                        r.reason,
+                        today.isoformat(),
+                    )
+                    for r in ranked
+                ],
+            )
+        self._lists.pop(owner, None)
 
     async def _keep_artists(self, owner: str, followed: dict[str, Followed]) -> None:
         """The account's followed artists as just read: those no longer followed go, with
@@ -502,7 +809,12 @@ class NewReleases:
             cursor = await db.execute(
                 "SELECT artist_id FROM new_release_artists WHERE owner_id = ?", [owner]
             )
-            gone = [str(r[0]) for r in await cursor.fetchall() if str(r[0]) not in followed]
+            stopped = await _stopped(db, owner)
+            gone = [
+                str(r[0])
+                for r in await cursor.fetchall()
+                if str(r[0]) not in followed or str(r[0]) in stopped
+            ]
             for table in ("new_releases", "new_release_artists"):
                 await db.executemany(
                     f"DELETE FROM {table} WHERE owner_id = ? AND artist_id = ?",  # noqa: S608
@@ -515,22 +827,37 @@ class NewReleases:
                 [
                     (owner, f.artist_id, f.name, int(f.favorite), int(f.played))
                     for f in followed.values()
+                    if f.artist_id not in stopped
                 ],
             )
 
     async def _artist(self, owner: str, artist_id: str, name: str, catalog: Catalog) -> int:
         """One followed artist: its releases that are new, saved for the account. 1 when
         the catalog was asked, 0 when the saved discography was recent enough."""
-        try:
-            answer = await self.navidrome.subsonic("getArtist", [("id", artist_id)])
-        except NavidromeError as exc:
-            if exc.code != NOT_FOUND:
-                raise
-            await self._found(owner, artist_id, catalog, ())  # an artist the library lost
-            return 0
-        entry = answer.get("artist")
-        owned = _dicts(entry.get("album") if isinstance(entry, dict) else None)
-        key = f"{catalog_scope(catalog)}:name:{fold(name)}"
+        selected = CatalogId.parse(artist_id)
+        owned: list[dict[str, Any]]
+        if selected is not None:
+            # An explicit catalog choice can precede the artist's first library song.
+            if selected.kind != "ar" or selected.ref.catalog != catalog.key:
+                await self._found(owner, artist_id, catalog, ())
+                return 0
+            owned = []
+            key = f"{catalog_scope(catalog)}:artist:{selected.ref}"
+        elif artist_id.startswith("name:"):
+            # Tune may know a catalog credit before the artist is in the library.
+            owned = []
+            key = f"{catalog_scope(catalog)}:name:{fold(name)}"
+        else:
+            try:
+                answer = await self.navidrome.subsonic("getArtist", [("id", artist_id)])
+            except NavidromeError as exc:
+                if exc.code != NOT_FOUND:
+                    raise
+                await self._found(owner, artist_id, catalog, ())  # an artist the library lost
+                return 0
+            entry = answer.get("artist")
+            owned = dicts(entry.get("album") if isinstance(entry, dict) else None)
+            key = f"{catalog_scope(catalog)}:name:{fold(name)}"
         fetched = await self.discographies.fetched_at(key)
         saved = None
         if fetched is not None and self.clock() - fetched < FRESH_SECONDS:
@@ -540,7 +867,10 @@ class NewReleases:
             releases: tuple[CatalogRelease, ...] = saved.releases
         else:
             asked = 1
-            releases = await self.additions.discography(catalog, name, owned)
+            if selected is not None:
+                releases = await catalog.artist_releases(selected.ref.id)
+            else:
+                releases = await self.additions.discography(catalog, name, owned)
             if isinstance(releases, PartialReleases):
                 return asked  # a part of the list: looked at again at the next check
             await self.discographies.save(key, tuple(releases))
@@ -567,6 +897,8 @@ class NewReleases:
         scope = catalog_scope(catalog)
         async with self.store.transaction() as db:
             await _still_on(db, owner)
+            if artist_id in await _stopped(db, owner):
+                return  # set to Stop following while it was checked
             cursor = await db.execute(
                 "SELECT ref, found_at FROM new_releases WHERE owner_id = ? AND artist_id = ?",
                 [owner, artist_id],
@@ -599,11 +931,41 @@ class NewReleases:
             )
 
 
+def _listed_names(by_artist: dict[str, list[CatalogRelease]]) -> dict[CatalogRef, str]:
+    """The catalog artist each followed artist's saved releases list, by its item, named as
+    the followed artist (the discography was of the catalog artist of that name). An item
+    two followed artists' releases would name differently has no name."""
+    names: dict[CatalogRef, str] = {}
+    unclear: set[CatalogRef] = set()
+    for name, releases in by_artist.items():
+        found = discography_artist(name, releases) if name else None
+        if found is None:
+            continue
+        if fold(names.setdefault(found.ref, name)) != fold(name):
+            unclear.add(found.ref)
+    return {ref: name for ref, name in names.items() if ref not in unclear}
+
+
+def check_order(
+    artists: Sequence[tuple[str, str, float, bool]], budget: int
+) -> list[tuple[str, str]]:
+    """The order a check looks at the followed artists in, from (ID, name, strength, not
+    looked at for a week): the strongest first, those not looked at for a week ahead of
+    them for at most ``STALE_SHARE`` of the day's ``budget``."""
+    ordered = sorted(artists, key=lambda a: (-a[2], a[1], a[0]))
+    ahead = [a for a in ordered if a[3]][: math.ceil(budget * STALE_SHARE)]
+    first = {a[0] for a in ahead}
+    return [(a[0], a[1]) for a in ahead + [a for a in ordered if a[0] not in first]]
+
+
+async def _stopped(db: Any, owner: str) -> set[str]:
+    cursor = await db.execute(
+        "SELECT artist_id FROM new_release_follows WHERE owner_id = ? AND mode = 'never'", [owner]
+    )
+    return {str(r[0]) for r in await cursor.fetchall()}
+
+
 async def _still_on(db: Any, owner: str) -> None:
     cursor = await db.execute("SELECT 1 FROM new_release_accounts WHERE owner_id = ?", [owner])
     if await cursor.fetchone() is None:
         raise _TurnedOff
-
-
-def _dicts(value: Any) -> list[dict[str, Any]]:
-    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []

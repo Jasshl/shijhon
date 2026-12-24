@@ -156,9 +156,6 @@ class Sessions:
             "DELETE FROM dashboard_sessions WHERE token_hash = ?", [_hash(token)]
         )
 
-    async def end_user(self, username: str) -> None:
-        await self.store.execute("DELETE FROM dashboard_sessions WHERE username = ?", [username])
-
     async def end_owner(self, user_id: str) -> None:
         await self.store.execute("DELETE FROM dashboard_sessions WHERE user_id = ?", [user_id])
 

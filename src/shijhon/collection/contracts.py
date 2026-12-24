@@ -8,16 +8,22 @@ from typing import Any, Final, Literal, Protocol
 
 from shijhon.catalog.model import CatalogRef
 
-Mode = Literal["saved", "original", "all"]
 # The selection of an account that gets real audio only ([placeholders]
 # real_audio_accounts): every song whose audio is in the library, whatever the
 # account's library choices.
 REAL_AUDIO: Final = "real_audio"
-Selection = Literal["saved", "original", "all", "real_audio"]
-BrowseView = Literal["saved", "original", "all", "unsaved"]
+Selection = Literal["real_audio"]
+# The Collection page's views: what the library holds ("saved"), what the account
+# collected outside it ("unsaved"), the catalog music it played recently outside it
+# ("played"), every song ("all"); "original" only for recorded changes that used it.
+BrowseView = Literal["saved", "original", "all", "unsaved", "played"]
 Scope = Literal["song", "album", "artist"]
-MODES: tuple[Mode, ...] = ("saved", "original", "all")
-BROWSE_VIEWS: tuple[BrowseView, ...] = (*MODES, "unsaved")
+BROWSE_VIEWS: tuple[BrowseView, ...] = ("saved", "original", "all", "unsaved", "played")
+# The albums list of an account's Your library: "whole" lists the albums it holds as
+# albums, "any" every album with a song in it (``policy``).
+AlbumList = Literal["whole", "any"]
+ALBUM_LISTS: tuple[AlbumList, ...] = ("whole", "any")
+SORTS = ("title", "artist", "liked")
 
 
 class CollectionError(ValueError):
@@ -62,18 +68,6 @@ class AssetLookup(Protocol):
     async def __call__(
         self, library_id: str, songs: Sequence[Mapping[str, Any]]
     ) -> Mapping[str, str]: ...
-
-
-class ArtworkAccess(Protocol):
-    """Optional caller-authenticated, fixed-upstream cover fetch.
-
-    Revalidate current grants, fetch only configured native getCoverArt IDs, cap the
-    streamed response at 5 MiB and do not follow redirects or arbitrary addresses.
-    The collection service independently verifies the ID, raster bytes and MIME.
-    No reusable credentials enter browser URLs or the shared metadata cache.
-    """
-
-    async def artwork(self, owner_id: str, library_id: str, ident: str) -> tuple[bytes, str]: ...
 
 
 class Restore(Protocol):
@@ -131,7 +125,9 @@ class Query:
     # import was linked to) and "catalog" (every other song). 'original', 'own' and
     # 'shared' remain only for the recorded changes that used them.
     origin: Literal["all", "imported", "catalog", "original", "own", "shared"] = "all"
-    sort: Literal["title", "artist"] = "artist"
+    # "liked": most played and liked first (offered for Earlier additions). "Recently
+    # played" always lists the last played first.
+    sort: Literal["title", "artist", "liked"] = "artist"
     album_id: str = ""
     artist_id: str = ""
     offset: int = 0
@@ -146,7 +142,7 @@ class Query:
             or self.pool not in ("personal", "server")
             or self.scope not in ("song", "album", "artist")
             or self.origin not in ("all", "imported", "catalog", "original", "own", "shared")
-            or self.sort not in ("title", "artist")
+            or self.sort not in SORTS
             or not 1 <= self.limit <= 100
             or not 0 <= self.offset <= 10_000_000
             or len(self.search) > 200

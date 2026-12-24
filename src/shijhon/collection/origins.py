@@ -14,9 +14,7 @@ from typing import Protocol
 import aiosqlite
 
 from shijhon.collection.contracts import Actor, CollectionError
-from shijhon.collection.policy import builtin_profile_id
 from shijhon.collection.profiles import Profiles
-from shijhon.collection.repository import JOIN, WITH_KEYS, joined, saved_sql
 from shijhon.store import Store
 
 
@@ -223,8 +221,10 @@ class Origins:
                 " ON CONFLICT(owner_id,library_id,track_key) DO NOTHING",
                 [setup["legacy_owner_id"], library, "legacy:" + setup_id, now, setup_id],
             )
-            # Materialize only formerly implicit choices. Explicit 0/1 overrides
-            # and their revision/operation history stay intact.
+            # Materialize only formerly implicit choices: a non-owner's Your library (a
+            # live base of the originals) keeps the shared originals it showed, as hand
+            # additions. Explicit 0/1 overrides and their revision/operation history stay
+            # intact.
             await conn.execute(
                 "INSERT INTO collection_membership"
                 "(owner_id,profile_id,library_id,track_key,saved,revision,last_operation)"
@@ -239,60 +239,6 @@ class Origins:
                 " WHERE collection_membership.saved IS NULL",
                 [library, "legacy:" + setup_id, setup_id, setup["legacy_owner_id"]],
             )
-            # A non-owner's Original imported library holds only their own imports once
-            # the originals are the owner's. Keeping it active would silently empty their
-            # app library; switching to All could add catalog music. Freeze an
-            # independent exact selection of what it shows now (the shared originals'
-            # whole albums, favorites, imported playlists, its hand choices) instead, and
-            # activate it with the reviewed CAS.
-            cursor = await conn.execute(
-                "SELECT f.owner_id FROM collection_original_setup_preferences f"
-                " JOIN collection_preferences v ON v.owner_id=f.owner_id"
-                " WHERE f.setup_id=? AND f.owner_id<>? AND f.active_profile_id='original'"
-                " AND v.active_profile_id=f.active_profile_id AND v.revision=f.revision",
-                [setup_id, setup["legacy_owner_id"]],
-            )
-            for account in await cursor.fetchall():
-                owner = str(account["owner_id"])
-                snapshot = secrets.token_hex(16)
-                cursor = await conn.execute(
-                    "SELECT name FROM collection_profiles WHERE owner_id=?", [owner]
-                )
-                names = {str(row["name"]).casefold() for row in await cursor.fetchall()}
-                name, suffix = "Shared original library", 1
-                while name.casefold() in names:
-                    suffix += 1
-                    name = f"Shared original library ({suffix})"
-                await conn.execute(
-                    "INSERT INTO collection_profiles"
-                    "(id,owner_id,name,base_original,mode,created) VALUES (?,?,?,0,'saved',?)",
-                    [snapshot, owner, name, now],
-                )
-                original = builtin_profile_id(owner, "original")
-                await conn.execute(
-                    "INSERT OR IGNORE INTO collection_profiles"
-                    "(id,owner_id,kind,name,base_original,created)"
-                    " VALUES (?,?,'builtin',?,0,?)",
-                    [original, owner, original, now],
-                )
-                # Read while the library's originals are still shared.
-                join = joined(owner, original, library)
-                await conn.execute(
-                    WITH_KEYS + "INSERT INTO collection_membership"
-                    "(owner_id,profile_id,library_id,track_key,saved,revision,last_operation)"
-                    " SELECT p.owner_id,?,t.library_id,t.track_key,1,1,?"
-                    + JOIN
-                    + " WHERE t.library_id=? AND "
-                    + saved_sql("original"),
-                    [*join[:5], snapshot, "legacy:" + setup_id, *join[5:], library],
-                )
-                await conn.execute(
-                    "UPDATE collection_preferences SET active_profile_id=?,revision=revision+1"
-                    " WHERE owner_id=? AND active_profile_id='original' AND revision=("
-                    "SELECT revision FROM collection_original_setup_preferences"
-                    " WHERE setup_id=? AND owner_id=?)",
-                    [snapshot, owner, setup_id, owner],
-                )
             # The reviewed conversion explicitly preserves these owners' shared
             # choices. Keep that positive evidence outside the profile lifecycle.
             await conn.execute(

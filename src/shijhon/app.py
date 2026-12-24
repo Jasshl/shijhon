@@ -126,6 +126,8 @@ from shijhon.quality import Minimum
 from shijhon.readiness import Readiness
 from shijhon.store import Store, skipped
 from shijhon.store.writer import WriterLock
+from shijhon.taste import Steering, Taste, TasteLogs, TasteProfiles
+from shijhon.taste.account import account_error
 from shijhon.views.additions import CatalogAdditions
 from shijhon.views.bursts import Bursts
 from shijhon.views.catalog_ids import CatalogIds
@@ -135,6 +137,7 @@ from shijhon.views.complete import LISTS, CompleteAlbums
 from shijhon.views.complete import VIEWS as ALBUM_VIEWS
 from shijhon.views.covers import CoverPrefetch, CoverSizes
 from shijhon.views.discographies import Discographies
+from shijhon.views.ids import CatalogId
 from shijhon.views.library_artists import LibraryArtists
 from shijhon.views.native_collection_requests import NativeCollectionRequests
 from shijhon.views.newest import METHODS as NEWEST
@@ -196,6 +199,7 @@ class Services:
     notices: Notices | None = None  # notifications of states that need a person
     backups: Control | None = None  # the backup job's channel: a pause, its outcome
     new_releases: NewReleases | None = None  # new releases of the artists accounts follow
+    taste: Taste | None = None  # each person's listening logs, steering and profile
     radio: Radio | None = None  # similar songs and artists
     listenbrainz: ListenBrainz | None = None  # songs and artists listened together
     daily_cap: DailyCap | None = None  # how many releases an account may add in a day
@@ -1030,13 +1034,29 @@ class ShijhonApp:
         # Accepted actions kept to record (large ones, preparations, favorites read).
         self.spawn(collection_requests.run)
         playlists.published = collection_requests.published
-        # Favorites and imported playlists bring whole albums into each account's Original
-        # imported library; its recorded activity into its Shijhon library.
+        # Each person's listening logs (plays, now playing, what Shijhon published to them),
+        # recorded from apps' requests without waiting, and their steering.
+        taste_logs = TasteLogs(store, library_id, stopping=self._stopping)
+
+        async def native_song(ident: str) -> str | None:
+            cid = CatalogId.parse(ident)
+            if cid is None or cid.kind != "tr":
+                return None
+            return await commits.materialized.song(cid.ref)
+
+        taste_logs.native = native_song
+        steering = Steering(store, library_id=str(library_id))
+        await steering.load()
+        radio.steering = steering
+        playlists.history.steering = steering
+        collection_requests.taste = taste_logs
+        playlists.exposures = taste_logs
+        radio.exposures = taste_logs
+        # Each account's favorites keep music in its Your library.
         reasons = Reasons(store, library_id, self.upstream, self.try_spawn)
         self.services.reasons = reasons
         collection_requests.reasons = reasons
         reasons.learned = collection_requests.notify
-        playlists.imported = reasons.imported
         collection = Collection(
             store,
             caller_library,
@@ -1162,13 +1182,23 @@ class ShijhonApp:
             async def read(method: str, params: Sequence[tuple[str, str]]) -> dict[str, Any]:
                 try:
                     return await playlists.client.call(connection, method, params)
-                except UpstreamUnavailable:
-                    raise Unavailable from None
-                except PlaylistError:
-                    raise NotSignedIn from None
+                except PlaylistError as exc:
+                    raise account_error(exc) from None
 
             return read
 
+        # Each person's taste profile, computed in the background (daily, and soon after a
+        # favorite, a rating or steering changed); removed with the account.
+        profiles = TasteProfiles(
+            store, steering, str(library_id), as_account, stopping=self._stopping
+        )
+        taste = Taste(store, taste_logs, steering, profiles)
+        playlists.taste = taste
+        self.spawn(taste_logs.run)
+        self.services.taste = taste
+        collection_requests.taste_changed = profiles.soon
+        reasons.forgetters.append(taste)
+        self.spawn(profiles.run)
         new_releases = NewReleases(
             store,
             navidrome,
@@ -1176,15 +1206,17 @@ class ShijhonApp:
             additions,
             discographies,
             as_account,
+            taste=profiles,
             days=settings.catalog.new_releases_days,
-            most_played=settings.catalog.new_releases_most_played,
             artists_per_day=settings.catalog.new_releases_artists_per_day,
             stopping=self._stopping,
         )
         await new_releases.load()
+        taste.removed = new_releases.forgotten
         newest.releases = new_releases
         new_releases.missing = newest.missing
         self.services.new_releases = new_releases
+        playlists.new_releases = new_releases
         self.spawn(new_releases.run)
         if settings.navidrome.library_path is not None:
             imported = self.services.music_imports
@@ -1247,6 +1279,8 @@ class ShijhonApp:
         collection.query_index = query_index
         collection_requests.query_index = query_index
         access = AccessService(navidrome)
+        # A removed account's artist favorites and Navidrome's entries of them go.
+        self.spawn(partial(reasons.forget_removed, access.removed))
         visibility = Visibility(
             self.upstream,
             self.checker,
@@ -1286,7 +1320,7 @@ class ShijhonApp:
             await source_refresh.verified(principal, token)
             owner = principal.user_id
             if caller_library.has_bearer(owner):
-                await reasons.due_with(owner, lambda: caller_library.starred(owner))
+                await reasons.due_with(owner, reasons.native(lambda: caller_library.sign_in(owner)))
 
         NativeVisibility(visibility, verified=native_verified, service=True).attach(self.proxy)
         self.spawn(source_refresh.run)
@@ -1322,7 +1356,7 @@ class ShijhonApp:
                 library_id=library_id,
             ).attach(self.proxy)
         downloads = Preparation(store, navidrome, download_first, playlists=playlists)
-        # Audio prepared on the Downloads page brings its albums into the Shijhon library.
+        # Audio prepared on the Downloads page is recorded as activity (it keeps nothing).
         downloads.attribution = collection_requests
         self.services.downloads = downloads
         self._opened.append(downloads.aclose)
@@ -1562,11 +1596,6 @@ class ShijhonApp:
             # Where, for a debug log: the frames only - never the exception's message.
             where = "".join(traceback.format_tb(exc.__traceback__))
             log.debug("background work %s failed at:\n%s", name, where)
-
-
-async def _navidrome_version(navidrome: NavidromeService) -> str:
-    pong = await navidrome.subsonic("ping")
-    return str(pong.get("serverVersion") or "").split(" ")[0]
 
 
 async def account_name(navidrome: NavidromeService, user_id: str) -> str | None:

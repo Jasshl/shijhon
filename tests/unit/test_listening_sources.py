@@ -45,6 +45,8 @@ class Navidrome:
     def __init__(self) -> None:
         self.albums: dict[str, list[dict[str, Any]]] = {}  # album -> songs
         self.similar: dict[str, list[dict[str, Any]]] = {}  # song ID -> similar songs
+        self.related: dict[str, list[dict[str, Any]]] = {}
+        self.artists: list[dict[str, str]] = []
         self.calls: list[tuple[str, dict[str, str]]] = []
 
     def play(self, album: str, ident: str, artist: str, title: str, plays: int, at: float) -> None:
@@ -84,6 +86,8 @@ class Navidrome:
         if method == "getAlbum":
             return {"album": {"id": asked["id"], "song": self.albums[asked["id"]]}}
         if method == "search3":
+            if asked.get("artistCount") == "10":
+                return {"searchResult3": {"artist": self.artists}}
             words = asked["query"].casefold().split()
             found = [
                 s
@@ -93,6 +97,8 @@ class Navidrome:
             return {"searchResult3": {"song": found}}
         if method == "getSimilarSongs2":
             return {"similarSongs2": {"song": self.similar.get(asked["id"], [])}}
+        if method == "getArtistInfo2":
+            return {"artistInfo2": {"similarArtist": self.related.get(asked["id"], [])}}
         raise AssertionError(method)
 
 
@@ -114,11 +120,11 @@ async def choose(service: Playlists, **choices: Any) -> Connection:
 def test_the_defaults_are_free_and_a_key_in_use_keeps_last_fm() -> None:
     plain = connected()
     assert (plain.listens_source, plain.similar_source, plain.tags_source) == (
-        "navidrome",
+        "shijhon",
         "listenbrainz",
         "musicbrainz",
     )
-    plain.require_history()  # Navidrome's own plays need nothing
+    plain.require_history()  # The local play log needs no connection
     # A connection saved before the choices existed keeps Last.fm where its key served.
     saved = json.loads(connected(history_user="listener", history_key=SecretStr(KEY)).stored())
     for name in ("listens_source", "similar_source", "tags_source"):
@@ -127,7 +133,7 @@ def test_the_defaults_are_free_and_a_key_in_use_keeps_last_fm() -> None:
     assert (old.listens_source, old.similar_source, old.tags_source) == ("lastfm",) * 3
     # A key without a username served radio and tags, not history.
     keyed = Connection.model_validate({**saved, "history_user": ""})
-    assert keyed.listens_source == "navidrome" and keyed.similar_source == "lastfm"
+    assert keyed.listens_source == "shijhon" and keyed.similar_source == "lastfm"
     # A choice that is saved stays as it is.
     chosen = connected(history_key=SecretStr(KEY), similar_source="navidrome", tags_source="none")
     again = Connection.model_validate_json(chosen.stored())
@@ -176,6 +182,23 @@ async def test_choices_are_saved_and_a_new_history_source_forgets_imported_liste
 # --- listening history -------------------------------------------------------------------
 
 
+async def test_imported_history_reads_the_last_commit_without_the_writer(tmp_path: Path) -> None:
+    async with service_at(tmp_path / "db", ai=False) as service:
+        connection = await choose(
+            service, listens_source="listenbrainz", listenbrainz_user="night-owl"
+        )
+        store = service.repo.store
+        await store.execute(
+            "INSERT INTO playlist_listens VALUES ('owner',1,'Ana Brandt','Boats','')"
+        )
+        async with store.transaction() as writer:
+            await writer.execute("DELETE FROM playlist_listens")
+            with anyio.fail_after(2):
+                plays = await service.history.local_plays(connection)
+            assert [play["title"] for play in plays] == ["Boats"]
+        assert await service.history.local_plays(connection) == []
+
+
 async def test_navidrome_s_plays_are_the_history_and_are_not_saved(tmp_path: Path) -> None:
     async with service_at(tmp_path / "db", ai=False) as service:
         now = time.time()
@@ -185,7 +208,7 @@ async def test_navidrome_s_plays_are_the_history_and_are_not_saved(tmp_path: Pat
         navidrome.play("Harbor", "n3", "Ana Brandt", "Paper Boats", 2, now - 5 * DAY)
         navidrome.play("Old", "n4", "Ilse Marek", "Long Ago", 9, now - 300 * DAY)
         service.client.call = navidrome  # type: ignore[method-assign]
-        connection = await service.connection("owner")
+        connection = await choose(service, listens_source="navidrome")
         listens, first = await service.history.sync(connection)
         assert [(s["title"], s["plays"]) for s in listens] == [
             ("A Quiet Room", 7),
@@ -244,7 +267,7 @@ async def test_navidrome_s_plays_are_read_within_a_budget_and_say_when_cut_short
                 at_once -= 1
 
         service.client.call = slow  # type: ignore[method-assign]
-        connection = await service.connection("owner")
+        connection = await choose(service, listens_source="navidrome")
         started = time.monotonic()
         listens, _ = await service.history.sync(connection)
         assert time.monotonic() - started < 1.5

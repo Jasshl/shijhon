@@ -28,7 +28,7 @@ travel in a query string, between Shijhon and Navidrome only.
   never uses the new one; a sign-in with the same password keeps them. Connected agents
   keep their access after a password change; revoke them on **Playlists**
   ([in detail](reference/how-it-works.md#saved-sign-ins-and-password-changes)).
-- **Forget my playlist settings and history** deletes the saved sign-in and the Downloads
+- **Forget my playlist settings and imported history** deletes the saved sign-in and the Downloads
   copy, and **Disconnect downloads** deletes only the copy. Signing out ends that browser's
   session and deletes neither, and revoking an agent ends only that agent's access.
 - The music-import page asks you to sign in again after an hour without use or a server
@@ -84,7 +84,7 @@ Signing an agent in does not hand its model subscription to Shijhon.
   them, because they are your own choice and may be a service on this machine or your home
   network; Apprise's services make their own connections (HTTP, email, MQTT and others).
   Anyone who can sign in to the dashboard as an administrator can set them.
-- Each person's choices on the Playlists page decide where their listening history,
+- Each person's choices in **Discovery → Settings** decide where their listening history,
   similar songs and tags are asked for. Navidrome's plays and Navidrome's own similar songs
   are read from Navidrome as that person. The history itself is never sent, but a
   discovery mix asks the chosen source of similar songs about the artists and titles of
@@ -94,7 +94,11 @@ Signing an agent in does not hand its model subscription to Shijhon.
   MusicBrainz tags are wanted, looked up at labs.api.listenbrainz.org and then read from
   api.listenbrainz.org, also without a token. Last.fm gets that person's API key with their
   Last.fm username for listening history, or with artists' and songs' names for similar
-  songs and tags.
+  songs and tags. Discovery mixes also ask Navidrome for related artists, including
+  artists outside your library. Unless you choose Navidrome for similar songs,
+  Shijhon can ask your catalog and enabled recommendation adapters about an
+  artist or song by name. When you choose Last.fm, it also gets artist names for
+  these lookups.
 - Last.fm is asked for similar songs and artists when a person who chose Last.fm on the
   Playlists page starts a radio from a song, an album or an artist, or opens an artist's
   page, in their library or in the catalog
@@ -178,6 +182,10 @@ About people, it holds:
 - connected agents' OAuth clients, grants and tokens;
 - personal playlist connections, imported history, requests and preparation jobs, and the
   edits learned from refreshed playlists;
+- each person's [taste profile](reference/taste.md), ratings and choices. By default
+  Shijhon keeps plays, skips and suggested songs for a year and now-playing reports
+  for 90 days. **Stop learning from listening** stops new listening and suggestion
+  records and leaves existing records to expire. Removing the account removes them all.
 - music import jobs and their file lists;
 - for accounts that turned new releases on, the artists they follow and the releases found
   for them, removed when they turn it off;
@@ -186,12 +194,13 @@ About people, it holds:
   older ones are removed when the next addition is counted and at each start.
 
 For each account, the collection also keeps its library profiles and a durable record of
-the catalog and shared music it added: when it was first added, the recording's details,
-and whether it came from the account's activity (a play, favorite, rating, playlist,
-download, share or bookmark in an app, a playlist Shijhon published for it, audio it
-prepared) or from a choice on the Collection page. It keeps the account's favorites as
-last read from Navidrome and the songs of the playlists it imported, for its Original
-imported library, and the songs and albums of accepted actions until they are recorded.
+the catalog and shared music it used or added: when it was first recorded, the recording's
+details, when the account last played it, and whether it came from the account's activity
+(a play, favorite, rating, playlist, download, share or bookmark in an app, a playlist
+Shijhon published for it, audio it prepared) or from a choice on the Collection page. It
+keeps why music is in the account's Your library and since when (an add, a favorite, an
+import, a choice on the Collection page), the account's favorites as last read from
+Navidrome, and the songs and albums of accepted actions until they are recorded.
 From the upgrade to schema 24 it also keeps, once, the catalog albums carried over and,
 once given, the account they were given to (its user ID, its user name then and when).
 Disabling songs or archiving a profile does not erase these choices. This is one record
@@ -217,9 +226,8 @@ recording you already have. Shijhon writes nowhere else in your library, except 
 imports folder when [music imports](music-imports.md) are on, which holds the files people
 upload, and the artist lists of files in your music folder when **Also fix files in your
 music folder** is on ([how it works](how-it-works.md#each-artist-of-a-joined-credit); off
-by default). Optional playlist discovery imports a personal history profile from Last.fm or
-ListenBrainz, or reads Navidrome's plays without saving them; playback scrobbles remain
-authoritative in Navidrome.
+by default). Discovery uses Shijhon's local play log by default. You can also import
+listens from Last.fm or ListenBrainz or use Navidrome's play counts.
 
 ## What the cleanup reads
 

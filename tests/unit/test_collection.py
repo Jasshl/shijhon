@@ -9,6 +9,7 @@ import pytest
 from shijhon.collection.contracts import Actor, CollectionError
 from shijhon.collection.index import Index
 from shijhon.store import Store
+from tests.unit.database import open_store
 
 pytestmark = pytest.mark.anyio
 
@@ -280,7 +281,7 @@ async def test_the_store_answers_while_a_snapshot_reads(tmp_path):
 async def setup_collection(tmp_path, rows):
     from shijhon.collection.service import Collection
 
-    store = await Store.open(tmp_path / "collection.db")
+    store = await open_store(tmp_path / "collection.db")
     access = FakeAccess(rows)
     service = Collection(store, access)
     from shijhon.collection.origins import Origins
@@ -321,7 +322,7 @@ async def change(service, query, action="save", owner="one", selected=None, prof
 async def test_defaults_provenance_and_personal_exclusion(tmp_path):
     from shijhon.collection.contracts import Query
 
-    # Catalog songs in an album of their own: no original brings it into All.
+    # Catalog songs in an album of their own: no original brings it into Your library.
     store, _access, service = await setup_collection(
         tmp_path,
         [
@@ -332,14 +333,14 @@ async def test_defaults_provenance_and_personal_exclusion(tmp_path):
     )
     try:
         assert await service.visible_song_ids("one", "1", ["s1", "s2", "s3"]) == {"s1"}
-        personal = await service.create_profile("one", "Subset", start="original")
+        personal = await service.create_profile("one", "Subset", start="library")
         await service.activate_profile("one", personal)
         ident = await change(
             service, Query(view="all", scope="song"), "remove", selected=["native:s1"]
         )
         assert not await service.visible_song_ids("one", "1", ["s1"])
         assert await service.visible_song_ids("two", "1", ["s1"]) == {"s1"}
-        assert await service.visible_song_ids("one", "1", ["s1"], mode="original") == {"s1"}
+        assert await service.visible_song_ids("one", "1", ["s1"], profile_id="library") == {"s1"}
         assert (await service.browse("one", "1", Query(view="all", scope="song")))["total"] == 3
         undo = await service.undo("one", ident)
         await finish(service, undo)
@@ -347,9 +348,9 @@ async def test_defaults_provenance_and_personal_exclusion(tmp_path):
         assert (await service.profile("one"))["id"] == personal
         await service.browse("one", "1", Query(view="all"))
         assert (await service.profile("one"))["id"] == personal
-        await service.set_mode("one", "all")
+        await service.activate_profile("one", "library")
         assert await service.visible_song_ids("one", "1", ["s1", "s2", "s3"]) == {"s1"}
-        assert (await service.profile("two"))["selection_id"] == "all"
+        assert (await service.profile("two"))["selection_id"] == "library"
     finally:
         await store.close()
 
@@ -432,7 +433,7 @@ async def test_newer_changes_after_review_are_protected_and_access_is_rechecked(
     query = Query(view="all", scope="song")
     store, access, service = await setup_collection(tmp_path, [song(1)])
     try:
-        custom = await service.create_profile("one", "Subset", start="original")
+        custom = await service.create_profile("one", "Subset", start="library")
         await service.activate_profile("one", custom)
         old = await service.prepare("one", "1", query, action="remove", request_key="old")
         await finish(service, old)
@@ -444,7 +445,7 @@ async def test_newer_changes_after_review_are_protected_and_access_is_rechecked(
             service.profile("one"),
             service.browse("one", "1", query),
             service.operation("one", old),
-            service.set_mode("one", "all"),
+            service.activate_profile("one", "library"),
             service.visible_song_ids("one", "1", ["s1"]),
         ):
             with pytest.raises(CollectionError):
@@ -489,7 +490,7 @@ async def test_same_native_identity_keeps_explicit_remove_when_provenance_change
 
     store, access, service = await setup_collection(tmp_path, [song(1, path="_shijhon/1.flac")])
     try:
-        custom = await service.create_profile("one", "Subset", start="original")
+        custom = await service.create_profile("one", "Subset", start="library")
         await service.activate_profile("one", custom)
         await change(service, Query(view="all", scope="song"), "remove")
         access.rows = [song(1, path="Purchased/1.flac")]
@@ -497,7 +498,7 @@ async def test_same_native_identity_keeps_explicit_remove_when_provenance_change
         row = await store.fetchone("SELECT * FROM collection_tracks WHERE present=1")
         assert row["track_key"] == "catalog:s1" and row["original"] == 1
         assert not await service.visible_song_ids("one", "1", ["s1"])
-        assert await service.visible_song_ids("one", "1", ["s1"], mode="original") == {"s1"}
+        assert await service.visible_song_ids("one", "1", ["s1"], profile_id="library") == {"s1"}
     finally:
         await store.close()
 
@@ -507,7 +508,7 @@ async def test_policy_is_before_count_and_pagination_and_identifiers_are_validat
 
     store, _access, service = await setup_collection(
         tmp_path,
-        # Catalog songs in an album of their own: no original brings it into All.
+        # Catalog songs in an album of their own: no original brings it into Your library.
         [
             song(i, path="_shijhon/a.flac", albumId="c1")
             if i < 5
@@ -614,7 +615,7 @@ async def test_profiles_are_independent_activation_is_explicit_and_archive_is_re
     )
     try:
         everyday = (await service.profile("one"))["selection_id"]
-        assert everyday == "all"
+        assert everyday == "library"
         assert await service.list_profiles("one") == []
         empty = await service.create_profile("one", "Discovery", start="empty")
         assert (await service.profile("one"))["selection_id"] == everyday
@@ -636,7 +637,7 @@ async def test_profiles_are_independent_activation_is_explicit_and_archive_is_re
         copied = await service.create_profile("one", "Workout", start="copy", source=empty)
         assert await service.visible_song_ids("one", "1", ["s1", "s2"], profile_id=copied) == {"s2"}
         await service.rename_profile("one", copied, "Training")
-        assert (await service.profile("one"))["selection_id"] == "all"
+        assert (await service.profile("one"))["selection_id"] == "library"
         await service.activate_profile("one", copied)
         assert (await service.profile("one"))["id"] == copied
         assert await service.visible_song_ids("one", "1", ["s1", "s2"]) == {"s2"}
@@ -756,13 +757,13 @@ async def test_filtered_bulk_freezes_exact_source_tracks_in_mixed_groups(tmp_pat
             Query(view="all", scope=scope, origin="catalog"),
             action="save",
             request_key="catalog",
-            profile_id="shijhon",
+            profile_id="library",
         )
         assert (await finish(service, builtin))["total"] == 1
         await service.approve("one", builtin)
         await finish(service, builtin)
-        assert await chosen((await service.profile("one", "shijhon"))["id"]) == {"catalog:s2"}
-        assert await service.visible_song_ids("one", "1", ["s1", "s2"], profile_id="shijhon") == {
+        assert await chosen((await service.profile("one", "library"))["id"]) == {"catalog:s2"}
+        assert await service.visible_song_ids("one", "1", ["s1", "s2"], profile_id="library") == {
             "s1",
             "s2",
         }
@@ -849,13 +850,13 @@ async def test_builtin_bulk_imported_filter_never_reaches_catalog_songs(
 ):
     from shijhon.collection.contracts import Query
 
-    # The catalog song is in an album of its own: no original brings it into All.
+    # The catalog song is in an album of its own: no original brings it into Your library.
     store, _access, service = await setup_collection(
         tmp_path, [song(1), song(2, path="_shijhon/a.flac", albumId="c1")]
     )
     try:
         shown = await service.browse(
-            "one", "1", Query(view="all", origin="imported", scope=scope), profile_id="all"
+            "one", "1", Query(view="all", origin="imported", scope=scope), profile_id="library"
         )
         assert shown["rows"][0]["tracks"] == 1 and shown["rows"][0]["originals"] == 1
         ident = await service.prepare(
@@ -865,30 +866,26 @@ async def test_builtin_bulk_imported_filter_never_reaches_catalog_songs(
             action=action,
             selected=(["a1"] if scope == "album" else ["r1"]) if selected_group else None,
             request_key="no-expansion",
-            profile_id="all",
+            profile_id="library",
         )
         frozen = await finish(service, ident)
-        # Only the imported song: the own import is in All already, and a removal of it
-        # wins in All.
+        # Only the imported song: the own import is in Your library already, and a removal
+        # of it wins there.
         assert frozen["total"] == 1 and frozen["affected"] == int(action == "remove")
         await service.approve("one", ident)
         assert (await finish(service, ident))["changed"] == int(action == "remove")
         assert await service.visible_song_ids("one", "1", ["s1", "s2"]) == (
             {"s1"} if action == "save" else set()
         )
-        assert await service.visible_song_ids("one", "1", ["s1", "s2"], profile_id="original") == {
-            "s1"
-        }
         rows = await store.fetchall("SELECT track_key,saved FROM collection_membership")
         assert [tuple(r) for r in rows] == [("native:s1", int(action == "save"))]
     finally:
         await store.close()
 
 
-@pytest.mark.parametrize("source,old_action", [("all", "remove"), ("shijhon", "save")])
-async def test_builtin_copy_keeps_hand_choices_on_tracks_that_became_original(
-    tmp_path, source, old_action
-):
+@pytest.mark.parametrize("old_action", ["remove", "save"])
+async def test_builtin_copy_keeps_hand_choices_on_tracks_that_became_original(tmp_path, old_action):
+    source = "library"
     from shijhon.collection.contracts import Query
 
     store, access, service = await setup_collection(
@@ -901,9 +898,8 @@ async def test_builtin_copy_keeps_hand_choices_on_tracks_that_became_original(
         access.rows = [song(1), song(2, path="Purchased/2.flac"), song(3, path="_shijhon/3.flac")]
         await service.refresh("one", "1")
         expected = await service.visible_song_ids("one", "1", ["s1", "s2", "s3"], profile_id=source)
-        # A hand choice wins in its library, also over a song that is an import now; songs
-        # added by hand to Shijhon library bring their whole album.
-        assert expected == ({"s1", "s3"} if source == "all" else {"s1", "s2", "s3"})
+        # A hand choice wins in its library, also over a song that is an import now.
+        assert expected == ({"s1", "s3"} if old_action == "remove" else {"s1", "s2", "s3"})
         copied = await service.create_profile("one", "Copy", start="copy", source=source)
         assert (
             await service.visible_song_ids("one", "1", ["s1", "s2", "s3"], profile_id=copied)
@@ -931,28 +927,20 @@ async def test_management_counts_match_builtin_policy_after_catalog_becomes_orig
     try:
         await change(service, Query(view="all", scope="song"), old_action, selected=["catalog:s2"])
         await change(service, Query(view="all", scope="song"), "save", selected=["catalog:s3"])
-        await change(
-            service,
-            Query(view="all", scope="song"),
-            "save",
-            selected=["catalog:s3"],
-            profile="shijhon",
+        custom = await service.create_profile(
+            "one", "Personal subset", start="copy", source="library"
         )
-        custom = await service.create_profile("one", "Personal subset", start="copy", source="all")
         access.rows = [song(1), song(2, path="Purchased/2.flac"), song(3, path="_shijhon/3.flac")]
         await service.refresh("one", "1")
         keys = {
             row["track_key"]: row["song_id"]
             for row in await store.fetchall("SELECT track_key,song_id FROM collection_tracks")
         }
-        # Original holds the whole album of the import, Shijhon library the whole album of
-        # its hand-added song; All's own choices win in All and in its copy, also over the
-        # song that became an import.
+        # Your library's own choices win in it and in its copy, also over the song that
+        # became an import.
         chosen = {"s1", "s2", "s3"} if old_action == "save" else {"s1", "s3"}
         for profile, expected in (
-            ("original", {"s1", "s2", "s3"}),
-            ("shijhon", {"s1", "s2", "s3"}),
-            ("all", chosen),
+            ("library", chosen),
             (custom, chosen),
         ):
             assert (

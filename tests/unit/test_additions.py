@@ -24,7 +24,6 @@ from shijhon.proxy.params import RestCall
 from shijhon.views.additions import (
     CatalogAdditions,
     _count,
-    _same_song,
     _term,
     _wanted,
     as_library,
@@ -126,15 +125,6 @@ def test_navidrome_album_entries() -> None:
     plain = {"name": "A", "artist": "B", "year": 0, "songCount": 7, "releaseTypes": []}
     assert library_album(plain).kind is None and library_album(plain).year is None
     assert library_album({**plain, "isCompilation": True}).kind == ReleaseKind.COMPILATION
-
-
-def test_the_same_song_by_title_artist_and_length() -> None:
-    track = CatalogTrack(CatalogRef("demo", "1"), "Open Door (Remastered)", "Mara Vance", 201_900)
-    song = {"title": "Open Door", "artist": "Mara Vance feat. Guest", "duration": 201}
-    assert _same_song(track, song)
-    assert not _same_song(track, {**song, "duration": 196})
-    assert not _same_song(track, {**song, "title": "Open Door (Live)"})
-    assert not _same_song(track, {**song, "artist": "Somebody Else"})
 
 
 class Stub:
@@ -285,6 +275,23 @@ async def test_a_library_artists_name_is_looked_up_once_and_within_the_budget() 
 
 def song(ident: str, title: str, artist: str, ms: int, **flags: bool) -> CatalogTrack:
     return CatalogTrack(CatalogRef("x", ident), title, artist, ms, **flags)
+
+
+@pytest.mark.anyio
+async def test_search_checks_each_library_copy_of_the_recording_title() -> None:
+    views = additions(Stub())
+
+    async def unlinked(refs: list[str]) -> dict[str, tuple[str, ...]]:
+        return {}
+
+    views._linked = unlinked  # type: ignore[method-assign]
+    track = song("a", "Open Door (Remastered)", "Mara Vance", 201_900)
+    live = song("b", "Open Door (Live)", "Mara Vance", 201_900)
+    own = {"title": "Open Door", "artist": "Mara Vance feat. Guest", "duration": 201}
+    others = [{**own, "duration": 196}, {**own, "artist": "Somebody Else"}]
+    assert await views._missing_songs([track, live, track], others) == [track, live]
+    assert await views._missing_songs([track, live], [*others, own]) == [live]
+    assert await views._missing_songs([track, live], [own, *others]) == [live]
 
 
 def test_songs_without_flags_merge_on_title_artist_and_length() -> None:

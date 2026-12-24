@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Can't reach the server – Shijhon</title>
+<style>
+  :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+  body { max-width: 32rem; margin: 15vh auto; padding: 1.25rem; }
+  h1 { font-size: 1.5rem; }
+  main a { display: inline-block; padding: .6rem 1rem; border-radius: .45rem;
+           color: white; background: #285746; text-decoration: none; }
+  footer { margin-top: 3rem; font-size: .85rem; }
+</style>
+</head>
+<body>
+<main>
+  <strong>Shijhon</strong>
+  <h1>Can't reach the server</h1>
+  <p>Check your connection and try again.</p>
+  <a href="{{ prefix }}/home">Try Home again</a>
+</main>
+{% from "_macros.html" import legal %}
+<footer>{{ legal(version, copyright, license, source_url) }}</footer>
+</body>
+</html>

@@ -154,10 +154,11 @@ async def test_deferred_album_records_every_page_and_keeps_queue_until_commit(
     record = recorder.history.record_catalog
     pages = []
 
-    async def fail_last_page(actor, library, tracks, *, db):
+    async def fail_last_page(actor, library, tracks, *, db, played_at=None):
         pages.append(len(tracks))
-        assert await (await db.execute("SELECT 1 FROM collection_pending")).fetchone()
-        await record(actor, library, tracks, db=db)
+        # (taken from the queue in the same transaction: back if it fails)
+        assert not await (await db.execute("SELECT 1 FROM collection_pending")).fetchone()
+        await record(actor, library, tracks, db=db, played_at=played_at)
         if len(pages) == 3:
             raise RuntimeError("last page failed")
 
@@ -358,3 +359,47 @@ async def test_an_unrecordable_recording_is_passed_over_without_a_warning(
     assert recorder.upstream.send.await_count == 1
     rows = await recorder.store.fetchall("SELECT track_key FROM collection_history")
     assert len(rows) == 1
+
+
+async def test_an_added_album_records_every_song_of_its_release_also_an_owned_one(
+    recorder: CollectionRequests,
+) -> None:
+    """A release one of whose songs is another account's import (linked, owned): the add
+    keeps the album Navidrome showed, by its release, and records both songs as the
+    account's activity - the import's removal asks who has that song."""
+    tracks = tuple(
+        replace(track(n), ref=CatalogRef("demo", f"mixed{n}"), album=CatalogRef("demo", "mixed"))
+        for n in (1, 2)
+    )
+    release = CatalogRelease(
+        CatalogRef("demo", "mixed"),
+        "Cloud House",
+        "Glass Orchard",
+        ReleaseKind.ALBUM,
+        "2020",
+        tracks=tracks,
+    )
+    async with recorder.store.transaction() as db:
+        await db.execute(
+            "INSERT INTO releases(ref,folder,album_id,title,artist,album_tags,data,created_at)"
+            " VALUES ('demo:mixed','_shijhon/mixed','native-mixed','Cloud House',"
+            "'Glass Orchard','{}',?,1)",
+            [json.dumps(release_data(release))],
+        )
+        await db.executemany(
+            "INSERT INTO track_links VALUES (?,?,?,?)",
+            [
+                ("demo:mixed1", "native-1", "demo:mixed", 0),
+                ("demo:mixed2", "imported", "demo:mixed", 1),
+            ],
+        )
+    principal = Principal("one", "listener", False, frozenset({1}))
+    await recorder.added(principal, "demo:mixed", "native-mixed")
+    reason = await recorder.store.fetchone(
+        "SELECT item,album_id FROM collection_reasons WHERE owner_id='one' AND reason='add'"
+    )
+    assert tuple(reason) == ("demo:mixed", "native-mixed")
+    rows = await recorder.store.fetchall(
+        "SELECT catalog_data FROM collection_history WHERE owner_id='one'"
+    )
+    assert {json.loads(r["catalog_data"])["ref"]["id"] for r in rows} == {"mixed1", "mixed2"}

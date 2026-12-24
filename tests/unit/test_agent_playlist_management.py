@@ -496,7 +496,7 @@ def test_discovery_mixes_need_history_permission_and_a_history_source(tmp_path: 
             denied = await call(http, token, "create_discovery_mix", args)
             assert denied["error"]["missing_permissions"] == ["history"]
             token = await connect(http, "create status history")
-            # Navidrome's own plays need nothing; ListenBrainz needs a username.
+            # Shijhon records plays locally. ListenBrainz needs a username.
             caps = await call(http, token, "get_capabilities")
             assert caps["features"]["discovery_mix"]["configured"]
             await service.repo.connect(connected(listens_source="listenbrainz"))

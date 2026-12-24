@@ -208,21 +208,15 @@ async def test_complete_bytes_tags_ids_private_staging_and_same_bytes_linked_can
         ) == sorted([first_id, first_id, second_id])
         all_ids = [ident for _, ident in receipts]
         assert linked_song in all_ids
-        # Import credit stays personal: each account's Original holds its own imports,
-        # the second account's being the song its import was linked to...
-        assert await collection.visible_song_ids(first_id, "1", all_ids, mode="original") == set(
-            all_ids
-        )
-        assert await collection.visible_song_ids(second_id, "1", all_ids, mode="original") == {
-            linked_song
-        }
-        # ... and each All the whole albums of its imports.
+        # Import credit stays personal: each account's Your library holds the whole albums
+        # of its own imports, the second account's being the album of the song its import
+        # was linked to.
+        assert await collection.visible_song_ids(first_id, "1", all_ids) == set(all_ids)
         album_of = {
             str(row["id"]): str(row["albumId"]) for row in await caller.songs(first_id, "1", 0, 500)
         }
-        assert await collection.visible_song_ids(second_id, "1", all_ids) == {
-            ident for ident in all_ids if album_of[ident] == album_of[linked_song]
-        }
+        linked_album = {ident for ident in all_ids if album_of[ident] == album_of[linked_song]}
+        assert await collection.visible_song_ids(second_id, "1", all_ids) == linked_album
         third_id = nd.create_user("new-account", "invented-password-c")
         third = nd.login("new-account", "invented-password-c")
         caller.tokens[third_id] = third["token"]
@@ -238,12 +232,8 @@ async def test_complete_bytes_tags_ids_private_staging_and_same_bytes_linked_can
         await service.aclose()
         collection.index.asset_lookup = AssetResolver(store, library_id="1", library_path=nd.music)
         await collection.refresh(third_id, "1")
-        assert await collection.visible_song_ids(first_id, "1", all_ids, mode="original") == set(
-            all_ids
-        )
-        assert await collection.visible_song_ids(second_id, "1", all_ids, mode="original") == {
-            linked_song
-        }
+        assert await collection.visible_song_ids(first_id, "1", all_ids) == set(all_ids)
+        assert await collection.visible_song_ids(second_id, "1", all_ids) == linked_album
         assert await collection.visible_song_ids(third_id, "1", all_ids) == set()
     finally:
         await service.aclose()

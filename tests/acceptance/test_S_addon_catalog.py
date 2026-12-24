@@ -696,7 +696,8 @@ SIMILAR = [
     ("Selma Roe", "Last Ferry"),
     ("Mara Venn", "Harbor Lights"),
 ]
-SIMILAR_IDS = ["t102", "t104", "t201", "t301", "t303", "t401", "t1201", "t1202", "t1203", "t103"]
+# Song radio keeps four tracks by Mara Venn and the first two by Selma Roe.
+SIMILAR_IDS = ["t102", "t104", "t201", "t301", "t303", "t401", "t1201", "t1202", "t103"]
 
 
 @pytest.fixture
@@ -757,7 +758,7 @@ def test_a_busy_add_on_s_radio_gets_its_catalog_songs_and_nothing_rests(
 ) -> None:
     """The add-on takes two requests at a time and answers the others "busy" (HTTP 503
     ``worker_busy`` with ``Retry-After``, as an add-on whose worker is full does): radio's searches
-    are asked again after that time, the list gets every catalog song, and neither radio
+    are asked again after that time, the list gets every eligible song, and neither radio
     nor searches rest."""
     radio, additions = world.services.radio, world.services.additions
     assert radio is not None and additions is not None
@@ -767,10 +768,10 @@ def test_a_busy_add_on_s_radio_gets_its_catalog_songs_and_nothing_rests(
         with collected("shijhon") as lines:
             songs = radio_of(client, world)
         assert held.busy_answers > 0 and held.most_active <= 2
-        # Every song, in order: as the catalog's (Selma Roe's may be the library's own
+        # Every eligible song, in order: as the catalog's (Selma Roe's may be the library's own
         # entries, added by an earlier test).
         catalog_only = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
-        assert len(songs) == len(SIMILAR)
+        assert len(songs) == len(SIMILAR_IDS)
         assert [s for s in songs if s in catalog_only] == catalog_only
         assert radio.resting_until < radio.clock() and additions.resting_until < additions.clock()
         assert not any("not ready yet" in line or "unavailable" in line for line in lines)
@@ -865,10 +866,10 @@ def test_a_list_whose_lookups_stay_busy_is_saved_without_them_and_made_again(
     listening: FakeListenBrainz,
 ) -> None:
     """Two of a radio's ten searches are answered busy past their time, again and again:
-    the list ends all the same with the other eight (and its artist's radio after them) -
+    the list ends all the same with seven eligible songs (and its artist's radio after them) -
     saved, and shown at once by the next request -, radio's lookups go fewer at once
     meanwhile, and nothing rests. It is made again only once it is half an hour old, by
-    the next request then, in the background - now with all ten."""
+    the next request then, in the background - now with all nine eligible songs."""
     radio, additions = world.services.radio, world.services.additions
     assert radio is not None and additions is not None
     stuck.busy_terms.update({"low tide": 1000, "harbor lights": 1000})
@@ -877,11 +878,11 @@ def test_a_list_whose_lookups_stay_busy_is_saved_without_them_and_made_again(
     with collected("shijhon.views.radio") as lines:
         songs = radio_of(client, world)
         assert stuck.busy_answers > 0
-        # The other eight in their order (Selma Roe's may be the library's own entries,
+        # The seven eligible songs in order (Selma Roe's may be the library's own entries,
         # added by an earlier test), then the artist's radio fills up a list that short.
         others = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
         others = [song for song in others if song not in left_out]
-        first = songs[: len(SIMILAR) - 2]
+        first = songs[: len(SIMILAR_IDS) - 2]
         assert not left_out & set(first) and [s for s in first if s in others] == others
         assert any("lookups left out (the catalog busy" in line for line in lines)
         assert any("the catalog busy; " in line for line in lines)
@@ -901,7 +902,7 @@ def test_a_list_whose_lookups_stay_busy_is_saved_without_them_and_made_again(
         assert any("list saved (refreshing)" in line for line in lines[before:])
         made(world)
     found = client.ok("getSimilarSongs2", {"id": seed})["similarSongs2"].get("song", [])
-    ids = [str(s["id"]) for s in found][: len(SIMILAR)]
+    ids = [str(s["id"]) for s in found][: len(SIMILAR_IDS)]
     catalog_only = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
     assert [s for s in ids if s in catalog_only] == catalog_only
 
@@ -920,7 +921,7 @@ def test_a_lookup_busy_past_its_time_is_tried_again_once_the_others_are_done(
         songs = radio_of(client, world)
         assert stuck.busy_terms["low tide"] == 0
         catalog_only = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
-        assert len(songs) == len(SIMILAR)
+        assert len(songs) == len(SIMILAR_IDS)
         assert [s for s in songs if s in catalog_only] == catalog_only
         assert not any("left out" in line or "failed" in line for line in lines)
         assert any("the catalog busy; " in line for line in lines)  # (and fewer at once)
@@ -953,11 +954,11 @@ def test_a_lookup_that_fails_while_the_others_are_answered_is_left_out_and_nothi
     seed = ident("tr", "t101")
     with collected("shijhon.views.radio") as lines:
         songs = radio_of(client, world)
-        # The other nine in their order (Selma Roe's may be the library's own entries),
+        # The eight eligible songs in order (Selma Roe's may be the library's own entries),
         # then the artist's radio fills up a list that short.
         others = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
         others = [song for song in others if song != ident("tr", "t201")]
-        first = songs[: len(SIMILAR) - 1]
+        first = songs[: len(SIMILAR_IDS) - 1]
         assert ident("tr", "t201") not in first and [s for s in first if s in others] == others
         assert any("lookups left out (the catalog busy, failing" in line for line in lines)
         assert not any("the catalog unavailable" in line for line in lines)
@@ -995,7 +996,7 @@ def test_a_rate_limit_ends_a_list_s_lookups_keeps_what_was_found_and_rests_radio
         with collected("shijhon.views.radio") as lines:
             songs = radio_of(client, world)
         assert songs[:2] == [ident("tr", "t102"), ident("tr", "t104")]
-        assert ident("tr", "t201") not in songs and len(songs) < len(SIMILAR) - 1
+        assert ident("tr", "t201") not in songs and len(songs) < len(SIMILAR_IDS) - 1
         assert not stuck.searched("harbor lights")  # (the last search: never asked)
         assert any("the catalog rate limited" in line for line in lines)
         assert any("lookups left out" in line for line in lines)
@@ -1060,7 +1061,7 @@ def test_an_add_on_that_refuses_kinds_is_searched_without_it_from_then_on(
     try:
         songs = radio_of(client, world)
         catalog_only = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
-        assert len(songs) == len(SIMILAR)
+        assert len(songs) == len(SIMILAR_IDS)
         assert [s for s in songs if s in catalog_only] == catalog_only
         asked = list(zip(stuck.terms, stuck.kinds, strict=True))
         refused = [(i, term) for i, (term, kinds) in enumerate(asked) if kinds is not None]
@@ -1086,7 +1087,7 @@ def test_an_add_on_that_ignores_kinds_answers_as_before(
     try:
         songs = radio_of(client, world)
         catalog_only = [ident("tr", own) for own in SIMILAR_IDS if not own.startswith("t12")]
-        assert len(songs) == len(SIMILAR)
+        assert len(songs) == len(SIMILAR_IDS)
         assert [s for s in songs if s in catalog_only] == catalog_only
         assert set(lookups(stuck)) == {"track"}
     finally:

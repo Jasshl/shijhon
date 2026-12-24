@@ -9,8 +9,14 @@ always emits for its type, with the same JSON types (strict OpenSubsonic clients
 reject an answer otherwise): every artist reference has an ID - the library
 artist's, else the catalog artist's, else a reference through the song or album that
 credits it (``catalog.model.item_artist``), which the artist view resolves. A credit is
-split only where the catalog lists as many artists, or on "feat.": a band such as "Salt,
+split only where the catalog lists as many artists, on "feat.", or around the name of its
+one artist item where that name is known here and is one of several in the credit
+(``names``; "Kali Fen & Orrin Pike" with the item of "Kali Fen"): a band such as "Salt,
 Ash & Ember" stays one artist.
+
+``names`` gives the name of a catalog artist item when the caller knows it without asking
+the catalog: the artist whose page or discography it is, a search's own artists, the
+catalog artists shown recently (``views/shown.py``).
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from shijhon.artist_lists.names import split_around
 from shijhon.catalog.model import (
     CatalogArtist,
     CatalogRef,
@@ -41,6 +48,11 @@ _GENRE_SPLIT = re.compile(r"\s*[;/,]\s*")
 ARTIST_IMAGE_SIZE = 1200
 Library = Mapping[str, str]  # folded artist name -> native artist ID
 _NONE: Library = {}
+Names = Callable[[CatalogRef], str | None]  # a catalog artist item's name, when known here
+
+
+def no_names(ref: CatalogRef) -> str | None:
+    return None
 
 
 _SKIPPED: set[tuple[str, str]] = set()  # items already logged as skipped
@@ -100,6 +112,7 @@ def _people(
     kind: str,
     owner: tuple[str, tuple[CatalogRef, ...]] | None = None,
     title: str = "",
+    names_of: Names = no_names,
 ) -> list[dict[str, str]]:
     """Artist references, each with a name and an ID: the library artist of that name, else
     the catalog's artist item - paired by position when the catalog lists as many as
@@ -107,7 +120,8 @@ def _people(
     ``source``, the song ("t") or album ("a") crediting it. ``owner``: the album artist
     (credit and items) of a song, whose name gets its item. ``title``: a song's, which
     keeps the credit whole when it names a featured artist, as its placeholder's tags do
-    (``credited_names``)."""
+    (``credited_names``). ``names_of``: the known names of artist items, by which a credit
+    with one item is cut around that item's name (``_around``)."""
 
     def person(name: str, ref: CatalogRef | None, index: int) -> dict[str, str]:
         if ref is None and owner is not None and len(owner[1]) == 1:
@@ -122,11 +136,43 @@ def _people(
         return [person("", refs[0], 0)] if refs else []
     if parts := credited_names(credit, len(refs), title):
         return [person(n, r, i) for i, (n, r) in enumerate(zip(parts, refs, strict=True))]
+    own = names_of(refs[0]) if len(refs) == 1 else None
+    if parts := _around(credit, own):  # the item's own artist, and the others it names
+        return [
+            person(n, refs[0] if fold(n) == fold(own) else None, i) for i, n in enumerate(parts)
+        ]
     featured = featured_names(credit) or [credit]
     if refs:  # one artist item for the credit ("Salt, Ash & Ember", or "A & B" as one)
         ident = library.get(fold(credit)) or library.get(fold(featured[0]))
         return [{"id": ident or artist_id(refs[0]), "name": credit}]
     return [person(name, None, i) for i, name in enumerate(featured)]
+
+
+def _around(credit: str, name: str | None) -> list[str]:
+    """The artists of a credit whose one artist item is known to be ``name``: the credit
+    split on "feat.", and the part naming ``name`` among others cut around it
+    (``names.split_around``); the other parts stay whole ("Kali Fen & Salt, Ash & Ember"
+    around "Kali Fen": two artists). None (empty) when ``name`` is not one of several
+    artists in the credit - also when it is the whole credit (a band, as the catalog names
+    it)."""
+    own = fold(name)
+    if not name or not own:
+        return []
+    parts: list[str] = []
+    found = False
+    for part in featured_names(credit) or [credit]:
+        if fold(part) == own:
+            parts.append(part)
+            found = True
+        elif (cut := split_around(part, name)) is not None:
+            parts += cut
+            found = True
+        else:
+            parts.append(part)
+    keys = [fold(p) for p in parts]
+    if not found or len(parts) < 2 or not all(keys) or len(set(keys)) != len(keys):
+        return []
+    return parts
 
 
 def _fake_path(artist: str, album: str, disc: int, number: int, title: str) -> str:
@@ -153,12 +199,22 @@ def _explicit(explicit: bool, clean: bool) -> str:
 
 
 def album_entry(
-    release: CatalogRelease, *, songs: bool = False, library: Library = _NONE
+    release: CatalogRelease,
+    *,
+    songs: bool = False,
+    library: Library = _NONE,
+    names: Names = no_names,
 ) -> dict[str, Any]:
     ident = album_id(release.ref)
     tracks = release.tracks
     artists = _people(
-        release.artists, release.artist_refs, release.artist, library, release.ref, "a"
+        release.artists,
+        release.artist_refs,
+        release.artist,
+        library,
+        release.ref,
+        "a",
+        names_of=names,
     )
     genres = genre_names(release.genres)
     entry: dict[str, Any] = {
@@ -190,7 +246,9 @@ def album_entry(
     if artists:
         entry["artistId"] = artists[0]["id"]
     if songs:
-        entry["song"] = each(tracks, lambda t: song_entry(t, release, library=library), "track")
+        entry["song"] = each(
+            tracks, lambda t: song_entry(t, release, library=library, names=names), "track"
+        )
         if len(entry["song"]) < len(tracks):  # the album as it is listed
             shown = {s["id"] for s in entry["song"]}
             entry["songCount"] = len(entry["song"])
@@ -201,7 +259,11 @@ def album_entry(
 
 
 def song_entry(
-    track: CatalogTrack, release: CatalogRelease | None = None, *, library: Library = _NONE
+    track: CatalogTrack,
+    release: CatalogRelease | None = None,
+    *,
+    library: Library = _NONE,
+    names: Names = no_names,
 ) -> dict[str, Any]:
     """A song; ``release`` supplies album data (else the track's own album fields)."""
     album_ref = release.ref if release else track.album
@@ -215,10 +277,18 @@ def song_entry(
         refs = release.artist_refs
     owner = (release.artist, release.artist_refs) if release else None
     artists = _people(
-        track.artists, refs, track.artist, library, track.ref, "t", owner, track.title
+        track.artists, refs, track.artist, library, track.ref, "t", owner, track.title, names
     )
     album_artists = (
-        _people(release.artists, release.artist_refs, release.artist, library, release.ref, "a")
+        _people(
+            release.artists,
+            release.artist_refs,
+            release.artist,
+            library,
+            release.ref,
+            "a",
+            names_of=names,
+        )
         if release
         else artists  # the album is not known here: its artist is most likely the song's
     )
@@ -281,6 +351,7 @@ def artist_entry(
     *,
     library: Library = _NONE,
     addresses: bool = True,
+    names: Names = no_names,
 ) -> dict[str, Any]:
     """``addresses``: whether the artist's image address is given too (``artistImageUrl``;
     ``catalog.base.addresses_for_clients``) - the image itself is ``coverArt`` always."""
@@ -298,7 +369,9 @@ def artist_entry(
     if image:
         entry["artistImageUrl"] = image
     if releases is not None:
-        entry["album"] = each(releases, lambda r: album_entry(r, library=library), "album")
+        entry["album"] = each(
+            releases, lambda r: album_entry(r, library=library, names=names), "album"
+        )
     return entry
 
 
@@ -318,11 +391,12 @@ def owned_album_song(
     album: Mapping[str, Any],
     *,
     library: Library = _NONE,
+    names: Names = no_names,
 ) -> dict[str, Any]:
     """A catalog song shown in the owned album it will join: its album fields are
     the owned album's as Navidrome gives them (the placeholder copies them from an owned
     file), its own fields the catalog's."""
-    entry = song_entry(track, release, library=library)
+    entry = song_entry(track, release, library=library, names=names)
     ident = str(album.get("id") or "")
     name = str(album.get("name") or entry["album"])
     entry.update(parent=ident, albumId=ident, album=name)
@@ -354,12 +428,16 @@ def artist_child(entry: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def album_child(
-    release: CatalogRelease, *, library: Library = _NONE, parent: str | None = None
+    release: CatalogRelease,
+    *,
+    library: Library = _NONE,
+    parent: str | None = None,
+    names: Names = no_names,
 ) -> dict[str, Any]:
     """A catalog album as a directory entry (``getMusicDirectory`` of an artist, and the
     folder methods' album lists and searches), shaped like Navidrome's entries built from
     an album. ``parent``: the directory it is listed in, else its first artist."""
-    album = album_entry(release, library=library)
+    album = album_entry(release, library=library, names=names)
     artists = album["artists"]
     child: dict[str, Any] = {
         "id": album["id"],

@@ -26,7 +26,8 @@ from shijhon.navidrome import connect
 
 class NavidromeError(RuntimeError):
     """A failed call to Navidrome. Messages never contain URLs (they carry credentials).
-    ``unsent``: the native request never reached Navidrome (no connection, no sign-in)."""
+    ``unsent``: the native request never reached Navidrome (no connection, no sign-in).
+    ``error``: the native API's own JSON error message, when it gave one."""
 
     def __init__(
         self,
@@ -35,11 +36,25 @@ class NavidromeError(RuntimeError):
         status: int | None = None,
         *,
         unsent: bool = False,
+        error: str = "",
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
         self.unsent = unsent
+        self.error = error
+
+
+def _native_error(response: httpx.Response) -> str:
+    """The native API's JSON error (``{"error": "..."}``), or "" for any other answer."""
+    if not response.headers.get("content-type", "").startswith("application/json"):
+        return ""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    error = body.get("error") if isinstance(body, dict) else None
+    return error[:500] if isinstance(error, str) else ""
 
 
 class ServiceRefused(NavidromeError):
@@ -187,7 +202,9 @@ class NavidromeService:
                 self._jwt = refreshed.removeprefix("Bearer ")
             if response.status_code >= 400:
                 raise NavidromeError(
-                    f"native {method}: HTTP {response.status_code}", status=response.status_code
+                    f"native {method}: HTTP {response.status_code}",
+                    status=response.status_code,
+                    error=_native_error(response),
                 )
             return response
         raise NavidromeError("native API authentication failed", unsent=True)

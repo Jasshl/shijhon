@@ -436,3 +436,46 @@ def test_import_evidence_and_constraints_survive_retries(tmp_path: Path) -> None
             )
 
     anyio.run(run)
+
+
+def test_ambiguous_choices_list_the_original_release_first(tmp_path: Path) -> None:
+    """The choices to review come in the order an explicit track picks the original: an
+    album without edition markers and the earliest year first, not the search's order."""
+
+    async def run() -> None:
+        async with service_at(tmp_path / "db", ai=False) as service:
+            versions = [
+                ("deluxe", "Paper Garden (Deluxe Edition)", 2011),
+                ("later", "Quiet Rooms", 2015),
+                ("first", "Paper Garden", 2001),
+            ]
+            service.client.call = AsyncMock(
+                return_value={
+                    "searchResult3": {
+                        "song": [
+                            {
+                                "id": ident,
+                                "artist": "Glass Orchard",
+                                "title": "First Light",
+                                "album": album,
+                                "year": year,
+                                "duration": 203,
+                            }
+                            for ident, album, year in versions
+                        ]
+                    }
+                }
+            )
+            ident = await service.imports.create(
+                "owner",
+                "original-first-key",
+                "Originals",
+                "artist,title\nGlass Orchard,First Light\n",
+            )
+            run_id = (await service.repo.runs(ident))[0]["id"]
+            await service.process(run_id)
+            row = (await service.repo.run(run_id))["data"]["rows"][0]
+            assert row["state"] == "ambiguous"
+            assert [c["track"]["id"] for c in row["choices"]] == ["first", "later", "deluxe"]
+
+    anyio.run(run)

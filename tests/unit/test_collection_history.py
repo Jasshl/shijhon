@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
+from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 
 import anyio
@@ -20,6 +21,7 @@ from shijhon.store import Store, apply_migrations
 from shijhon.store.db import _bundled_migrations
 from shijhon.views.commits import CommitError
 from shijhon.views.ids import album_id, artist_id
+from tests.unit.database import open_store
 from tests.unit.test_collection import FakeAccess, finish, managed_link, song
 from tests.unit.test_collection_personal import credit, mutate
 
@@ -41,7 +43,7 @@ def recording(n=1):
 
 @pytest.fixture
 async def collection(tmp_path):
-    store = await Store.open(tmp_path / "history.db")
+    store = await open_store(tmp_path / "history.db")
     # The original is in an album of its own: an album with an account's original is
     # whole in its All, and these tests are about explicit choices of catalog songs.
     access = FakeAccess(
@@ -57,12 +59,12 @@ async def collection(tmp_path):
         await store.close()
 
 
-async def keys(service, owner="one", profile="all", query=PERSONAL):
+async def keys(service, owner="one", profile="library", query=PERSONAL):
     result = await service.browse(owner, "1", query, profile_id=profile)
     return {row["item_key"] for row in result["rows"]}
 
 
-async def prepare(service, *, owner="one", query=PERSONAL, profile="all", action="save"):
+async def prepare(service, *, owner="one", query=PERSONAL, profile="library", action="save"):
     op = await service.prepare(
         owner, "1", query, profile_id=profile, action=action, request_key=secrets.token_hex(8)
     )
@@ -107,7 +109,7 @@ async def test_disabled_copied_archived_and_undone_music_stays_personal(collecti
         await store.fetchone(
             "SELECT active_profile_id FROM collection_preferences WHERE owner_id='one'"
         )
-    )["active_profile_id"] == "all"
+    )["active_profile_id"] == "library"
 
 
 @pytest.mark.parametrize("catalog_artist", [False, True])
@@ -141,7 +143,7 @@ async def test_metadata_drilldown_survives_native_ids_without_widening_account_s
         album_id=album_id(track.album),
         artist_id=artist_id(artist) if catalog_artist else "name:" + track.artist,
     )
-    listing = await service.browse("one", "1", query, profile_id="all")
+    listing = await service.browse("one", "1", query, profile_id="library")
     assert {row["item_key"] for row in listing["rows"]} == {"catalog:demo:t1"}
     assert listing["total"] == 1 and listing["scope_label"]["album"] == "Cloud House"
     operation = await prepare(service, query=query)
@@ -149,6 +151,33 @@ async def test_metadata_drilldown_survives_native_ids_without_widening_account_s
         "SELECT track_key FROM collection_operation_items WHERE operation_id=?", [operation]
     )
     assert [row["track_key"] for row in frozen] == ["catalog:demo:t1"]
+
+
+async def test_one_membership_query_for_the_page_covers_badges_and_totals(collection, monkeypatch):
+    store, _, service = collection
+    await mutate(service, selected=["catalog:s1", "catalog:s2"])
+    await store.execute(
+        "UPDATE collection_tracks SET metadata=json_set(metadata,'$.coverArt','art-' || song_id)"
+    )
+    statements = []
+    snapshot = store.snapshot
+
+    @asynccontextmanager
+    async def traced():
+        async with snapshot() as db:
+            await db.set_trace_callback(statements.append)
+            yield db
+
+    monkeypatch.setattr(store, "snapshot", traced)
+    query = replace(PERSONAL, scope="album", view="saved", search="Song 1")
+    page = await service.browse("one", "1", query, profile_id="library")
+    assert len([sql for sql in statements if "collection_reasons" in sql]) == 1
+    (row,) = page["rows"]
+    assert row["cover_art"] == "art-s1" and row["tracks"] == 1
+    assert row["all_tracks"] == row["full_saved"] == 6
+    past = await service.browse("one", "1", replace(query, offset=1), profile_id="library")
+    assert past["rows"] == [] and past["total"] == page["total"] == 1
+    assert past["counts"] == page["counts"] and past["sources"] == page["sources"]
 
 
 @pytest.mark.parametrize("scope", ["song", "album", "artist"])
@@ -224,7 +253,7 @@ async def test_trusted_history_is_bounded_idempotent_and_does_not_enable_or_scan
     with pytest.raises(CollectionError):
         await history.record_catalog(actor, "1", [recording()] * 501)
     access.allowed = True
-    result = await service.browse("one", "1", PERSONAL, profile_id="all")
+    result = await service.browse("one", "1", PERSONAL, profile_id="library")
     assert result["rows"][0]["unavailable_tracks"] == 1
     assert result["rows"][0]["restorable_tracks"] == 1
     assert result["rows"][0]["saved"] == 0
@@ -308,7 +337,7 @@ async def test_unavailable_history_restores_only_after_approval_and_extends_comp
     assert (await service.index_state("one", "1")).generation == state.generation
     await store.execute("DELETE FROM releases")
     await service.refresh("one", "1")
-    result = await service.browse("one", "1", PERSONAL, profile_id="all")
+    result = await service.browse("one", "1", PERSONAL, profile_id="library")
     rows = {r["item_key"]: r for r in result["rows"]}
     assert rows["catalog:demo:t1"]["saved"] == 0
     assert rows["catalog:demo:t1"]["restorable_tracks"] == 1
@@ -586,9 +615,6 @@ async def test_restore_retry_reuses_partially_published_batch_idempotently(colle
     assert (await store.fetchone("SELECT count(*) n FROM collection_history"))["n"] == 2
     restored = ["restored-t1", "restored-t2"]
     assert await service.visible_song_ids("one", "1", restored, profile_id=target) == set(restored)
-    assert await service.visible_song_ids("one", "1", restored, profile_id="shijhon") == set(
-        restored
-    )
     complete = (await service.index_state("one", "1")).generation
     assert complete == before
     await service.tick()
@@ -680,8 +706,8 @@ async def test_migration_backfills_only_positive_owner_evidence_and_is_idempoten
 
 
 async def test_activity_is_told_apart_from_choices_on_the_collection_page(collection):
-    """A recorded app action or publication is the account's activity (its album joins the
-    Shijhon library); a Save on the Collection page is a choice of its library only."""
+    """A recorded app action or publication is the account's activity (which keeps nothing
+    in a library); a Save on the Collection page is a choice of its library only."""
     store, _, service = collection
     await mutate(service, selected=["catalog:s1"])
     await History(store).record_catalog(Actor("one", frozenset({"1"})), "1", [recording(2)])
@@ -693,16 +719,17 @@ async def test_activity_is_told_apart_from_choices_on_the_collection_page(collec
         return {r["track_key"]: r["activity"] for r in rows}
 
     assert await activity() == {"catalog:s1": 0, "catalog:demo:t2": 1}
-    assert not await service.visible_song_ids("one", "1", ["s1"], profile_id="shijhon")
     # The same song played later: activity from then on, the choice stays the choice.
     await store.execute(
         "INSERT INTO collection_track_aliases VALUES ('1','catalog:demo:t1','catalog:s1')"
     )
     await History(store).record_catalog(Actor("one", frozenset({"1"})), "1", [recording(1)])
     assert (await activity())["catalog:s1"] == 1
-    assert await service.visible_song_ids(
-        "one", "1", [f"s{n}" for n in range(1, 8)], profile_id="shijhon"
-    ) == {f"s{n}" for n in range(1, 7)}  # the whole album, not the import's own album
+    # Activity keeps nothing: what Your library holds is the hand addition's album.
+    before = await service.visible_song_ids("one", "1", [f"s{n}" for n in range(1, 8)])
+    await store.execute("DELETE FROM collection_membership")
+    after = await service.visible_song_ids("one", "1", [f"s{n}" for n in range(1, 8)])
+    assert before > after
 
 
 @pytest.mark.parametrize("extend_now", [False, True])

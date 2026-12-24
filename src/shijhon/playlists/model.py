@@ -65,6 +65,15 @@ class PlaylistError(Exception):
     """Only fixed, safe messages reach the dashboard; never remote error bodies."""
 
 
+class ErrorAnswer(PlaylistError):
+    """Navidrome answered a request with an error other than a refused sign-in (its
+    Subsonic error ``code``)."""
+
+    def __init__(self, message: str, code: int | None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 class UpstreamUnavailable(PlaylistError):
     """Native authorization could not be checked due to an upstream failure."""
 
@@ -113,7 +122,7 @@ class SignInRefused(PlaylistError):
         super().__init__(REFUSED_FOR_NOW)
 
 
-ListensSource = Literal["navidrome", "lastfm", "listenbrainz"]
+ListensSource = Literal["shijhon", "navidrome", "lastfm", "listenbrainz"]
 SimilarSource = Literal["listenbrainz", "lastfm", "navidrome"]
 TagsSource = Literal["musicbrainz", "lastfm", "none"]
 
@@ -133,7 +142,7 @@ class Connection(Model):
     # Where listening history, similar songs and tags come from. A
     # connection saved without one keeps Last.fm where its key was in use, else takes the
     # free default (``sources``).
-    listens_source: ListensSource = "navidrome"
+    listens_source: ListensSource = "shijhon"
     listenbrainz_user: str = Field(default="", max_length=100)
     similar_source: SimilarSource = "listenbrainz"
     tags_source: TagsSource = "musicbrainz"
@@ -157,7 +166,7 @@ class Connection(Model):
         key = data.get("history_key")
         keyed = bool(key.get_secret_value() if isinstance(key, SecretStr) else key)
         defaults = {
-            "listens_source": "lastfm" if keyed and data.get("history_user") else "navidrome",
+            "listens_source": "lastfm" if keyed and data.get("history_user") else "shijhon",
             "similar_source": "lastfm" if keyed else "listenbrainz",
             "tags_source": "lastfm" if keyed else "musicbrainz",
         }
@@ -297,7 +306,14 @@ class Definition(Model):
     name: str = Field(default="Discovery mix", min_length=1, max_length=100)
     auto_name: bool = False
     count: int = Field(default=30, ge=1, le=1_000_000)
-    unfamiliar_percent: int = Field(default=70, ge=0, le=100)
+    unfamiliar_percent: int = Field(default=50, ge=0, le=100)
+    new_from_artists: bool = False
+    preset: Literal[
+        "", "discover_weekly", "daily_mix", "on_repeat", "rediscover", "hidden_gems"
+    ] = Field(default="", exclude_if=lambda value: not value)
+    seed_artists: list[str] = Field(default_factory=list, max_length=20)
+    seed_songs: list[Suggestion] = Field(default_factory=list, max_length=20)
+    exclude_genres: list[str] = Field(default_factory=list, max_length=20)
     max_per_artist: int = Field(default=2, ge=1, le=10)
     exclude_days: int = Field(default=14, ge=0, le=365)
     repeat_days: int = Field(default=28, ge=0, le=365)
@@ -326,6 +342,13 @@ class Definition(Model):
             raise ValueError("a printable name is required")
         return value
 
+    @field_validator("seed_artists", "exclude_genres")
+    @classmethod
+    def music_names(cls, values: list[str]) -> list[str]:
+        if any(not v.strip() or len(v) > 300 or not is_text(v) for v in values):
+            raise ValueError("use printable music names")
+        return list(dict.fromkeys(v.strip() for v in values))
+
     @field_validator("reference_playlists", "reference_songs")
     @classmethod
     def distinct_references(cls, values: list[str]) -> list[str]:
@@ -333,6 +356,14 @@ class Definition(Model):
 
     @model_validator(mode="after")
     def brief_needs_ai(self) -> Definition:
+        if self.preset and (self.mode != "discovery" or self.new_from_artists):
+            raise ValueError("choose a single kind of discovery mix")
+        if self.mode != "discovery" and (
+            self.new_from_artists or self.seed_artists or self.seed_songs or self.exclude_genres
+        ):
+            raise ValueError("only discovery mixes have seeds and genre exclusions")
+        if self.new_from_artists and (self.ai or self.seed_artists or self.seed_songs):
+            raise ValueError("new releases come from followed artists")
         if self.mode != "import" and self.count > 100:
             raise ValueError("curated playlists have at most 100 tracks")
         if self.mode == "import" and (
@@ -401,6 +432,8 @@ class Track(Model):
     unfamiliar: bool = False
     score: float = 0
     reason: str = Field(default="", max_length=500)
+    source: str = Field(default="", max_length=100, exclude_if=lambda value: not value)
+    numbers: dict[str, float] = Field(default_factory=dict, exclude_if=lambda value: not value)
     # As the library or the catalog gives them (0 and none: unknown); hints for curation.
     year: int = Field(default=0, ge=0, le=9999)
     genres: list[str] = Field(default_factory=list, max_length=5)

@@ -751,6 +751,11 @@ META: dict[str, dict[str, Meta]] = {
             " notification names the account, not the playlist.",
             "events",
         ),
+        "short_mix": Meta(
+            "A mix came up short",
+            "A mix found too few songs to publish. The last playlist stays in the listener's apps.",
+            "events",
+        ),
         "snapshot_skipped": Meta(
             "An upgrade went on without a snapshot",
             "Shijhon upgraded its database at a start without the snapshot it takes first,"
@@ -936,17 +941,10 @@ META: dict[str, dict[str, Meta]] = {
             " albums. 0: nobody can turn new releases on, and nothing is checked or shown.",
             "releases",
         ),
-        "new_releases_most_played": Meta(
-            "Most played artists followed",
-            "Besides the artists of a person's favorites, this many of the artists they"
-            " played most in the last 90 days are followed. 0: their favorites alone.",
-            "releases",
-            unit="artists",
-        ),
         "new_releases_artists_per_day": Meta(
             "Artists checked a day",
-            "How many artists one person's daily check asks the catalog about, those not"
-            " looked at for the longest first. Someone who follows more is covered over"
+            "How many artists one person's daily check asks the catalog about, the artists"
+            " they play and favorite most first. Someone who follows more is covered over"
             " several days.",
             "releases",
             unit="artists",

@@ -25,7 +25,8 @@ from shijhon.dashboard.auth import Session
 from shijhon.dashboard.core import HEADERS, Flash, Refused, _saved, printable
 from shijhon.dashboard.settings_pages import SettingsPages
 from shijhon.dashboard.times import day, instant, when
-from shijhon.fill.fills import FILES_CHANGED, Changed, ChoiceRefused, InUse
+from shijhon.fill.fills import FILES_CHANGED, FILES_KEPT, Changed, ChoiceRefused, InUse
+from shijhon.fill.repair import inspect_album
 from shijhon.navidrome.client import NavidromeError
 from shijhon.navidrome.usage import NotFresh
 from shijhon.placeholders.engine import MaterializeError
@@ -34,6 +35,39 @@ log = logging.getLogger(__name__)
 
 
 STATUS_SECONDS = 8.0  # an agent's server status waits this long for the checks it shares
+
+
+async def _describe_gaps(fills: Any, rows: list[library.LookRow]) -> None:
+    """Check only the visible page against Navidrome. No catalog calls on page load."""
+    limit = anyio.CapacityLimiter(4)
+
+    async def describe(row: library.LookRow) -> None:
+        async with limit:
+            try:
+                gaps = await inspect_album(
+                    fills.store, fills.navidrome, row.album_id, row.changed_ref
+                )
+            except (NavidromeError, ValueError, TypeError, KeyError):
+                return
+            if gaps is None:
+                return
+            row.present, row.owned = len(gaps.present), gaps.owned
+            row.missing = gaps.titles
+            n = len(gaps.missing)
+            row.question = f"{n} missing song{'s' if n != 1 else ''}" if n else "Originals found"
+            row.sentence = gaps.blocked
+            if not gaps.blocked:
+                row.action = "repair_missing"
+                row.snapshot = gaps.state
+                row.sentence = "Only the missing songs will be added from the catalog."
+            elif n:
+                row.action = ""
+
+    with anyio.move_on_after(2):
+        async with anyio.create_task_group() as group:
+            for row in rows:
+                if row.changed_ref:
+                    group.start_soon(describe, row)
 
 
 def _library_search(text: str) -> str:
@@ -205,6 +239,7 @@ class LibraryPages(AddonPages, SettingsPages):
                 for row in shown
                 if row["filled"] and str(row["album_id"]) in lists.editions
             ]
+            filled_refs.extend(row.changed_ref for row in look if row.changed_ref)
             uses = await services.engine.known_uses(filled_refs) if services is not None else {}
             completed, completed_total, numbers["completed"] = library.completed_rows(
                 lists, numbers["completed"], uses
@@ -248,10 +283,26 @@ class LibraryPages(AddonPages, SettingsPages):
             async with anyio.create_task_group() as group:
                 group.start_soon(count)
                 group.start_soon(describe)
+                group.start_soon(_describe_gaps, fills, look)
+
+            context["auto_repair"] = bool(
+                passing and passing.track_lists and passing.track_lists.enabled
+            )
+            for gap in look:
+                gap.can_remove = bool(
+                    gap.changed_ref
+                    and gap.present
+                    and gap.owned
+                    and gap.missing
+                    and can_take_out
+                    and not uses.get(gap.changed_ref)
+                )
 
             def held(row: library.CompletedRow) -> str:
                 """Why the row's actions cannot be chosen now, when its edition is not
                 fixed by a use ("": they can, or the row says it is fixed)."""
+                if row.catalog_only:
+                    return "All songs are from the catalog."
                 if row.added and not row.uses and not can_take_out:
                     return (
                         "Shijhon can't see whether its added songs were used: the cleanup's"
@@ -273,7 +324,14 @@ class LibraryPages(AddonPages, SettingsPages):
             context.update(
                 look=view(
                     "look",
-                    [{"row": row, "job": self.jobs.running(row.album_id)} for row in look],
+                    [
+                        {
+                            "row": row,
+                            "job": self.jobs.running(row.album_id),
+                            "result": self.jobs.latest(row.album_id) if row.changed_ref else None,
+                        }
+                        for row in look
+                    ],
                     look_total,
                 ),
                 completed=view(
@@ -398,6 +456,7 @@ class LibraryPages(AddonPages, SettingsPages):
             form.get("release", ""),
             printable(session.username),
             expected=form.get("state") or None,
+            snapshot=form.get("snapshot", ""),
         )
         self._remember(session, Flash("library", words=settled.words, tone=settled.tone))
         return self._see(back)
@@ -406,10 +465,13 @@ class LibraryPages(AddonPages, SettingsPages):
         """The album's match, with the release it is filled from (None: not filled)."""
         assert self.store is not None
         return await self.store.fetchone(
-            "SELECT m.title, m.artist, m.outcome, m.reason, m.candidates, m.release_ref,"
+            "SELECT COALESCE(NULLIF(m.title,''),r.title) AS title,"
+            " COALESCE(NULLIF(m.artist,''),r.artist) AS artist,"
+            " m.outcome, m.reason, m.candidates, m.release_ref,"
             " m.picked, (SELECT r.ref FROM releases r WHERE r.owned_album_id = m.album_id"
             " ORDER BY r.created_at DESC LIMIT 1) AS filled_ref"
-            " FROM album_matches m WHERE m.album_id = ? AND m.scope = ?",
+            " FROM album_matches m LEFT JOIN releases r ON r.ref=m.release_ref"
+            " WHERE m.album_id = ? AND m.scope = ?",
             [album_id, fills.scope],
         )
 
@@ -423,6 +485,7 @@ class LibraryPages(AddonPages, SettingsPages):
         *,
         authorize: Callable[[], Awaitable[None]] | None = None,
         expected: str | None = None,
+        snapshot: str = "",
     ) -> library.Settled:
         """One album's Change edition (to the named release), Don't complete, Check again
         or Complete again: the Library page's action, and an administrator's agent's.
@@ -436,7 +499,8 @@ class LibraryPages(AddonPages, SettingsPages):
         says why, and the action then ends with it, leaving that decision as it was."""
         services = self.services
         cleanup = services.cleanup if services is not None else None
-        if action not in library.ACTIONS:
+        repair_action = action in ("repair_missing", "keep_as_is", "review_again")
+        if action not in library.ACTIONS and not (repair_action and authorize is None and expected):
             return library.Settled(
                 "Choose Change edition, Don't complete, Check again or Complete again.", "error"
             )
@@ -454,9 +518,19 @@ class LibraryPages(AddonPages, SettingsPages):
                 "error",
                 "refused",
             )
-        if outcome not in library.ACTIONS[action]:
+        kept = found["outcome"] == "review" and found["reason"] == FILES_KEPT
+        if repair_action or kept:
+            if (
+                not repair_action
+                or not filled
+                or not (kept if action == "review_again" else changed_files)
+            ):
+                return library.Settled(
+                    f"{name} has changed. Reload the library.", "error", "refused"
+                )
+        elif outcome not in library.ACTIONS[action]:
             return library.Settled(f"{name}: {_NOT_FOR[action]}", "error", "refused")
-        if action in ("check_again", "complete_again") and fills.resting:
+        if action in ("check_again", "complete_again", "repair_missing") and fills.resting:
             until = when(_wall(fills.resting_until, fills.clock))
             return library.Settled(
                 Markup(
@@ -495,6 +569,22 @@ class LibraryPages(AddonPages, SettingsPages):
             with services.engine.guard_writes(authorize), fills.guard_decisions(authorize):
                 yield
 
+        if action in ("keep_as_is", "review_again"):
+            try:
+                await fills.keep_as_is(album_id, reopen=kept, expected=expected)
+            except ChoiceRefused:
+                return library.Settled(
+                    f"{name} has changed. Reload the library.", "error", "refused"
+                )
+            finally:
+                self.jobs.drop(job)
+            message = (
+                f"{name} is back in Needs a look."
+                if kept
+                else f"Kept {name} as is. You can review it again under Not completed."
+            )
+            return library.Settled(message, "ok", "done")
+
         if action == "dont_complete" and not filled:
             try:
                 with guarded():
@@ -517,14 +607,18 @@ class LibraryPages(AddonPages, SettingsPages):
                     self.jobs.finish(job, ok=False, message=f"{name}: {exc.reason}; nothing done.")
                     return
             with guarded():
-                if action == "change_edition":
+                if action == "repair_missing":
+                    await self._repair(fills, job, expected, snapshot)
+                elif action == "change_edition":
                     await self._change(fills, cleanup, job, ref, label, expected=expected)
                 elif action == "dont_complete":
                     await self._dont(fills, cleanup, job, expected=expected, writes=True)
                 else:
                     await self._again(fills, job, expected=expected)
 
-        if action == "change_edition":
+        if action == "repair_missing":
+            words = f"Checking the missing songs on {name} against the catalog."
+        elif action == "change_edition":
             log.info("dashboard: %s chose %s for %s", who, ref, printable(name))
             words = f"Changing {name} to {label}."
             if filled:
@@ -545,6 +639,47 @@ class LibraryPages(AddonPages, SettingsPages):
             )
         return library.Settled(words, state="started", job=job)
 
+    async def _repair(
+        self, fills: Any, job: library.Job, expected: str | None, snapshot: str
+    ) -> None:
+        refresh = self.services.refresh if self.services else None
+        try:
+            if refresh is None:
+                raise ChoiceRefused("the catalog is unavailable")
+            async with self.jobs.one_write:
+                added = await fills.repair_missing(
+                    job.album_id, refresh, expected=expected, snapshot=snapshot
+                )
+        except (ChoiceRefused, MaterializeError) as exc:
+            job.changed = isinstance(exc, Changed)
+            detail = exc.reason.rstrip(".")
+            self.jobs.finish(
+                job,
+                ok=False,
+                message=f"Couldn't repair {job.title}. {detail[:1].upper() + detail[1:]}.",
+            )
+        except (CatalogError, NavidromeError) as exc:
+            source = "Navidrome" if isinstance(exc, NavidromeError) else "the catalog"
+            self.jobs.finish(
+                job,
+                ok=False,
+                message=f"Couldn't verify {job.title} with {source}. Try again later.",
+            )
+        except BaseException as exc:
+            self.jobs.finish(
+                job,
+                ok=False,
+                message=f"Couldn't repair {job.title}. Check the library before retrying.",
+            )
+            if not isinstance(exc, Exception):
+                raise
+            log.exception("dashboard: repairing %s failed", printable(job.title))
+        else:
+            songs = "1 missing song" if added == 1 else f"{added} missing songs"
+            self.jobs.finish(
+                job, ok=True, message=f"Replaced {songs} on {job.title} from the catalog."
+            )
+
     async def album_lists(self, fills: Any, name: str, page: int) -> dict[str, Any]:
         """One page of one of the Library page's lists, in plain values for an
         administrator's agent: each album, its state, and the actions it offers, with the
@@ -559,6 +694,7 @@ class LibraryPages(AddonPages, SettingsPages):
         albums: list[dict[str, Any]] = []
         if name == "look":
             looks, total, page = library.look_rows(lists, page)
+            await _describe_gaps(fills, looks)
             for look in looks:
                 albums.append(
                     {
@@ -568,8 +704,15 @@ class LibraryPages(AddonPages, SettingsPages):
                         "owned_songs": look.owned,
                         "question": look.question,
                         "detail": look.sentence,
-                        "suggested_action": look.action,
-                        "actions": ["check_again", "dont_complete"],
+                        "suggested_action": "check_again" if look.changed_ref else look.action,
+                        "actions": ["check_again"]
+                        if look.changed_ref and not look.owned
+                        else ["check_again", "dont_complete"],
+                        **(
+                            {"missing_songs": look.missing, "present_songs": look.present}
+                            if look.changed_ref
+                            else {}
+                        ),
                     }
                 )
         elif name == "completed":
@@ -594,7 +737,7 @@ class LibraryPages(AddonPages, SettingsPages):
             can_take_out = cleanup is not None and cleanup.usage is not None
             for row in done:
                 used = bool(row.uses)
-                held = not library.changeable(row.added, row.uses, can_take_out)
+                held = row.catalog_only or not library.changeable(row.added, row.uses, can_take_out)
                 albums.append(
                     {
                         "album_id": row.album_id,
@@ -633,7 +776,7 @@ class LibraryPages(AddonPages, SettingsPages):
                         "owned_songs": item.owned,
                         "why": item.headline,
                         "detail": item.sentence,
-                        "actions": [item.action],
+                        "actions": [] if item.action == "review_again" else [item.action],
                     }
                 )
         for album in albums:
@@ -649,10 +792,9 @@ class LibraryPages(AddonPages, SettingsPages):
         }
         if name == "notdone":
             answer["note"] = (
-                "These albums show only their own songs. They have no edition to choose, and"
-                " Don't complete is not offered for them: check_again matches one again now,"
-                " complete_again undoes an earlier Don't complete. Adding an album's missing"
-                " songs to the library completes it by hand."
+                "These albums have no edition to choose and Don't complete is not offered."
+                " Review albums kept as is on the Library page. For other albums,"
+                " check_again looks for a match now and complete_again undoes Don't complete."
             )
         return answer
 
@@ -662,6 +804,8 @@ class LibraryPages(AddonPages, SettingsPages):
         found = await self._album_row(fills, album_id)
         if found is None:
             return None
+        if found["outcome"] == "review" and found["reason"] == FILES_KEPT:
+            return _AGENT_LISTS["notdone"]
         if found["outcome"] == "review" and found["reason"] == FILES_CHANGED:
             return _AGENT_LISTS["look"]  # (songs were added, and its own files changed)
         if found["filled_ref"] is not None or found["outcome"] in ("deferred", "filled"):
@@ -1009,6 +1153,8 @@ class LibraryPages(AddonPages, SettingsPages):
             )
         elif outcome == "complete":
             words, ok = f"{job.title} is complete as it is.", True
+        elif outcome == "review" and reason == FILES_CHANGED:
+            words = f"Original songs are still missing from {job.title}. No songs were changed."
         elif outcome == "review":
             words = f"{job.title} needs a look: {library.look_question(reason).lower()}."
         elif outcome == "none":

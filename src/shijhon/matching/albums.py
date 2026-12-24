@@ -80,7 +80,7 @@ def keys(song: Song) -> Keys:
     mark = version_marker(song.title)
     return Keys(
         fold(song.recording_id),
-        frozenset(fold(i) for i in song.isrcs if fold(i)),
+        frozenset(code for i in song.isrcs if (code := fold(i))),
         recording_key(song.title),
         frozenset(artist_names(song.artist)),
         mark == "clean" if mark is not None else song.clean,

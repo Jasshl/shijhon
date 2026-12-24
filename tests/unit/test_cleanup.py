@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from shijhon.cleanup import Listing, listing, report
+from shijhon.collection import retention
 from shijhon.navidrome.usage import NOT_GONE, NOT_PRESENT, NOT_THERE, current, not_there, past
 from shijhon.store.db import apply_migrations
 
@@ -70,11 +71,16 @@ def test_releases_are_due_counting_from_when_they_were_added(tmp_path: Path) -> 
     later = listing(shijhon, navidrome, now=now + 31 * DAY, unused_days=30)
     assert [c.ref for c in later.unused] == ["x:1"]
     [delivered] = [c for c in later.due if c.ref == "x:2"]
-    assert delivered.kept == ["delivered audio in place", "streamed or downloaded"]
-    # A delivery stays a use after its audio went back to the placeholder.
+    assert delivered.kept == ["delivered audio in place"]
+    # A stream protects only within the cleanup's days: once the audio went back to the
+    # placeholder, an old stream keeps nothing, a recent one does.
     shijhon.execute("UPDATE placeholders SET state = 'placeholder', delivered_at = NULL")
     again = listing(shijhon, navidrome, now=now + 31 * DAY, unused_days=30)
-    assert [c.ref for c in again.unused] == ["x:1"]
+    assert [c.ref for c in again.unused] == ["x:1", "x:2"]
+    shijhon.execute("UPDATE placeholders SET last_used_at = ? WHERE song_id = 'p2'", [now + DAY])
+    recent = listing(shijhon, navidrome, now=now + 31 * DAY, unused_days=30)
+    assert [c.ref for c in recent.unused] == ["x:1"]
+    assert [c.kept for c in recent.due if c.ref == "x:2"] == [["streamed or downloaded lately"]]
 
 
 def test_a_database_that_is_not_this_librarys_says_nothing_about_use(tmp_path: Path) -> None:
@@ -150,9 +156,10 @@ def test_a_removal_needs_its_songs_present_and_then_missing_in_the_database_read
         not_there(navidrome, recorded)
 
 
-def test_a_use_a_check_saw_keeps_its_release_once_it_is_gone(tmp_path: Path) -> None:
+def test_a_use_protects_its_release_only_while_it_lasts(tmp_path: Path) -> None:
     """Navidrome's database shows the playlists, queues, bookmarks and shares there are
-    now; a use an earlier check recorded keeps its release once it was removed again."""
+    now; once one ended, it no longer keeps its release (an earlier check's record of it
+    neither)."""
     shijhon = shijhon_database(tmp_path / "shijhon.sqlite3")
     shijhon.row_factory = sqlite3.Row
     shijhon.execute("UPDATE placeholders SET state = 'placeholder', delivered_at = NULL,"
@@ -166,31 +173,148 @@ def test_a_use_a_check_saw_keeps_its_release_once_it_is_gone(tmp_path: Path) -> 
     # Not due (added now), and what they are used for is seen.
     assert first.due == [] and first.waiting == 2
     assert first.seen == {"x:1": ["in a playlist"], "x:2": ["in a play queue"]}
+    later = listing(shijhon, navidrome, now=now + 31 * DAY, unused_days=30)
+    assert later.unused == [] and sorted(c.kept[0] for c in later.due) == [
+        "in a play queue",
+        "in a playlist",
+    ]
     shijhon.execute("INSERT INTO seen_uses VALUES ('x:1', 'in a playlist', ?)", [now])
     navidrome.execute("DELETE FROM playlist_tracks")
     navidrome.execute("DELETE FROM playqueue")
-    later = listing(shijhon, navidrome, now=now + 31 * DAY, unused_days=30)
-    assert later.seen == {} and [c.ref for c in later.unused] == ["x:2"]  # (never recorded)
-    [kept] = [c for c in later.due if c.kept]
-    assert kept.ref == "x:1" and kept.kept == ["in a playlist once"]
-    # There again: said as it is now, once.
-    navidrome.execute("INSERT INTO playlist_tracks VALUES ('pl', 'p1')")
-    again = listing(shijhon, navidrome, now=now + 31 * DAY, unused_days=30)
-    assert [c.kept for c in again.due if c.ref == "x:1"] == [["in a playlist"]]
+    gone = listing(shijhon, navidrome, now=now + 31 * DAY, unused_days=30)
+    assert gone.seen == {} and [c.ref for c in gone.unused] == ["x:1", "x:2"]
     assert past(["favorited, rated or played once", "shared"], ["shared"]) == [
         "favorited, rated or played once"
     ]
-    # (what Navidrome's own record of a favorite taken back says is not said twice)
-    assert past(["favorited", "in a playlist"], ["favorited, rated or played once"]) == [
-        "in a playlist once"
-    ]
-    assert past(["its album rated"], ["its album favorited or rated once"]) == []
-    # The uses of a kind the settings leave alone are seen all the same: switched on for
-    # it later, a use that ended meanwhile keeps the release.
+    # The uses of a kind the settings leave alone are seen all the same.
     navidrome.execute("INSERT INTO bookmark VALUES ('p2')")
     left = listing(shijhon, navidrome, now=now + 31 * DAY, unused_days=30, catalog_albums=False)
     assert left.due == [] and left.waiting == 0
-    assert left.seen == {"x:1": ["in a playlist"], "x:2": ["bookmarked"]}
+    assert left.seen == {"x:2": ["bookmarked"]}
+
+
+def test_ratings_plays_and_kept_music_in_the_cleanup(tmp_path: Path) -> None:
+    """One star does not protect, two or more do; a play protects within the cleanup's
+    days; an add to a library and a current favorite in Shijhon always protect."""
+    shijhon = shijhon_database(tmp_path / "shijhon.sqlite3")
+    shijhon.row_factory = sqlite3.Row
+    shijhon.execute("UPDATE placeholders SET state = 'placeholder', delivered_at = NULL,"
+                    " last_used_at = NULL")  # fmt: skip
+    navidrome = navidrome_database(tmp_path / "navidrome.db")
+    navidrome.row_factory = sqlite3.Row
+    later = time.time() + 31 * DAY
+
+    def kept() -> dict[str, list[str]]:
+        found = listing(shijhon, navidrome, now=later, unused_days=30)
+        return {c.ref: c.kept for c in found.due if c.kept}
+
+    def date(at: float) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+    navidrome.execute(
+        "INSERT INTO annotation (item_id, item_type, rating, play_count, play_date)"
+        " VALUES ('p1', 'media_file', 1, 3, ?)",
+        [date(later - 40 * DAY)],
+    )
+    assert kept() == {}  # one star and an old play
+    navidrome.execute("UPDATE annotation SET rating = 2")
+    assert kept() == {"x:1": ["rated"]}
+    navidrome.execute("UPDATE annotation SET rating = 0, play_date = ?", [date(later - DAY)])
+    assert kept() == {"x:1": ["played"]}
+    navidrome.execute("DELETE FROM annotation")
+    for n, (song, album) in enumerate((("p1", "a1"), ("p2", "a2")), 1):
+        shijhon.execute(
+            "INSERT INTO collection_tracks (library_id, track_key, song_id, release_key,"
+            " album_id, artist_id, title, album, artist, search_text, original, generation,"
+            " indexed_at) VALUES ('1', ?, ?, ?, ?, 'ar', 'T', 'B', 'A', 't', 0, 'g', 0)",
+            [f"k{n}", song, f"x:{n}", album],
+        )
+    # An explicit add names its release.
+    shijhon.execute(
+        "INSERT INTO collection_reasons(owner_id, library_id, reason, item, at)"
+        " VALUES ('one', '1', 'add', 'x:1', 1)"
+    )
+    # Shijhon's copy of a favorite is no reason: Navidrome's own records say who keeps
+    # what as a favorite now (an unstar made at Navidrome is not in the copy yet).
+    shijhon.execute("INSERT INTO collection_favorites VALUES ('two', '1', 'album', 'a2')")
+    assert kept() == {"x:1": ["added to a library"]}
+    navidrome.execute(
+        "INSERT INTO annotation (item_id, item_type, starred, starred_at)"
+        " VALUES ('a2', 'album', 1, ?)",
+        [date(later - 400 * DAY)],
+    )
+    assert kept() == {"x:1": ["added to a library"], "x:2": ["its album favorited"]}
+    navidrome.execute("DELETE FROM annotation")
+    shijhon.execute("DELETE FROM collection_favorites")
+    shijhon.execute("INSERT INTO collection_favorites VALUES ('two', '1', 'artist', 'ar')")
+    assert kept() == {"x:1": ["added to a library"]}  # a favorited artist keeps nothing
+    # Earlier additions (the upgrade's snapshot of what the apps showed) keeps nothing; a
+    # library made by hand does.
+    assert retention.EARLIER_ADDITIONS_KEEP is False
+    for profile, earlier in (("old", 1), ("mine", 0)):
+        shijhon.execute(
+            "INSERT INTO collection_profiles(id, owner_id, kind, name, base_original, created,"
+            " earlier) VALUES (?, 'two', 'custom', ?, 0, 0, ?)",
+            [profile, profile, earlier],
+        )
+    shijhon.execute("INSERT INTO collection_membership VALUES ('two', 'old', '1', 'k2', 1, 1, '')")
+    assert kept() == {"x:1": ["added to a library"]}
+    shijhon.execute("INSERT INTO collection_membership VALUES ('two', 'mine', '1', 'k2', 1, 1, '')")
+    assert kept() == {"x:1": ["added to a library"], "x:2": ["saved in a collection"]}
+
+
+def test_scrobble_times_share_expiry_and_older_exports_in_the_cleanup(tmp_path: Path) -> None:
+    """A scrobble keeps its release within the cleanup's days by Navidrome's own time of it
+    (also one an app sent late, with no play date); a share keeps it until it expires.
+    Records without those times (a usage export of format 1) keep rather than take out:
+    every scrobble counts as recent, every share as current. A current favorite of an
+    album keeps it whenever it was given."""
+    from shijhon.navidrome.usage import _album_current
+
+    shijhon = shijhon_database(tmp_path / "shijhon.sqlite3")
+    shijhon.row_factory = sqlite3.Row
+    shijhon.execute("UPDATE placeholders SET state = 'placeholder', delivered_at = NULL,"
+                    " last_used_at = NULL")  # fmt: skip
+    navidrome = navidrome_database(tmp_path / "navidrome.db")
+    navidrome.row_factory = sqlite3.Row
+    later = time.time() + 31 * DAY
+
+    def kept() -> dict[str, list[str]]:
+        found = listing(shijhon, navidrome, now=later, unused_days=30)
+        return {c.ref: c.kept for c in found.due if c.kept}
+
+    def date(at: float) -> str:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(at))
+
+    # Format 1: scrobbles without their times, shares without expiry - kept.
+    navidrome.execute("CREATE TABLE scrobbles (media_file_id TEXT)")
+    navidrome.execute("INSERT INTO scrobbles VALUES ('p1')")
+    navidrome.execute("INSERT INTO share VALUES ('s', 'p2', 'song')")
+    assert kept() == {"x:1": ["played"], "x:2": ["shared"]}
+    # With the times: an old scrobble and an expired share keep nothing.
+    navidrome.execute("DROP TABLE scrobbles")
+    navidrome.execute("CREATE TABLE scrobbles (media_file_id TEXT, submission_time INTEGER)")
+    navidrome.execute("INSERT INTO scrobbles VALUES ('p1', ?)", [int(later - 40 * DAY)])
+    navidrome.execute("ALTER TABLE share ADD COLUMN expires_at TEXT")
+    navidrome.execute("UPDATE share SET expires_at = ?", [date(later - DAY)])
+    assert kept() == {}
+    # A scrobble an app sent late, of a play within the days; a share still open.
+    navidrome.execute("INSERT INTO scrobbles VALUES ('p1', ?)", [int(later - 2 * DAY)])
+    navidrome.execute("UPDATE share SET expires_at = ?", [date(later + DAY)])
+    assert kept() == {"x:1": ["played"], "x:2": ["shared"]}
+    navidrome.execute("UPDATE share SET expires_at = NULL")  # never expires
+    assert kept()["x:2"] == ["shared"]
+    # An album favorited before a fill (``since``) keeps the fill while it is favorited.
+    navidrome.execute(
+        "INSERT INTO annotation (item_id, item_type, starred, starred_at, rating, rated_at)"
+        " VALUES ('a1', 'album', 1, ?, 3, ?)",
+        [date(later - 400 * DAY), date(later - 400 * DAY)],
+    )
+    since, played_since = later - 100 * DAY, later - 30 * DAY
+    assert _album_current(navidrome, {"a1"}, since, False, played_since) == "its album favorited"
+    navidrome.execute("UPDATE annotation SET starred = 0")
+    # (a rating given before the fill still keeps nothing)
+    assert _album_current(navidrome, {"a1"}, since, False, played_since) is None
 
 
 def test_only_the_actions_that_commit_use_an_old_id() -> None:

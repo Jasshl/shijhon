@@ -1,6 +1,7 @@
 """An app's accepted playlist update of more songs than one request confirms (follow-up
 review R2-B1): 500 distinct songs of the library and one catalog song are added; the
-catalog song's whole album joins the account's Shijhon library.
+account's activity is recorded, and the catalog song's album stays out of its library
+(a playlist brings nothing in).
 
 Its own world (the fixture of ``test_collection_reasons``): it adds a 500-song album."""
 
@@ -22,7 +23,7 @@ from tests.harness.library import Album, Track, write_album
 USER = "largeupdate"
 
 
-def test_an_accepted_update_of_501_distinct_songs_is_collected(library: Library) -> None:  # noqa: F811
+def test_an_accepted_update_of_501_distinct_songs_is_recorded(library: Library) -> None:  # noqa: F811
     nd = library.world.nd
     album = Album(
         "Invented Bulk Band",
@@ -49,5 +50,5 @@ def test_an_accepted_update_of_501_distinct_songs_is_collected(library: Library)
     adding = [("songIdToAdd", song) for song in [*songs, target]]
     ok(client, "updatePlaylist", [("playlistId", made), *adding], http_method="POST")
     assert ok(client, "getPlaylist", {"id": made})["playlist"]["songCount"] == 501
-    library.use(USER, "shijhon")
-    wait_for(lambda: listed(client) == library.whole(LISTED.title))
+    wait_for(lambda: library.collected(USER, LISTED))
+    assert library.albums[LISTED.title] not in listed(client)

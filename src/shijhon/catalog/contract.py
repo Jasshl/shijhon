@@ -28,7 +28,7 @@ from typing import Any
 
 from pydantic import SecretStr, ValidationError
 
-from shijhon.catalog import plugin
+from shijhon.catalog import base, plugin
 from shijhon.catalog.artwork import raster_type
 from shijhon.catalog.base import Catalog, CatalogError, SearchResults
 from shijhon.catalog.model import (
@@ -363,6 +363,24 @@ async def check_catalog(catalog: Catalog, sample: Sample) -> None:
             found.check(len(top) <= 2, "top_songs: more than the limit")
             for track in top:
                 _track(found, key, track, f"top song {getattr(track, 'title', '?')!r}")
+
+    kinds = await base.discovery_kinds(catalog)
+    for kind, seed, method, check_item in (
+        ("artist", artist_id, "similar_artists", _artist),
+        ("track", release.tracks[0].ref.id if release.tracks else None, "similar_songs", _track),
+    ):
+        if kind not in kinds or seed is None:
+            continue
+        related = await getattr(catalog, method)(seed, 2)
+        if found.check(isinstance(related, tuple), f"{method}: not a tuple"):
+            found.check(len(related) <= 2, f"{method}: more than the limit")
+            seen = {seed}
+            for item in related:
+                check_item(found, key, item, method)
+                ident = getattr(getattr(item, "ref", None), "id", None)
+                if isinstance(ident, str):
+                    found.check(ident not in seen, f"{method}: repeated item or seed")
+                    seen.add(ident)
 
     if sample.artwork:
         url = artwork_url(release.artwork_template, 300)

@@ -288,6 +288,18 @@ an `id`, which identifies its catalog.
   a track that names its album by title only has that album found by a search for the
   album's title and artist.
 
+## Recommendations
+
+A catalog add-on can list either or both resources in its manifest. Each
+request uses the add-on's own ID. Return up to `limit` items in order of
+similarity, best first, in the same format as a search. Return an empty list
+when there are no matches. Neither resource requires `fullcatalog`.
+
+| Resource | Request | Answer |
+|---|---|---|
+| `similarartists` | `GET /catalog/artist/{id}/similar?limit=20` | `{"artists": […]}` |
+| `similartracks` | `GET /catalog/track/{id}/similar?limit=20` | `{"tracks": […]}` |
+
 ## The full-catalog extension
 
 Shijhon's own, optional. An add-on listing `search`, `catalog` and `fullcatalog` in

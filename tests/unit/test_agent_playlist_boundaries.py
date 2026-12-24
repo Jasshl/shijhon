@@ -461,7 +461,8 @@ def test_a_discovery_review_needs_history_and_keeps_the_refreshes_asked_for(
             )
             ident = made["request"]["id"]
             run_ = (await service.repo.runs(ident))[0]
-            await service.repo.update(run_["id"], "preview", run_["data"])
+            chosen = {**run_["data"], "selected": [SONGS["Night Bloom"].model_dump()]}
+            await service.repo.update(run_["id"], "preview", chosen)
             review = {"request_id": ident, "run_id": run_["id"], "action": "publish"}
             no_history = await connect(http, "create status")
             denied = await call(http, no_history, "review_playlist_preview", review)

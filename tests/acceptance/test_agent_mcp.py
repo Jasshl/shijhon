@@ -23,8 +23,9 @@ from mcp.shared.auth import (
 
 from shijhon.playlists.model import Connection
 from shijhon.playlists.prompt import Ordered, Proposals
+from tests.acceptance.test_agent_song_facts import agent, ask
 from tests.acceptance.test_R_playlist_requests import world as world
-from tests.acceptance.test_R_playlists import RELEASE, SONGS, wait_state
+from tests.acceptance.test_R_playlists import RELEASE, SONGS, exposures, wait_state
 from tests.harness.agents import callback_target, connect_agent
 from tests.harness.dashboard import Browser
 from tests.harness.delivery import DeliveryWorld
@@ -203,6 +204,39 @@ def test_real_mcp_client_uses_partial_setup_and_publishes_exact_recordings(
         "Still Water (Live)",
         "Still Water",
     ]
+    # An agent's playlist in the account's exposure log.
+    shown = exposures(w, request["run"])
+    assert [(song, source) for _, song, source, _ in shown] == [
+        (song, "agent") for song in finished["data"]["native_ids"]
+    ]
+    # A separately authorized agent can read outcomes for this playlist. It cannot
+    # read star ratings or change taste unless the user grants those permissions.
+    reader = connect_agent(browser.http, w.server.base_url, ADMIN_USER, ADMIN_PASSWORD, "status")
+    curator = connect_agent(
+        browser.http, w.server.base_url, ADMIN_USER, ADMIN_PASSWORD, "status history ratings steer"
+    )
+
+    async def outcomes() -> None:
+        args = {"request_id": request["id"]}
+        async with agent(w, reader["access_token"]) as session:
+            feedback = await ask(session, "get_playlist_feedback", args)
+            assert feedback["songs"] == 2 and not feedback["listened"], feedback
+            assert [track["title"] for track in feedback["tracks"]] == [
+                "Still Water (Live)",
+                "Still Water",
+            ]
+            assert all("rating" not in track for track in feedback["tracks"])
+            denied = await ask(session, "steer", {"rating_steering": False, "dry_run": True})
+            assert denied["error"]["missing_permissions"] == ["steer"]
+        async with agent(w, curator["access_token"]) as session:
+            page = await ask(session, "get_playlist_feedback", args | {"limit": 1, "offset": 1})
+            assert len(page["tracks"]) == 1 and "rating" in page["tracks"][0]
+            profile = await ask(session, "get_taste", {})
+            assert profile["basis"]["confidence"] in ("thin", "fair", "good"), profile
+            preview = await ask(session, "steer", {"rating_steering": False, "dry_run": True})
+            assert preview["ok"] and preview["dry_run"], preview
+
+    anyio.run(outcomes)
 
 
 def test_recurring_description_runs_after_the_mcp_client_disconnects(

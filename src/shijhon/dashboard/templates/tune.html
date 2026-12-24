@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% from "_discovery.html" import tabs %}
+{% from "_songs.html" import song_player %}
+{% set title = "Tune your taste" %}
+{% block main %}
+{{ tabs(prefix, 'taste') }}
+<div class="page-head">
+  <div class="page-title">
+    <p class="page-back"><a href="{{ prefix }}/discovery/taste">← Your taste</a></p>
+    <h1>Tune your taste</h1>
+    <p class="page-summary">Love guides your next mix. Not for me hides the song and suggests its artist less often. Neither changes your ratings or adds anything to Your library.</p>
+  </div>
+</div>
+{% if error %}<p class="notice notice-error" role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="{{ prefix }}/discovery/tune" class="discovery-hero tune-card">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% if batch %}
+  <input type="hidden" name="batch" value="{{ key }}">
+  <input type="hidden" name="index" value="{{ batch.index }}">
+  <input type="hidden" name="revision" value="{{ batch.revision }}">
+  {% if batch.last %}
+  <div class="notice notice-ok" role="status">
+    {{ batch.last[0] }}
+    {% if batch.last[1] %}<button class="btn-small" name="action" value="undo">Undo</button>{% endif %}
+  </div>
+  {% endif %}
+  {% endif %}
+  {% if batch and batch.index < batch.tracks|length %}
+  {% set track = batch.tracks[batch.index] %}
+  <p class="field-help">Song {{ batch.index + 1 }} of {{ batch.tracks|length }}</p>
+  <h2>{{ track.title }}</h2>
+  <p>{{ track.artist }}{% if track.album %} · {{ track.album }}{% endif %}</p>
+  {% if track.reason %}<p class="field-help">{{ track.reason }}</p>{% endif %}
+  {{ song_player(track, prefix ~ "/discovery/tune/" ~ key ~ "/" ~ batch.index, "Playback is unavailable. Skip to try another song.") }}
+  <div class="form-actions">
+    <button class="btn-primary" name="action" value="love">Love</button>
+    <button name="action" value="not_for_me">Not for me</button>
+    <button class="btn-quiet" name="action" value="skip">Skip</button>
+    <a class="btn btn-quiet" href="{{ prefix }}/discovery?artist={{ track.artist|urlencode }}&amp;song={{ track.title|urlencode }}&amp;album={{ track.album|urlencode }}#new-mix">Start a mix from this song</a>
+  </div>
+  {% elif batch and batch.tracks %}
+  <h2>That’s the set</h2>
+  <p>Review or undo your choices in <a href="{{ prefix }}/discovery/taste">Your taste</a>.</p>
+  <div class="form-actions"><a class="btn btn-primary" href="{{ prefix }}/discovery#new-mix">Make a mix</a><button name="action" value="start">Try another set</button></div>
+  {% else %}
+  {% if batch %}<p class="notice notice-info">No songs to play yet. Favorite some songs in your app or try another genre.</p>{% endif %}
+  <h2>Pick a few genres</h2>
+  <p>Choose any you’d like more of, or go straight to the songs. You can adjust genres later in <a href="{{ prefix }}/discovery/settings#genres">Settings</a>.</p>
+  <div class="genre-tags" role="group" aria-label="Genres">
+    {% for genre in genres %}
+    <label><input type="checkbox" name="pick_{{ loop.index0 }}" value="true"{% if genre in chosen %} checked{% endif %}> {{ genre }}</label>
+    {% endfor %}
+  </div>
+  <div class="form-actions"><button class="btn-primary" name="action" value="start">Start listening</button></div>
+  {% endif %}
+</form>
+<script src="{{ prefix }}/static/playlists.js" defer></script>
+{% endblock %}

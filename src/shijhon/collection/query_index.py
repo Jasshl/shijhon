@@ -44,13 +44,19 @@ from typing import Any, TypeVar
 
 import anyio
 
-from shijhon.collection.contracts import REAL_AUDIO, IndexState, Selection
-from shijhon.collection.policy import predicate, real_audio_predicate
+from shijhon.collection.contracts import REAL_AUDIO, IndexState, Predicate, Selection
+from shijhon.collection.policy import (
+    EDGE_LEVEL,
+    EVERY_LEVEL,
+    favorite_artists,
+    levels,
+    real_audio_predicate,
+)
 from shijhon.proxy.params import RestCall
 
 Spawn = Callable[[Callable[[], Coroutine[Any, Any, None]]], None]
 Kind = str
-QUERY_REVISION = 4  # facts of the configured library are shared between accounts
+QUERY_REVISION = 6  # favorited artists are kept by their own IDs (``policy.favorite_artists``)
 log = logging.getLogger(__name__)
 FACTS_BYTES_PER_SONG = 1024  # measured: about 700 for a song with several credits and tags
 T = TypeVar("T")
@@ -271,6 +277,79 @@ def native_tag_id(name: str, value: str) -> str:
     return result.rjust(22, "0")
 
 
+# What of Navidrome's own entry of a favorited artist its artists-list entry takes
+# (``Reasons``: ``collection_artist_stars``).
+_NATIVE_ARTIST_FIELDS = ("name", "sortName", "starred", "musicBrainzId", "coverArt", "roles")
+
+
+def favorite_artist_row(ident: str, entry: str) -> dict[str, Any] | None:
+    """A favorited artist's row for an artists index, from Navidrome's entry of it (no
+    albums of it are selected); None without a name."""
+    native = json.loads(entry)
+    if not isinstance(native, dict) or not native.get("name"):
+        return None
+    row: dict[str, Any] = {"id": ident, "coverArt": f"ar-{ident}", "albumCount": 0}
+    row.update((k, native[k]) for k in _NATIVE_ARTIST_FIELDS if native.get(k))
+    return row
+
+
+def native_favorites(
+    favorites: Sequence[tuple[str, str]], filters: Mapping[str, str]
+) -> list[dict[str, Any]]:
+    """The favorited artists as rows of the native website's artist list (its JSON names),
+    by name, for adding after Navidrome's own rows (``__favorite``: kept once, as Navidrome
+    may list one too). ``filters``: the list's own - its name search, a role (one Navidrome
+    gave the artist), and ``starred=false`` (none of them)."""
+    if filters.get("starred", "").lower() == "false":
+        return []
+    name, role = filters.get("name", ""), filters.get("role", "")
+    rows = []
+    for ident, entry in favorites:
+        native = json.loads(entry)
+        if not isinstance(native, dict) or not native.get("name"):
+            continue
+        if name.casefold() not in str(native["name"]).casefold():
+            continue
+        if role and role not in (native.get("roles") or []):
+            continue
+        row: dict[str, Any] = {
+            "id": ident,
+            "name": native["name"],
+            "albumCount": 0,
+            "songCount": 0,
+            "size": 0,
+            "starred": True,
+            "__favorite": 1,
+        }
+        for field, key in (
+            ("orderArtistName", "sortName"),
+            ("starredAt", "starred"),
+            ("mbzArtistId", "musicBrainzId"),
+        ):
+            if native.get(key):
+                row[field] = native[key]
+        rows.append(row)
+    return sorted(rows, key=lambda r: str(r.get("orderArtistName") or r["name"]).casefold())
+
+
+def _favorite_stars(
+    owner: str, library: str, columns: str = "s.artist_id", *, role: str = ""
+) -> Predicate:
+    """The artists a favorite of ``owner`` lists (``policy.favorite_artists``) that
+    Navidrome had in ``library``'s music folder at the last read of its favorites."""
+    artists = favorite_artists(owner, library, database="collectiondb")
+    return Predicate(
+        f"SELECT {columns} FROM collectiondb.collection_artist_stars s WHERE s.owner_id=?"
+        " AND s.library_id=? AND s.artist_id IN ("
+        + artists.sql
+        + ")"
+        + (
+            " AND EXISTS (SELECT 1 FROM json_each(s.entry,'$.roles') WHERE value=?)" if role else ""
+        ),
+        (owner, library, *artists.params, *((role,) if role else ())),
+    )
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS queries (
  key TEXT PRIMARY KEY, owner TEXT NOT NULL, facts TEXT NOT NULL, created REAL NOT NULL,
@@ -309,7 +388,11 @@ CREATE TABLE IF NOT EXISTS selections (
 );
 CREATE TABLE IF NOT EXISTS selected_songs (
  selection INTEGER NOT NULL REFERENCES selections(id) ON DELETE CASCADE,
- song_id TEXT NOT NULL, PRIMARY KEY(selection,song_id)
+ song_id TEXT NOT NULL, levels INTEGER NOT NULL, PRIMARY KEY(selection,song_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS selected_artists (
+ selection INTEGER NOT NULL REFERENCES selections(id) ON DELETE CASCADE,
+ artist_id TEXT NOT NULL, PRIMARY KEY(selection,artist_id)
 ) WITHOUT ROWID;
 """
 
@@ -483,6 +566,24 @@ class QueryIndex:
 
         return await anyio.to_thread.run_sync(read)
 
+    async def favorite_artists(self, binding: Binding) -> list[tuple[str, str]]:
+        """The favorited artists the account's artists list shows (``policy.favorite_artists``)
+        in the binding's configured libraries: those Navidrome still had in the library's
+        music folder when the account's favorites were last read, each with Navidrome's
+        entry of it (``collection_artist_stars``, JSON)."""
+        await self.open()
+
+        def read() -> list[tuple[str, str]]:
+            found: dict[str, str] = {}
+            with self._reader() as conn:
+                for library in sorted(binding.libraries - binding.foreign):
+                    stars = _favorite_stars(binding.owner_id, library, "s.artist_id,s.entry")
+                    for ident, entry in conn.execute(stars.sql, stars.params):
+                        found.setdefault(str(ident), str(entry))
+            return sorted(found.items())
+
+        return await anyio.to_thread.run_sync(read)
+
     async def usable_foreign_generation(
         self, libraries: frozenset[str], library: str, generation: str
     ) -> str:
@@ -527,20 +628,6 @@ class QueryIndex:
                     "SELECT updated FROM foreign_ready WHERE facts=?", (binding.facts,)
                 ).fetchone()
             return float(row[0]) if row is not None else None
-
-        return await anyio.to_thread.run_sync(read)
-
-    async def foreign_ready(self, binding: Binding) -> bool:
-        await self.open()
-
-        def read() -> bool:
-            with self._reader() as conn:
-                return (
-                    conn.execute(
-                        "SELECT 1 FROM foreign_ready WHERE facts=?", (binding.facts,)
-                    ).fetchone()
-                    is not None
-                )
 
         return await anyio.to_thread.run_sync(read)
 
@@ -936,21 +1023,23 @@ class QueryIndex:
             "UPDATE queries SET used=? WHERE key=?", [(at, key) for key, at in used.items()]
         )
 
-    def _evict(self, conn: sqlite3.Connection, owner: str = "") -> None:
+    def _evict(self, conn: sqlite3.Connection, owner: str = "", keep: Sequence[str] = ()) -> None:
+        """The least recently used query that no job is writing and no read in progress
+        is reading (``keep``: the keys it serves)."""
         self._flush_used(conn)
         victim = conn.execute(
             "SELECT q.key FROM queries q WHERE q.state IN ('ready','failed','obsolete') "
             + ("AND q.owner=? " if owner else "")
             + "AND NOT EXISTS (SELECT 1 FROM slots s JOIN json_each(?) j ON j.value=s.key "
             "WHERE s.generation=q.key) ORDER BY q.used LIMIT 1",
-            (*((owner,) if owner else ()), json.dumps(list(self.jobs))),
+            (*((owner,) if owner else ()), json.dumps([*self.jobs, *keep])),
         ).fetchone()
         if victim is None:
             raise IndexFailed("The private library index has reached its capacity. Retry shortly.")
         conn.execute("DELETE FROM queries WHERE key=?", (victim[0],))
         self._drop_unused_facts(conn)
 
-    def _room(self, conn: sqlite3.Connection, incoming: int) -> None:
+    def _room(self, conn: sqlite3.Connection, incoming: int, keep: Sequence[str] = ()) -> None:
         page_size = conn.execute("PRAGMA page_size").fetchone()[0]
         maximum = conn.execute("PRAGMA max_page_count").fetchone()[0]
         # Free pages are reusable even if the settled main file retains its high
@@ -962,7 +1051,7 @@ class QueryIndex:
             )
             if used + (incoming + page_size - 1) // page_size <= maximum:
                 return
-            self._evict(conn)
+            self._evict(conn, keep=keep)
 
     def _append(self, key: str, offset: int, page: SourcePage) -> None:
         rows = []
@@ -980,7 +1069,14 @@ class QueryIndex:
             )
         with closing(self._connect()) as conn, conn:
             self._room(conn, 65536 + sum(len(row[3]) + 1024 for row in rows) * 2)
-            conn.executemany("INSERT INTO answers VALUES (?,?,?,?)", rows)
+            # Navidrome's rows, then a favorited artist added after its list
+            # (``Visibility.native_favorites``) once: Navidrome may list it too.
+            listed: list[tuple[Any, ...]] = []
+            mine: list[tuple[Any, ...]] = []
+            for row, item in zip(rows, page.rows, strict=True):
+                (mine if item.get("__favorite") else listed).append(row)
+            conn.executemany("INSERT INTO answers VALUES (?,?,?,?)", listed)
+            conn.executemany("INSERT OR IGNORE INTO answers VALUES (?,?,?,?)", mine)
             conn.execute(
                 "UPDATE queries SET rows=?,total=?,envelope=? WHERE key=?",
                 (offset + len(rows), page.total, json.dumps(dict(page.envelope or {})), key),
@@ -1080,15 +1176,20 @@ class QueryIndex:
                 p = real_audio_predicate(
                     library, song_expression="e.song_id", database="collectiondb"
                 )
+                clauses.append("(e.library_id=? AND " + p.sql + ")")
             else:
-                p = predicate(
-                    binding.owner_id,
-                    library,
-                    song_expression="e.song_id",
-                    database="collectiondb",
-                    mode=mode,
+                # Each edge at the level its kind of list reads (``policy.levels``), and
+                # a favorited artist's edges by the artist's own ID.
+                p = levels(
+                    binding.owner_id, library, song_expression="e.song_id", database="collectiondb"
                 )
-            clauses.append("(e.library_id=? AND " + p.sql + ")")
+                artists = favorite_artists(binding.owner_id, library, database="collectiondb")
+                clauses.append(
+                    f"(e.library_id=? AND ((({p.sql}) & {EDGE_LEVEL})<>0"
+                    f" OR (e.kind='artist' AND e.item_id IN ({artists.sql}))))"
+                )
+                params.extend((library, *p.params, *artists.params))
+                continue
             params.extend((library, *p.params))
         return " OR ".join(clauses) or "0", params
 
@@ -1399,6 +1500,7 @@ class QueryIndex:
         direct_album: str = "",
         song_filters: RestCall | None = None,
         artist_role: str = "",
+        favorite_role: str = "",
         artist_count_role: str = "",
         verify_songs: Sequence[str] = (),
         preserve_album_metadata: bool = False,
@@ -1427,11 +1529,13 @@ class QueryIndex:
                 song_filters=song_filters,
                 random_seed=random_seed,
                 artist_role=artist_role,
+                favorite_role=favorite_role,
                 artist_count_role=artist_count_role,
                 verify_songs=verify_songs,
                 preserve_album_metadata=preserve_album_metadata,
                 whole_albums=whole_albums,
             ),
+            (key,),
         )
 
     def _page(
@@ -1452,6 +1556,7 @@ class QueryIndex:
         song_filters: RestCall | None = None,
         random_seed: str = "",
         artist_role: str = "",
+        favorite_role: str = "",
         artist_count_role: str = "",
         verify_songs: Sequence[str] = (),
         preserve_album_metadata: bool = False,
@@ -1519,6 +1624,7 @@ class QueryIndex:
             song_filters=song_filters,
             shuffle_seed=random_seed if random else "",
             artist_role=artist_role,
+            favorite_role=favorite_role,
             remember=schema == "main",
         )
         total = len(order)
@@ -1675,6 +1781,7 @@ class QueryIndex:
         song_filters: RestCall | None,
         shuffle_seed: str,
         artist_role: str,
+        favorite_role: str,
         remember: bool,
     ) -> Sequence[int]:
         """The ordinals of a generation's items this selection shows, in the order asked
@@ -1734,6 +1841,19 @@ class QueryIndex:
                 *((artist_role,) if artist_role != "maincredit" else ()),
                 *params,
             )
+        # A favorited artist Navidrome has in a configured library's folder (also one added
+        # to the candidates, ``Visibility._favorites``): listed, credited on a selected song
+        # or not, also beside other folders.
+        favorite = ""
+        favorite_params: tuple[Any, ...] = ()
+        configured = sorted(binding.libraries - binding.foreign)
+        if kind == "artist" and configured:
+            # (an explicit role filter: a favorite Navidrome gave that role)
+            stars = [
+                _favorite_stars(binding.owner_id, lib, role=favorite_role) for lib in configured
+            ]
+            favorite = " OR r.item_id IN (" + " UNION ALL ".join(star.sql for star in stars) + ")"
+            favorite_params = tuple(p for star in stars for p in star.params)
         if kind == "directory":
             edge_filter = "kind IN ('song','album')"
             relation = (
@@ -1754,7 +1874,7 @@ class QueryIndex:
                 + ",ordinal"
             )
             statement = (
-                "WITH visible AS (SELECT r.ordinal,r.item_id,COUNT(DISTINCT CASE WHEN "
+                "WITH counted AS (SELECT r.ordinal,r.item_id,COUNT(DISTINCT CASE WHEN "
                 + matching
                 + " THEN e.song_id END) AS "
                 "songs,COUNT(DISTINCT CASE WHEN "
@@ -1777,7 +1897,17 @@ class QueryIndex:
                 + ")"
                 + extra
                 + candidate_extra
-                + " GROUP BY r.ordinal) "
+                + " GROUP BY r.ordinal), visible AS (SELECT * FROM counted"
+                # A listed favorite with no selected song: there too, counting none.
+                + (
+                    " UNION ALL SELECT r.ordinal,r.item_id,0,0,0,0 FROM "
+                    + answers
+                    + " r WHERE r.key=? AND r.ordinal NOT IN (SELECT ordinal FROM counted)"
+                    " AND (0" + favorite + ")"
+                    if favorite
+                    else ""
+                )
+                + ") "
             )
             args = (
                 binding.facts,
@@ -1786,6 +1916,7 @@ class QueryIndex:
                 *params,
                 *extra_params,
                 *candidate_params,
+                *((generation, *favorite_params) if favorite else ()),
             )
         else:
             # Unary + prevents SQLite 3.51's EXISTS-to-JOIN rewrite from counting a visible
@@ -1793,7 +1924,7 @@ class QueryIndex:
             statement = (
                 "WITH visible AS (SELECT r.ordinal,r.item_id FROM "
                 + answers
-                + " r WHERE r.key=? AND +EXISTS ("
+                + " r WHERE r.key=? AND (+EXISTS ("
                 "SELECT 1 FROM edges e WHERE e.facts=? AND "
                 + edge_filter
                 + " AND "
@@ -1804,7 +1935,8 @@ class QueryIndex:
                 + extra
                 + ")"
                 + candidate_extra
-                + ") "
+                + favorite
+                + ")) "
             )
             args = (
                 generation,
@@ -1813,6 +1945,7 @@ class QueryIndex:
                 *params,
                 *extra_params,
                 *candidate_params,
+                *favorite_params,
             )
             if shuffle_seed:
                 conn.create_function(
@@ -2038,7 +2171,7 @@ class QueryIndex:
             "SUM((1-original)*(1-chosen)) left_out FROM (SELECT e.item_id,e.song_id,"
             "t.original,CASE WHEN ("
             + selected
-            + ") THEN 1 ELSE 0 END AS chosen FROM (SELECT DISTINCT item_id,song_id,library_id "
+            + ") THEN 1 ELSE 0 END AS chosen FROM (SELECT DISTINCT kind,item_id,song_id,library_id "
             "FROM edges WHERE facts=? AND kind='album' AND item_id IN "
             "(SELECT value FROM json_each(?))) e JOIN collectiondb.collection_tracks t ON "
             "t.library_id=e.library_id AND t.song_id=e.song_id AND t.present=1) "
@@ -2126,6 +2259,7 @@ class QueryIndex:
         binding: Binding,
         mode: Selection | None,
         work: Callable[[sqlite3.Connection, _View], T],
+        keep: Sequence[str] = (),
     ) -> T:
         """``work`` in one read snapshot of the cache and the collection, without waiting
         for this cache's writer unless what it needs has to be written first: structural
@@ -2158,7 +2292,7 @@ class QueryIndex:
                     )
                     raise IndexPending() from None
             except _SelectionBehind:
-                live = await self._keep_selection(binding, mode)
+                live = await self._keep_selection(binding, mode, keep)
         log.debug("indexing: the read's facts or selection were still behind after 4 rounds")
         raise IndexPending()
 
@@ -2194,11 +2328,15 @@ class QueryIndex:
             ).fetchone()
             if row is None or row["stamp"] != stamp:
                 raise _SelectionBehind
+            # Each edge at the level its kind of list reads (``policy.levels``), and a
+            # favorited artist's edges by the artist's own ID.
             clauses.append(
-                "(e.library_id=? AND EXISTS (SELECT 1 FROM selected_songs ss "
-                "WHERE ss.selection=? AND ss.song_id=e.song_id))"
+                "(e.library_id=? AND (EXISTS (SELECT 1 FROM selected_songs ss "
+                f"WHERE ss.selection=? AND ss.song_id=e.song_id AND ss.levels & {EDGE_LEVEL})"
+                " OR (e.kind='artist' AND EXISTS (SELECT 1 FROM selected_artists sa"
+                " WHERE sa.selection=? AND sa.artist_id=e.item_id))))"
             )
-            values.extend((library, row["id"]))
+            values.extend((library, row["id"], row["id"]))
         # Whose, which and as of when: enough on its own to tell one result from another's.
         identity = None if binding.foreign else (binding.owner_id, mode, facts, stamp, *values)
         return _View(" OR ".join(clauses) or "0", tuple(values), identity)
@@ -2258,17 +2396,20 @@ class QueryIndex:
         )
         return f"{revisions.get('', 0)}.{revisions.get(scope, 0)}"
 
-    async def _keep_selection(self, binding: Binding, mode: Selection | None) -> bool:
+    async def _keep_selection(
+        self, binding: Binding, mode: Selection | None, keep: Sequence[str] = ()
+    ) -> bool:
         """Keep the selection's songs as of now. Whether the read should rather work the
         selection out itself: the writer is busy, or the cache cannot take them. A request
-        with a deadline waits for its turn only while time is left (``_bounded``)."""
+        with a deadline waits for its turn only while time is left (``_bounded``). The
+        queries the read serves (``keep``) are not evicted to make room."""
         if self.writing_facts:
             return True  # a pass over the whole library, one transaction
 
-        async def keep() -> bool:
+        async def write() -> bool:
             async with self.lock:
                 try:
-                    await anyio.to_thread.run_sync(self._write_selection, binding, mode)
+                    await anyio.to_thread.run_sync(self._write_selection, binding, mode, keep)
                 except (sqlite3.Error, OSError, IndexFailed) as exc:
                     log.warning("an account's selection could not be kept: %s", exc)
                     return True
@@ -2277,11 +2418,11 @@ class QueryIndex:
         left = _left()
         if left is not None:
             try:
-                return await self._bounded(keep, min(self.budgets.selection_wait_seconds, left))
+                return await self._bounded(write, min(self.budgets.selection_wait_seconds, left))
             except IndexPending:
                 return True  # (worked out by the read itself, if time is left for it)
         with anyio.move_on_after(self.budgets.selection_wait_seconds):
-            return await keep()
+            return await write()
         return True
 
     @asynccontextmanager
@@ -2324,7 +2465,9 @@ class QueryIndex:
         log.debug("indexing: work for a request was not done within its %gs", wait)
         raise IndexPending()
 
-    def _write_selection(self, binding: Binding, mode: Selection | None) -> None:
+    def _write_selection(
+        self, binding: Binding, mode: Selection | None, keep: Sequence[str] = ()
+    ) -> None:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             stamp = self._stamp(conn, binding.owner_id, mode)
@@ -2335,36 +2478,62 @@ class QueryIndex:
                 ).fetchone()
                 if row is not None and row["stamp"] == stamp:
                     continue
-                policy = (
-                    real_audio_predicate(
+                if mode == REAL_AUDIO:
+                    real = real_audio_predicate(
                         library, song_expression="t.song_id", database="collectiondb"
                     )
-                    if mode == REAL_AUDIO
-                    else predicate(
+                    chosen = Predicate(
+                        f"CASE WHEN {real.sql} THEN {EVERY_LEVEL} ELSE 0 END", real.params
+                    )
+                else:
+                    chosen = levels(
                         binding.owner_id,
                         library,
                         song_expression="t.song_id",
                         database="collectiondb",
-                        mode=mode,
                     )
-                )
                 conn.execute(
-                    "CREATE TEMP TABLE IF NOT EXISTS chosen(song_id TEXT PRIMARY KEY) WITHOUT ROWID"
+                    "CREATE TEMP TABLE IF NOT EXISTS chosen(song_id TEXT PRIMARY KEY,"
+                    " levels INTEGER NOT NULL) WITHOUT ROWID"
                 )
                 conn.execute("DELETE FROM temp.chosen")
-                count = conn.execute(
-                    "INSERT OR IGNORE INTO temp.chosen SELECT t.song_id "
-                    "FROM collectiondb.collection_tracks t WHERE t.library_id=? AND t.present=1 "
-                    "AND (" + policy.sql + ")",
-                    (library, *policy.params),
-                ).rowcount
-                self._room(conn, count * 128)
+                # Materialized: each song's levels are worked out once (a flattened
+                # subquery would work them out again for the filter).
+                conn.execute(
+                    "WITH c AS MATERIALIZED (SELECT t.song_id AS song_id,("
+                    + chosen.sql
+                    + ") AS levels FROM collectiondb.collection_tracks t"
+                    " WHERE t.library_id=? AND t.present=1)"
+                    " INSERT OR IGNORE INTO temp.chosen SELECT song_id,levels FROM c"
+                    " WHERE levels<>0",
+                    (*chosen.params, library),
+                )
+                # (The cursor's rowcount is -1 for a statement led by WITH.)
+                count = int(conn.execute("SELECT changes()").fetchone()[0])
+                artists = (
+                    favorite_artists(binding.owner_id, library, database="collectiondb")
+                    if mode != REAL_AUDIO
+                    else None
+                )
+                favorites = 0
+                if artists is not None:
+                    conn.execute("CREATE TEMP TABLE IF NOT EXISTS chosen_artists(artist_id TEXT"
+                                 " PRIMARY KEY) WITHOUT ROWID")  # fmt: skip
+                    conn.execute("DELETE FROM temp.chosen_artists")
+                    conn.execute(
+                        "INSERT OR IGNORE INTO temp.chosen_artists SELECT item_id FROM ("
+                        + artists.sql
+                        + ")",
+                        artists.params,
+                    )
+                    favorites = int(conn.execute("SELECT changes()").fetchone()[0])
                 if row is None:
                     conn.execute(
                         "DELETE FROM selections WHERE id IN (SELECT id FROM selections "
                         "ORDER BY computed DESC LIMIT -1 OFFSET ?)",
                         (self.budgets.selections - 1,),
                     )
+                    self._room(conn, 128, keep)
                     selection = conn.execute(
                         "INSERT INTO selections(owner,library_id,mode,stamp,computed)"
                         " VALUES (?,?,?,?,?) RETURNING id",
@@ -2376,16 +2545,36 @@ class QueryIndex:
                         "UPDATE selections SET stamp=?,computed=? WHERE id=?",
                         (stamp, time.time(), selection),
                     )
-                # What changed only: a played catalog song changes a few rows of thousands.
+                # What changed only: a favorite changes a few rows of thousands. The
+                # stale rows go first, and the rows that take their place reuse their
+                # space, so only the rows beyond them need room.
                 conn.execute(
-                    "DELETE FROM selected_songs WHERE selection=? "
-                    "AND song_id NOT IN (SELECT song_id FROM temp.chosen)",
+                    "DELETE FROM selected_songs WHERE selection=? AND NOT EXISTS (SELECT 1"
+                    " FROM temp.chosen c WHERE c.song_id=selected_songs.song_id"
+                    " AND c.levels=selected_songs.levels)",
                     (selection,),
                 )
+                stale = int(conn.execute("SELECT changes()").fetchone()[0])
+                stale += conn.execute(
+                    "DELETE FROM selected_artists WHERE selection=?", (selection,)
+                ).rowcount
+                # Every row left is a chosen one, so the rest are added.
+                added = count - int(
+                    conn.execute(
+                        "SELECT count(*) FROM selected_songs WHERE selection=?", (selection,)
+                    ).fetchone()[0]
+                )
+                self._room(conn, max(0, added + favorites - stale) * 128, keep)
                 conn.execute(
-                    "INSERT OR IGNORE INTO selected_songs SELECT ?,song_id FROM temp.chosen",
+                    "INSERT OR IGNORE INTO selected_songs SELECT ?,song_id,levels FROM temp.chosen",
                     (selection,),
                 )
+                if artists is not None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO selected_artists SELECT ?,artist_id"
+                        " FROM temp.chosen_artists",
+                        (selection,),
+                    )
 
     async def page_many(
         self,
@@ -2436,4 +2625,5 @@ class QueryIndex:
                 )
             return pages
 
-        return await self._read(binding, mode, read)
+        served = [g for g, *_ in requests if isinstance(g, str)]
+        return await self._read(binding, mode, read, served)

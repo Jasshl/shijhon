@@ -107,7 +107,7 @@ class Preparation:
         self._last_owner = ""
         self._started = False
         # Keeps the catalog songs a preparation was asked for to record as the account's
-        # activity (their albums join its Shijhon library), with the batch.
+        # activity (it keeps nothing in a library), with the batch.
         self.attribution: Attribution | None = None
 
     @property

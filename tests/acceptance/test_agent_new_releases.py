@@ -98,7 +98,7 @@ def test_an_agent_reads_its_accounts_new_releases(
                 f"sh.al.demo.{WOLVES}",
                 f"sh.al.demo.{RESTLESS}",
             ]
-            first = answer["releases"][0]
+            first, second = answer["releases"]
             assert first == {
                 "album_id": f"sh.al.demo.{WOLVES}",
                 "title": "Iron Wolves",
@@ -106,7 +106,13 @@ def test_an_agent_reads_its_accounts_new_releases(
                 "type": "album",
                 "release_date": (date.today() - timedelta(days=4)).isoformat(),
                 "tracks": 13,
+                "score": first["score"],
+                "role": "lead",
+                "reason": "favorited artist; no plays, leads it",
             }
+            # Best first: the newer release, then the older one counting less as the
+            # artist's second.
+            assert first["score"] > second["score"] > 0 and second["role"] == "lead"
             assert (answer["total"], answer["has_more"], answer["window_days"]) == (2, False, 30)
             assert answer["artists_followed"] == 1 and answer["last_check"] == "finished"
             assert answer["last_checked"].endswith("Z")

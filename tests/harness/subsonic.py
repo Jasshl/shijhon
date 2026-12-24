@@ -11,6 +11,10 @@ from urllib.parse import urlencode
 
 import httpx
 
+# Reuse the trust store, never a connection pool, cookies or credentials. Even plain
+# HTTP clients otherwise load the certificate bundle on every construction.
+TLS = httpx.create_ssl_context()
+
 Params = Mapping[str, Any] | Iterable[tuple[str, Any]]
 AuthStyle = Literal["token", "password", "hex", "none"]
 
@@ -52,7 +56,7 @@ class SubsonicClient:
         self.auth, self.client_name, self.version, self.fmt = auth, client, version, fmt
         self.salt = salt
         self.default_headers = dict(headers or {})
-        self.http = httpx.Client(timeout=timeout)
+        self.http = httpx.Client(timeout=timeout, verify=TLS)
 
     def with_base(self, base_url: str) -> SubsonicClient:
         """The same identity against another server (e.g. the proxy instead of Navidrome)."""

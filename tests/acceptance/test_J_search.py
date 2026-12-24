@@ -25,6 +25,7 @@ from typing import Any
 import pytest
 
 from shijhon.catalog.model import Twins
+from shijhon.proxy import xmlform
 from shijhon.views.bursts import Bursts
 from tests.conftest import NavidromeFactory
 from tests.harness.collection import prepare_collection, select_catalog
@@ -452,6 +453,41 @@ def test_catalog_items_by_a_library_artist_link_to_it(
     # Artists the library does not have keep catalog IDs.
     other = client.ok("getAlbum", {"id": f"sh.al.demo.{item('album-ep-without-suffix')}"})
     assert other["album"]["artistId"].startswith("sh.ar.demo.")
+
+
+def test_a_joined_credit_on_a_catalog_artist_s_page_lists_each_artist(
+    client: SubsonicClient,
+) -> None:
+    """The composer's discography names one artist item for each release, its own: a
+    credit naming the composer among others lists each artist, the composer by the item,
+    the others through the album; the display credit stays whole. JSON and XML alike."""
+    composer = f"sh.ar.demo.{item('artist-composer')}"
+
+    def through(album: dict[str, Any], index: int) -> str:
+        return str(album["id"]).replace("sh.al.demo.", "sh.ar.demo.a-") + f"-{index}"
+
+    def check(albums: list[dict[str, Any]]) -> int:
+        checked = 0
+        for album in albums:
+            listed = [(p["name"], p["id"]) for p in album["artists"]]
+            if album["artist"] == "Uma Okafor & Oren Kestrel":
+                assert listed == [("Uma Okafor", composer), ("Oren Kestrel", through(album, 1))]
+            elif album["artist"] == "Zoë Ångström, Petra Hale & Uma Okafor":
+                # The rest of the credit is not cut without a catalog's word for it.
+                assert listed == [
+                    ("Zoë Ångström, Petra Hale", through(album, 0)),
+                    ("Uma Okafor", composer),
+                ]
+            else:
+                continue
+            assert album["displayArtist"] == album["artist"]
+            assert album["artistId"] == listed[0][1]
+            checked += 1
+        return checked
+
+    assert check(client.ok("getArtist", {"id": composer})["artist"]["album"]) == 3
+    xml = client.request("getArtist", {"id": composer}, fmt="xml")
+    assert check(xmlform.load(xml.content)["subsonic-response"]["artist"]["album"]) == 3
 
 
 def library_artist_page(world: DeliveryWorld, client: SubsonicClient) -> list[str]:

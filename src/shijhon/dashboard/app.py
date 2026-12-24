@@ -16,13 +16,18 @@ from starlette.responses import Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from shijhon.dashboard import webapp
+from shijhon.dashboard.artwork import Pages as ArtworkPages
 from shijhon.dashboard.catalog_search import Pages as CatalogSearchPages
 from shijhon.dashboard.cleanup_pages import CleanupPages
 from shijhon.dashboard.collection import Pages as CollectionPages
 from shijhon.dashboard.core import PATH, Host
 from shijhon.dashboard.credits import Pages as CreditPages
 from shijhon.dashboard.diagnostics_pages import DiagnosticsPages
+from shijhon.dashboard.discovery import Pages as DiscoveryPages
 from shijhon.dashboard.downloads import Pages as DownloadPages
+from shijhon.dashboard.exclusions import Pages as ExclusionPages
+from shijhon.dashboard.home import Pages as HomePages
 from shijhon.dashboard.joined_artists import Pages as JoinedArtistPages
 from shijhon.dashboard.library_pages import LibraryPages
 from shijhon.dashboard.library_setup import Pages as LibrarySetupPages
@@ -31,6 +36,7 @@ from shijhon.dashboard.new_releases import Pages as NewReleasePages
 from shijhon.dashboard.personal_pages import PersonalPages
 from shijhon.dashboard.playlists import Pages as PlaylistPages
 from shijhon.dashboard.signin_pages import SignInPages
+from shijhon.dashboard.songs import Pages as SongPages
 from shijhon.delivery.netpolicy import Resolver, system_resolver
 
 
@@ -107,9 +113,16 @@ class Dashboard(LibraryPages, DiagnosticsPages, CleanupPages, PersonalPages, Sig
             Route("/quality", self._personal_page(self.quality_page), methods=["GET", "POST"]),
             Mount("/static", _Static(packages=[("shijhon.dashboard", "static")])),
         ]
+        routes.extend(webapp.routes(self.path, self.env))
         routes.extend(DownloadPages(self).routes())
         routes.extend(NewReleasePages(self).routes())
-        routes.extend(PlaylistPages(self).routes())
+        playlists = PlaylistPages(self)
+        routes.extend(playlists.routes())
+        routes.extend(HomePages(playlists).routes())
+        routes.extend(DiscoveryPages(playlists).routes())
+        routes.extend(ExclusionPages(playlists).routes())
+        routes.extend(SongPages(playlists).routes())
+        routes.extend(ArtworkPages(playlists).routes())
         routes.extend(LibrarySetupPages(self).routes())
         routes.extend(MusicImportPages(self).routes())
         routes.extend(CreditPages(self).routes())

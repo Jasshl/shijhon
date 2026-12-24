@@ -76,6 +76,7 @@ class API:
             if not token:
                 raise RequestError("Reconnect this agent with OAuth.", 401)
             creator = str((token.claims or {})["grant_id"])
+            discovery = bool((token.claims or {}).get("discovery_consent"))
             scope = "status" if request.method == "GET" else "create"
             if scope not in token.scopes:
                 raise RequestError("The connection does not grant that operation.", 403)
@@ -107,7 +108,9 @@ class API:
                     )
             elif request.method == "GET":  # a read: it does not wait for a publication
                 connection, grant = await service.requests.grant(creator, scope)
-                result = await service.requests.status(connection.user_id, ident, creator=creator)
+                result = await service.requests.status(
+                    connection.user_id, ident, creator=creator, label_hidden=discovery
+                )
             else:
                 async with service.changing():
                     connection, grant = await service.requests.grant(creator, scope)
@@ -121,16 +124,22 @@ class API:
                             addition,
                             creator=creator,
                         )
-                        result = await service.requests.status(owner, ident, creator=creator)
+                        result = await service.requests.status(
+                            owner, ident, creator=creator, label_hidden=discovery
+                        )
                         code = 202 if added else 200
                     elif ident:
                         if await self.body(request) != {}:
                             raise RequestError("Retry takes an empty JSON object.")
                         await service.requests.retry(owner, ident, creator=creator)
-                        result = await service.requests.status(owner, ident, creator=creator)
+                        result = await service.requests.status(
+                            owner, ident, creator=creator, label_hidden=discovery
+                        )
                         code = 202
                     else:
                         creation = PlaylistRequest.model_validate(await self.body(request))
+                        if creation.picks and not discovery:
+                            raise RequestError("Reconnect before using suggestions.", 403)
                         if (creation.use_history and "history" not in token.scopes) or (
                             (
                                 creation.use_library
@@ -149,7 +158,9 @@ class API:
                             creator=creator,
                             scopes=token.scopes,
                         )
-                        result = await service.requests.status(owner, ident, creator=creator)
+                        result = await service.requests.status(
+                            owner, ident, creator=creator, label_hidden=discovery
+                        )
                         code = 202 if created else 200
         except Busy as exc:
             code, result = exc.status, {"error": str(exc)}

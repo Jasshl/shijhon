@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% from "_mix_cards.html" import made_for_you, mix_cards with context %}
+{% from "_home_songs.html" import songs, suggestions with context %}
+{% from "_artwork.html" import item_cover with context %}
+{% set title = "Home" %}
+{% block main %}
+<link rel="stylesheet" href="{{ prefix }}/static/discovery.css">
+<script src="{{ prefix }}/static/home.js" defer></script>
+<div class="page-head">
+  <div class="page-title"><h1>Home</h1></div>
+  <div class="form-actions">
+    <button type="button" class="btn-small" data-install hidden>Install Shijhon</button>
+    <a class="btn" href="{{ prefix }}/home/history">Find that song again</a>
+    <a class="btn" href="{{ prefix }}/collection/catalog">Search catalog</a>
+    {% if connected %}<a class="btn btn-primary" href="{{ prefix }}/discovery#new-mix">Create your own mix</a>{% endif %}
+  </div>
+</div>
+{% if notice|default(none) %}
+<p class="notice notice-ok" id="dismissed" role="status">{{ notice.words }} <a href="{{ prefix }}/playlists#yours">View playlists</a></p>
+{% endif %}
+{% if reviews or failures|default([]) %}
+<section aria-labelledby="review-title" class="group">
+  <div class="group-head"><h2 id="review-title">Needs your attention</h2></div>
+  {% if reviews %}
+  {{ mix_cards(reviews[:6]) }}
+  {% if reviews|length > 6 %}<a href="{{ prefix }}/playlists#yours">See all playlists for review</a>{% endif %}
+  {% endif %}
+  {% if failures|default([]) %}
+  {% set total = failures[0].total %}
+  {% set expanded = failure_offset is not none %}
+  <form id="failed-requests" class="rows home-failures" method="post" action="{{ prefix }}/home/dismiss">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if expanded %}<input type="hidden" name="offset" value="{{ failure_offset }}">{% endif %}
+    <div class="row">
+      <div>
+        <h3>{{ total }} failed request{{ 's' if total != 1 }}</h3>
+        <p>You can retry dismissed requests in <a href="{{ prefix }}/playlists#yours">Playlists</a>.</p>
+      </div>
+      {% if total > 1 %}<button class="btn-small" name="through" value="{{ failures[0].latest }}">Clear all failures</button>{% endif %}
+    </div>
+    {% for item in failures %}
+    <div class="row">
+      <div>
+        <strong><a href="{{ prefix }}{{ item.href }}">{{ item.name }}</a></strong>
+        <p>{{ item.error or "No reason was recorded." }}</p>
+      </div>
+      <div class="failure-actions">
+        <a class="btn btn-small" href="{{ prefix }}{{ item.href }}" aria-label="View details for {{ item.name }}">View details</a>
+        <button class="btn-small btn-quiet" name="notice" value="{{ item.id }}" aria-label="Dismiss {{ item.name }}">Dismiss</button>
+      </div>
+    </div>
+    {% endfor %}
+    {% if expanded or total > failure_limit %}
+    <nav class="row" aria-label="Failed playlist requests">
+      {% if not expanded %}
+      <a href="{{ prefix }}/home?failures=0#failed-requests">View all {{ total }} failures</a>
+      {% else %}
+      {% if failure_offset %}<a href="{{ prefix }}/home?failures={{ [0, failure_offset - failure_limit]|max }}#failed-requests">Previous</a>{% endif %}
+      <a href="{{ prefix }}/home#failed-requests">Show fewer</a>
+      {% if failure_offset + failure_limit < total %}<a href="{{ prefix }}/home?failures={{ failure_offset + failure_limit }}#failed-requests">Next</a>{% endif %}
+      {% endif %}
+    </nav>
+    {% endif %}
+  </form>
+  {% endif %}
+</section>
+{% endif %}
+{% if mixes %}
+<section aria-labelledby="mix-title" class="group">
+  <div class="group-head"><h2 id="mix-title">Your mixes</h2><p class="group-meta"><a href="{{ prefix }}/discovery">All mixes</a></p></div>
+  {{ mix_cards(mixes) }}
+</section>
+{% endif %}
+{% if not connected %}
+<p class="notice notice-info"><a href="{{ prefix }}/sign-in?reauth=1&amp;next={{ prefix }}/home">Sign in again</a> to make mixes and play songs.</p>
+{% endif %}
+{% if not mixes %}{{ made_for_you() }}{% endif %}
+{% if releases %}
+<section class="group" aria-labelledby="new-title">
+  <div class="group-head"><h2 id="new-title">New from your artists</h2><p class="group-meta"><a href="{{ prefix }}/new-releases">Manage artists</a></p></div>
+  <ul class="home-albums">
+    {% for album in releases %}
+    <li><a href="{{ prefix }}/collection/catalog?album={{ album.id|urlencode }}">
+      {{ item_cover('album', album.id, album.title) }}
+      <strong>{{ album.title }}</strong><span>{{ album.artist }}</span>
+    </a></li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% if connected %}
+<section class="group" aria-labelledby="picks-title">
+  <div class="group-head"><h2 id="picks-title">Suggested for you</h2><p class="group-meta"><a href="{{ prefix }}/discovery/tune">Tune your taste</a></p></div>
+  {% if picks is none %}
+  <div data-page="{{ csrf }}" data-picks-url="{{ prefix }}/home/suggestions?part=songs"><a href="{{ prefix }}/home/suggestions">See suggestions</a></div>
+  {% else %}{{ suggestions() }}{% endif %}
+</section>
+{% endif %}
+{% if recent %}
+<section class="group" aria-labelledby="recent-title">
+  <div class="group-head"><h2 id="recent-title">Recently played</h2><p class="group-meta"><a href="{{ prefix }}/discovery/exclusions">Exclude from my taste</a></p></div>
+  {{ songs(recent) }}
+</section>
+{% endif %}
+{% if mixes %}{{ made_for_you() }}{% endif %}
+{% endblock %}

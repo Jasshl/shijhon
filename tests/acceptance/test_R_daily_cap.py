@@ -1,6 +1,6 @@
 """The daily cap on adding at playlists: what a playlist adds to the library is added for
 its account. Songs whose releases are over the cap are left out, with the reason, and the
-rest is published - for explicit tracks (an agent's, over the API) and for a described
+rest is published after approval for explicit tracks (an agent's, over the API) and for a described
 playlist alike; explicit tracks that must all be published fail whole, adding nothing. The
 dashboard's Collection page and the agent's capabilities say where the account stands,
 only while a cap is set.
@@ -116,8 +116,25 @@ def cap(world: World) -> Iterator[Any]:
     assert not limiter._held
 
 
+def approve_short(world: World, ident: str, run: str, count: int) -> dict[str, Any]:
+    """The cap took the selection below the owner's threshold during preparation."""
+    w, browser, account = world
+    held = wait_state(w, run, ("preview", "published", "failed", "uncertain"))
+    assert held["state"] == "preview" and held["data"]["short"]
+    assert len(held["data"]["selected"]) == count
+    service = w.services.playlists
+    assert service is not None
+    status = w.server.call(lambda: service.requests.describe(account, ident))
+    assert not status["playlist_id"] and "was published" not in status["daily_limit"]["detail"]
+    path = f"playlists/describe/{ident}"
+    page = browser.get(path).text
+    assert "The rest was published" not in page and f"Publish {count} song" in page
+    assert browser.submit(path, {"action": "publish"}).status_code == 303
+    return wait_state(w, run, ("published", "failed", "uncertain"))
+
+
 def request(
-    world: World, key: str, token: str, tracks: list[int], **more: Any
+    world: World, key: str, token: str, tracks: list[int], *, approve: int = 0, **more: Any
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """An agent's explicit tracks, published: (the request, its run, its status)."""
     w, browser, _ = world
@@ -131,7 +148,11 @@ def request(
     response = browser.http.post("/shijhon/api/playlists/requests", headers=auth, json=payload)
     assert response.status_code == 202, response.text
     ident, run = response.json()["id"], response.json()["run"]
-    finished = wait_state(w, run, ("published", "failed", "uncertain"))
+    finished = (
+        approve_short(world, ident, run, approve)
+        if approve
+        else wait_state(w, run, ("published", "failed", "uncertain"))
+    )
     status = browser.http.get(f"/shijhon/api/playlists/requests/{ident}", headers=auth).json()
     return ident, finished, status
 
@@ -164,7 +185,7 @@ def test_explicit_tracks_over_the_cap_are_left_out_with_the_reason(world: World)
     token = connect_agent(
         browser.http, str(browser.http.base_url).rstrip("/"), *LENA, scopes="create status library"
     )["access_token"]
-    ident, finished, status = request(world, "partial", token, [5, 1, 2, 4, 3])
+    ident, finished, status = request(world, "partial", token, [5, 1, 2, 4, 3], approve=3)
     assert finished["state"] == "published", finished["error"]
     # The cap of 2 has room for the first two new releases in the playlist's order (5 and
     # 2); the library's song is published whatever the cap; the songs after them are out.
@@ -280,7 +301,9 @@ def describe(world: World, name: str, count: int, **more: str) -> tuple[str, dic
     assert response.status_code == 303
     ident = response.headers["location"].rsplit("/", 1)[1]
     run = w.server.call(lambda: service.repo.runs(ident))[0]
-    return ident, wait_state(w, run["id"], ("published", "failed", "uncertain", "postponed"))
+    return ident, wait_state(
+        w, run["id"], ("preview", "published", "failed", "uncertain", "postponed")
+    )
 
 
 def test_a_described_playlist_is_published_without_the_songs_over_the_cap(
@@ -292,7 +315,8 @@ def test_a_described_playlist_is_published_without_the_songs_over_the_cap(
     chosen = [8, 6, 7]
     cap.limit = 1
     server_ai(world, [chosen])
-    ident, result = describe(world, "Capped evening", 3)
+    ident, preview = describe(world, "Capped evening", 3)
+    result = approve_short(world, ident, preview["id"], 1)
     assert result["state"] == "published", result["error"]
     # The one place goes to the release of the playlist's first song.
     first = next(n for n in chosen if result["data"]["selected"][0]["title"] == track(n).title)

@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.13.0
+
+- Discovery mixes can find related artists through Navidrome, your catalog and
+  Last.fm. You can also install an adapter just for recommendations.
+- The Library page names missing songs on completed albums. Shijhon can replace them
+  from the catalog after confirming the recordings, or you can keep the album as is.
+- One library per account, Your library, replaces Original imported library, Shijhon
+  library and All. It holds what you keep: your imports, the songs you favorite, the albums
+  you favorite and the albums you add on the Collection page, in Search catalog or
+  through an agent. Playing, rating, playlists, downloads, shares and bookmarks
+  no longer bring music in, and taking back a favorite takes out what it brought. Custom
+  libraries stay.
+- With Your library, album lists in your apps show the albums you keep as albums by
+  default, so a favorite song no longer brings its whole album into them, and the artists
+  you favorite show in the artist list. The Collection page can list every album with a
+  song you keep instead.
+- The Collection page's Show filter has Recently played: the catalog music you played in
+  the last 90 days that your library does not hold.
+- The cleanup keeps releases that someone added, favorited, imported songs of or chose by
+  hand. A playlist entry, queue, bookmark, share, a rating of two stars or more and a recent
+  play keep a release only while they last, and one star keeps nothing.
+- A catalog album or song credited to several artists, on an artist's page, in search
+  results or among new releases, lists each of them when the catalog names one, so apps
+  can open every artist. A band's name stays one artist.
+- On the Collection page, Recently played lists the last played first, and Earlier
+  additions can be sorted with what you play and favorite most first. Playlist import
+  review lists an ambiguous entry's choices with the original release first, and discovery
+  mixes spread their new songs among the familiar ones instead of starting with all of them.
+- The New releases page shows whom you follow and why. Up to 20 releases lead the newest
+  albums in your apps, with at most two per artist.
+- Home shows your mixes, playlists waiting for review, suggestions and recent plays.
+  Start a ready-made mix or build one from artists and songs you choose.
+- Home shows why playlist requests failed. Dismiss one failure or clear them all
+  and retry later from Playlists.
+- **Find that song again** on Home searches your plays and published mixes, including
+  older editions. Hidden Gems finds unheard songs even in large listening histories.
+- Search catalog opens the artist you chose and links songs to their albums.
+  Downloads shows running playlists first and lists every failed song and its reason.
+- Play full songs in the dashboard and seek to any point.
+- Install the dashboard as an app from your browser. It opens on Home.
+- Discover Weekly favors lesser-known artists across your tastes. Leads are
+  new to you, and familiar artists can still appear as guests.
+- Replace a pick before publishing, keep a copy of a mix or restore
+  a previous edition. New from your artists can drop played songs daily or keep
+  them for the week.
+- Hide a song for 30 days or indefinitely, or exclude listening to individual songs
+  and a playlist’s current songs from your taste without losing your history.
+- Ratings now guide suggestions and radio. One star hides a song, album or artist.
+  You can turn off ratings or learning from listening in Discovery settings.
+- Shijhon keeps plays, skips and suggested songs for a year and now-playing reports
+  for 90 days. Removing the account removes its records.
+- Reconnect agents to share taste, suggestions and playlist feedback. Reading
+  ratings and changing your suggestions each need separate permission.
+
+### Upgrading
+
+- Make a backup set before upgrading.
+- Database schema 57, upgraded at startup. Your library takes over your choices on the
+  Collection page; where the old libraries disagreed, the one your apps used decides.
+  Music your apps showed that Your library does not hold goes to a new custom library,
+  Earlier additions, so nothing is lost. It doesn't keep music from the cleanup, and
+  music the cleanup took out comes back when you use it. Apps on a removed library switch to Your library,
+  and apps on a custom library keep it. Older versions refuse the upgraded database.
+- For new releases, Shijhon now uses your listening habits and favorites to decide
+  which artists to follow. This replaces **Most played artists followed**
+  (`new_releases_most_played` in the configuration file).
+- The usage export's format changes. If it runs from its own timer, update Shijhon first
+  and the timer's image after it, and go back in the reverse order
+  ([details](docs/reference/advanced-deployment.md#the-usage-export-in-detail)).
+
 ## 0.12.1
 
 - Radio and similar artists answer again when Last.fm refuses an account's key, from

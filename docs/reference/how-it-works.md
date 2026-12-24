@@ -83,7 +83,7 @@ lists as similar, by one rule for every song, album and artist, whether it is in
 (requested by its own ID, or by the catalog's ID of an item in your library). ListenBrainz, on
 by default for everyone ([`[listenbrainz]`](../configuration.md#listenbrainz)), lists the
 songs and artists its listeners play together, and is the default choice. Last.fm lists
-its similar songs and artists for a person who chose it on the Playlists page
+its similar songs and artists for a person who chose it in **Discovery → Settings**
 ([playlists.md](../playlists.md#discovery-playlists)), asked with that person's key, and
 ListenBrainz's lists join it. A person who chose Navidrome's own gets Navidrome's answer.
 Last.fm's and ListenBrainz's lists are taken in turn: Last.fm's first song, then ListenBrainz's first, then each one's
@@ -342,14 +342,13 @@ a catalog only are asked as for your own files ([above](#each-artist-of-a-joined
 Each person can follow their artists on the dashboard's **New releases** page. It is off
 until they turn it on, and it applies to their account alone.
 
-Shijhon follows the artists the account favorited in Navidrome, the artists of the albums
-and songs it favorited, and its most played artists. Navidrome keeps a play count and
-the last play of each album, not every play. The most played artists are therefore the 25
-([`new_releases_most_played`](settings.md#catalog-and-search)) with the most
-plays among the albums the account played in the last 90 days, counting all plays of
-those albums. Shijhon reads both from Navidrome as the account, with the sign-in the
-dashboard saved, in two requests a day. "Various Artists" and similar names are not
-followed.
+Shijhon follows the artists whose affinity in the person's
+[taste profile](taste.md#the-profile) is at least 1.0, which takes about one song
+favorited by hand, a recent play, a favorited album or two favorited songs, and the
+artists they set to Always follow. If fewer qualify, the strongest 25 are followed. Stop following always wins, and a hidden artist, or
+one rated one star while rating steering is on, is not followed automatically. "Various
+Artists" and similar names are not followed. The check computes the profile first when it
+is more than 12 hours old.
 
 Once a day, and right after it is turned on, a background check takes each followed
 artist's releases as the artist's page shows them. For several catalog artists of one
@@ -359,9 +358,9 @@ old. Otherwise it asks the catalog, which is a search and one list of releases f
 artist, at the pace of the background check and after the requests of people who are
 listening. The answer is saved as the page's discography, so the page opens at once
 afterwards. One check asks about 150 artists at most
-([`new_releases_artists_per_day`](settings.md#catalog-and-search)), starting
-with those it has not looked at for the longest, so someone who follows more is covered
-over several days. When the catalog fails or asks for a rest, the check ends, what was
+([`new_releases_artists_per_day`](settings.md#catalog-and-search)): first those set to
+Always follow and those it has not looked at for a week, then the strongest, so someone
+who follows more is covered over several days. When the catalog fails or asks for a rest, the check ends, what was
 saved stays, and the check is tried again an hour later.
 
 A release is new when it came out in the last 30 days
@@ -371,18 +370,23 @@ album you have. A date without a day counts as the first of its month, and a rel
 dated by its year alone is never new. A release announced for a later day shows from
 that day on.
 
-In your apps, the new releases come first in the list of newest albums (`getAlbumList2`
-with `type=newest`, in JSON and XML), the latest release first, followed by Navidrome's
-own list. They are catalog albums like those in a search: they open, play and take
+Each check ranks the saved releases ([how](taste.md#new-releases)) and keeps each one's
+score and a one-line reason. In your apps, the strongest come first in the list of newest
+albums (`getAlbumList2` with `type=newest`, in JSON and XML): at most 20 with a score of
+1.5 or more and at most 2 per artist, best first, counted after the releases your library
+shows drop out. When fewer qualify, the best five ranked releases appear with the same
+artist limit. Navidrome's own list follows. The dashboard shows followed artists and the latest
+release for each. Agents can read the ranked list with `get_new_releases`. They are catalog albums like those in a search: they open, play and take
 favorites the same way, and nothing is written to your library until you use one. The
 list is answered from what the check saved, so an app's request asks the catalog nothing.
-Pages count the new releases first, so no album repeats or goes missing between pages.
+Pages count the releases shown first, so no album repeats or goes missing between pages.
 A release leaves the list once it is in your library, where Navidrome lists it itself, or
 once it is older than the 30 days. When another account added the album and your library
 does not show it, the release stays in your list and opens that album.
 
-The followed artists and the releases found are kept per account in Shijhon's database.
-Other accounts never see them, and turning the feature off removes them.
+The followed artists, the releases found and their ranking are kept per account in
+Shijhon's database, with the person's Always follow and Stop following choices. Other
+accounts never see them, and turning the feature off removes all but those choices.
 
 ## Accounts for sound analyzers
 
@@ -460,13 +464,12 @@ is in your library. Shijhon adds nothing for it:
   own after its scan. In the last case Shijhon takes the songs out again at once and does
   not try again by itself. Such an album shows only your songs until an administrator
   chooses **Check again** or **Don't complete**.
-- A completed album whose own files changed after songs were added to it (a song of yours
-  that the added songs were matched with is no longer in it) also waits under **Needs a
-  look**. Its added songs stay as they are, with their IDs, and its track list is not read
-  again. This holds also when the song goes while the catalog is being asked for the
-  track list: Shijhon looks at the album again before it writes anything. **Check again**
-  lists it as completed again once your files are back; **Don't complete** takes the added
-  songs out if nobody used them.
+- If original files disappear from a completed album, **Needs a look** names the missing
+  songs. **Replace missing songs** adds catalog tracks only where the same recordings still
+  occupy the same positions on that edition. Automatic replacement requires the same gaps
+  on two checks at least an hour apart and confirmation of the entire track list. Existing
+  songs keep their IDs. **Keep as is** stops replacement until you choose **Review again**
+  under **Not completed**.
 - **Don't complete** leaves an album with only its own songs. It is not matched again
   until **Complete again**, and searches and artist pages no longer show any catalog album
   of its name and artist beside it, whatever its edition (several editions of one year
@@ -579,8 +582,8 @@ your own albums.
   album yourself is not added beside it.
 - In an album you own part of, a track list the catalog could not read in full changes
   nothing. Neither does one without track numbers that lists the songs in another order
-  than the album has them. An album whose own files changed after songs were added to it
-  is not read at all: it waits under **Needs a look** (above).
+  than the album has them. When original files disappear, only the missing songs can
+  be replaced as described under **Needs a look** above.
 - When the catalog fails, nothing changes, the catalog rests as after a failed match, and
   the releases wait for a later run.
 
@@ -644,7 +647,7 @@ to sign in again with your current password. A restore can also bring Navidrome 
 epoch Shijhon recorded last, undoing a password change that no sign-in here had shown yet;
 the next sign-in then looks like one with the same password and ends no sessions.
 
-**Forget my playlist settings and history** deletes the saved sign-in and the Downloads
+**Forget my playlist settings and imported history** deletes the saved sign-in and the Downloads
 copy and disconnects Downloads, also if they were never used. **Disconnect downloads** is
 offered while Downloads hold a copy, also one Navidrome refuses, and only
 **Connect downloads** connects them again. While songs are being prepared it is refused,

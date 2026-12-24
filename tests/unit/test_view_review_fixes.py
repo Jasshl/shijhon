@@ -138,3 +138,55 @@ async def test_refused_native_artist_mapping_falls_back_to_the_virtual_page() ->
 async def test_download_refusal_names_only_the_refused_targets() -> None:
     assert "album or artist" in REFUSED_DOWNLOAD
     assert "playlist" not in REFUSED_DOWNLOAD
+
+
+@pytest.mark.anyio
+async def test_every_favorited_artist_is_added_with_navidrome_s_entry() -> None:
+    """The artists index adds the favorited artists it lacks, however many, from
+    Navidrome's entries of them, in their groups and name order, asking Navidrome nothing
+    more (its favorites of songs and albums cannot crowd them out); one listed already
+    is not added again, and one without a name is left out."""
+    import json
+
+    from shijhon.collection.query_index import SourcePage
+
+    entries = [(f"fav{n:03d}", json.dumps({"name": f"Fan {n:03d}"})) for n in range(250)]
+    visibility = Visibility(SimpleNamespace(), None, None, None, None)
+    page = SourcePage(
+        [
+            {"id": "ar1", "name": "Ash", "__index": "A"},
+            {"id": "ar2", "name": "Zed", "__index": "Z"},
+        ],
+        2,
+    )
+    favorites = [*entries, ("ar1", json.dumps({"name": "Ash"})), ("nameless", "{}")]
+    added = await visibility._favorites(page, favorites)
+    assert [r["id"] for r in added.rows] == ["ar1", *(i for i, _ in entries), "ar2"]
+    assert added.total == 252 and {r["__index"] for r in added.rows[1:-1]} == {"F"}
+    assert all(r.get("__favorite") for r in added.rows[1:-1])
+    assert added.rows[1]["coverArt"] == "ar-fav000" and added.rows[1]["albumCount"] == 0
+
+
+def test_a_large_artists_index_is_merged_in_one_pass() -> None:
+    """20,000 native rows and 5,000 favorited artists they lack: in order, quickly."""
+    import string
+    import time
+
+    from shijhon.collection.visibility import merge_artists
+
+    letters = string.ascii_uppercase
+    rows = [
+        {"id": f"n{n}", "name": f"{letters[n * 26 // 20000]} {n:05d}",
+         "__index": letters[n * 26 // 20000]}
+        for n in range(20000)
+    ]  # fmt: skip
+    extra = [{"id": f"f{n}", "name": f"{letters[n % 26]} {n:05d}x"} for n in range(5000)]
+    extra.append({"id": "digits", "name": "50 Voices"})
+    started = time.perf_counter()
+    merged = merge_artists(rows, extra, ["The"])
+    took = time.perf_counter() - started
+    assert len(merged) == 25001 and merged[-1]["id"] == "digits"
+    assert merged[-1]["__index"] == "#"
+    keys = [(r["__index"], r["name"].casefold()) for r in merged[:-1]]
+    assert keys == sorted(keys)
+    assert took < 0.5, f"the merge took {took:.2f} s"

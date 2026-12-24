@@ -40,7 +40,10 @@ from types import FrameType
 
 log = logging.getLogger(__name__)
 
-FORMAT = 1
+FORMAT = 2
+# Older formats still read: format 1 has no scrobble times or share expiry, so every
+# scrobble in it counts as recent and every share as current (``Usage.in_use``).
+READ_FORMATS = (1, FORMAT)
 POLL_SECONDS = 1.0  # how often the request file is looked at
 RETRY_SECONDS = 30.0  # a failed export is tried again after this (or in its turn, if sooner)
 REMIND_SECONDS = 3600.0  # a failure that lasts is logged again after this
@@ -67,8 +70,8 @@ COPIED: dict[str, tuple[tuple[str, ...], bool]] = {
     "playlist_tracks": (("playlist_id", "media_file_id"), True),
     "bookmark": (("item_id",), True),
     "playqueue": (("items",), True),
-    "share": (("resource_ids",), True),
-    "scrobbles": (("media_file_id",), False),
+    "share": (("resource_ids", "expires_at"), True),
+    "scrobbles": (("media_file_id", "submission_time"), False),
     "media_file": (
         ("id", "path", "missing", "album_id", "artist_id", "album_artist_id"),
         True,
@@ -125,7 +128,7 @@ def read_meta(conn: sqlite3.Connection) -> Snapshot | None:
         except sqlite3.OperationalError:
             return None
         raise ExportError("the usage export was made by another version of Shijhon") from None
-    if row is None or int(row[0]) != FORMAT:
+    if row is None or int(row[0]) not in READ_FORMATS:
         raise ExportError("the usage export was made by another version of Shijhon")
     return Snapshot(float(row[1]), str(row[2] or ""), str(row[3] or ""))
 
@@ -214,8 +217,13 @@ def _export(navidrome_db: Path, out: Path, mode: int, answers: str | None) -> Sn
                     f" (no {table} table)"
                 )
             listed = ", ".join(columns)
-            distinct = "DISTINCT " if table == "scrobbles" else ""
-            rows = source.execute(f"SELECT {distinct}{listed} FROM {table}")  # noqa: S608
+            query = f"SELECT {listed} FROM {table}"  # noqa: S608
+            if table == "scrobbles":  # each song once, at its latest play
+                query = (
+                    "SELECT media_file_id, max(submission_time) FROM scrobbles"
+                    " GROUP BY media_file_id"
+                )
+            rows = source.execute(query)
             target.execute(f"CREATE TABLE {table} ({listed})")
             marks = ", ".join("?" * len(columns))
             target.executemany(f"INSERT INTO {table} VALUES ({marks})", rows)  # noqa: S608

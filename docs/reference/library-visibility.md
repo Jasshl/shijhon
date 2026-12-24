@@ -1,54 +1,72 @@
 # Library visibility in apps and the native website
 
 The active personal library controls OpenSubsonic library browsing, synchronization
-and shuffle, and the Navidrome 0.65.0 website's native music lists. Each account has three
-built-in libraries (`collection/policy.py`), each whole albums - their indexed songs,
-placeholders included - by its rule, then the account's hand additions and removals in
-that library, which win:
+and shuffle, and the Navidrome 0.65.0 website's native music lists. Each account has one
+built-in library, Your library (`collection/policy.py`, `levels`). It holds, per song, the
+account's hand choice on the Collection page where there is one, and otherwise:
 
-- **Original imported library**: every album with one of the account's imports (shared
-  originals count for everyone until import ownership is reviewed; a song an import of
-  theirs was linked to), a song of a playlist they imported, or a song or album they
-  favorited in Navidrome.
-- **Shijhon library**: every album with a catalog song the account's activity recorded
-  (`collection_history.activity`), and - for the one account `shijhon carry-over
-  --account <name>` gave them to (`collection_carryover_owner`) - the catalog albums
-  carried over at the upgrade to schema 24 (`collection_carryover`,
-  `collection/carryover.py`).
-- **All**, the default: Original imported library and Shijhon library as the account left
-  them, then All's own hand additions and removals.
+- every song of an album the account keeps as an album: one with one of its imports
+  (shared originals count for everyone until import ownership is reviewed; a song an import
+  of theirs was linked to), an album it favorited in Navidrome, an album of its explicit
+  adds (`collection_reasons`, `add`), and an album with a song it added by hand;
+- every song it favorited, on its own.
 
-A song added by hand brings its whole album into that library (a hand removal still
-leaves a song out). Optional custom libraries contain hand choices only: a copy is a
-snapshot of its source. Browsing or editing another selection does not activate it.
+A favorited artist brings no song in. A hand removal leaves a song out whatever brought
+it in. The account's album-list setting (`collection_preferences.album_list`) decides
+which albums and artists the lists show while Your library is in use: with `whole`, the
+default, the albums kept as albums, and the artists of those albums together with the
+favorited artists (each by its own ID, also one credited only on a compilation's song or
+as a collaborator); with `any`, every album and artist with a song the library holds. An
+album's count is the songs the library holds of it, and a partly owned album's is its
+complete count as on its album page. Songs lists hold every song either
+way. Optional custom libraries contain hand choices only, each hand-added song bringing
+its album: a copy is a snapshot of its source. Browsing or editing another selection does
+not activate it.
 
-The reasons are each account's own, kept in Shijhon's database
-(`collection/reasons.py`, `collection/history.py`): a `star` or `unstar` Navidrome accepts
-through Shijhon counts at once; the account's favorites are also read as that account at
-most every five minutes while it reads library lists - with an app request's credentials
-(`getStarred2`), or with its native sign-in on the native website and the Collection page
-(`/api/song` and `/api/album`, `starred=true`, at most 20,000 of each) -, the first read
-waited for up to five seconds. A read is bounded as a whole (30 seconds, its credentials
-kept no longer), two run at a time and at most sixteen are admitted; others are read at a
-later request. An import's published songs are written with its publication.
+The reasons are each account's own, kept in Shijhon's database with their time
+(`collection_reasons`, `collection/reasons.py`, `collection/history.py`): a `star` or
+`unstar` Navidrome accepts through Shijhon counts at once; the account's favorites are also
+read as that account at most every five minutes while it reads library lists, with
+`getStarred2` of the library's `musicFolderId`: with an app request's credentials, or with
+the account's native sign-in (its user name and JWT, sent as a form so that no request
+line carries it) on the native website and the Collection page. The first read is waited for, up to five seconds. The `getStarred2` answer (XML, without DTDs or
+entities, up to 256 MiB) is read as it arrives, keeping IDs and the artists' entries, and
+counts only once it has come whole: a cut-off, refused or malformed answer, or a favorite
+without an ID, changes nothing and is tried again soon. A read is bounded as a whole (30
+seconds, its credentials kept no longer), two run at a time and at most sixteen are
+admitted; others are read at a later request. A favorite taken back takes its reason
+away. An artist starred through Shijhon counts at once, and a read with that star's own
+credentials fetches its entry in the background, so no request waits for it or for its
+retry (the artist may show one request late). Every hour, the artist favorites and entries
+of an account are removed when Navidrome's own error names the account as not found; any
+other answer, a bare 404 included, keeps them. An import's published songs are written
+with its publication.
 
-Activity is recorded only for catalog songs, after Navidrome accepted the request:
-`scrobble`, `reportPlayback` (starting or playing a song), `star`, `setRating` above 0,
-`createPlaylist`, `updatePlaylist` (`songIdToAdd`), `createBookmark`, `createShare` and
-`download` (when audio is sent); the native website's playlist additions; the songs of a
-playlist Shijhon publishes for the account (imported or generated); the catalog songs of
-a playlist whose audio the account prepares on the Downloads page; and the account's
-favorites read from Navidrome that Shijhon had not seen. Up to 500 distinct songs of an
-app's or the website's request are confirmed with the caller's own `getSong`; a larger
-request, an app request whose confirmation failed, a preparation (in its batch's
-transaction) and every favorite read anew are kept in `collection_pending` and recorded
-from Shijhon's placeholder ledger beside requests (`CollectionRequests.drain`, at once and
-then every minute). A set that fails is retried item by item; an item that fails waits a
+Adding an album in **Search catalog** or through the agent tool `add_to_library`
+records an `add` reason once Navidrome shows the account the album. It records
+the catalog release, by its ref, and the album Navidrome showed (`collection_reasons.item`,
+`album_id`). It keeps that album however the library index holds its songs, also an owned
+album that has every song of the release. Adding songs or albums on the Collection page is
+a hand choice instead (a `hand` reason, below). Activity is still recorded for catalog
+songs, after Navidrome accepted the request, but brings nothing into a library: it fills
+the Collection page's **Not in this library**, and `scrobble` and `reportPlayback`
+(starting or playing a song) its **Recently played**: catalog songs Your library does not
+hold, by the time the app gave for the play (`collection_history.played_at`, 90 days), the
+last played first. The apps' own `getAlbumList` and `getAlbumList2` with `type=recent` or `frequent` stay
+Navidrome's, by plays, whatever the library holds. Activity is `scrobble`, `reportPlayback`, `star`, `setRating` above 0, `createPlaylist`,
+`updatePlaylist` (`songIdToAdd`), `createBookmark`, `createShare` and `download` (when
+audio is sent); the native website's playlist additions; the songs of a playlist Shijhon
+publishes for the account; and the catalog songs of a playlist whose audio the account
+prepares on the Downloads page. Up to 500 distinct songs of an app's or the website's
+request are confirmed with the caller's own `getSong`; a larger request, an app request
+whose confirmation failed and a preparation (in its batch's transaction) are kept in
+`collection_pending`, with what they were (an add, a play and its time), and recorded from
+Shijhon's placeholder ledger beside requests (`CollectionRequests.drain`, at once and then
+every minute). A set that fails is retried item by item; an item that fails waits a
 minute, doubling each time up to an hour, and is due again at once when Shijhon starts or
-the same action comes again. (A website addition of up to 500 songs whose confirmation
-fails records nothing.) `stream`, transcode decisions, play queues, fetching ahead,
+the same action comes again. `stream`, transcode decisions, play queues, fetching ahead,
 browsing, searching and album pages record nothing. A hand choice on the Collection page
-is kept as a choice, never as activity.
+is kept as a choice (and its time as a `hand` reason), never as activity.
 
 The library index is prepared and refreshed in full with Shijhon's service account
 (`[navidrome] user`, `collection/reader.py` `ServiceLibrary` and `SourceRefresh.run`), so
@@ -110,17 +128,22 @@ deletes favorites and listening history.
 
 These less common rules add to [Your collection](../collection.md).
 
-A playlist counts once it is published; a **Recheck** that publishes an imported
-playlist again replaces the songs it counts in Original imported library. Songs you add
-to the playlist yourself count as an app's playlist addition only when you add them
-through Shijhon.
-
-When Shijhon first recorded who brought music in (the upgrade to schema 24), the catalog
-albums already in the library that no account's record explains - many were added before
-Shijhon recorded who caused them - went into no library. The server's operator can give
-them to one account's Shijhon library ([upgrades](../deployment.md#upgrades)); remove them
-there if you do not want them. Otherwise **Show → Everything on the server** lists them,
-to add by hand.
+The upgrade to schema 52 made Your library of the three earlier built-in libraries. Hand
+choices carried over; where those libraries disagreed, the one the account's apps used
+decided (All for an account on a custom library). What the apps showed then that Your
+library does not hold went to a custom library, **Earlier additions**, made only for
+accounts that had such music: what any of the three libraries showed, also an album that
+leaves the albums list while a song of it stays. Changes made in the removed libraries
+moved to Your library, so Undo still works; one not finished in a library the apps did not
+use stopped. Earlier additions keeps nothing from the cleanup
+(`collection/retention.py`, `EARLIER_ADDITIONS_KEEP`); music taken out comes back when
+it is used. Its **Most played and liked** sort counts what Shijhon knows of each
+album: its songs played (one each, as only a song's last play is kept), a favorite song as
+two, the album favorited as four and its artist as two, then the latest play
+(`collection/repository.py`, `LIKED_SONG`, `LIKED_ALBUM`, `LIKED_ARTIST`). Accounts on a removed library use Your library, and a custom
+library in use stays in use. Catalog albums carried over at the upgrade to schema 24 that
+the server's operator gives to an account ([upgrades](../deployment.md#upgrades)) join its
+Your library as explicit adds.
 
 The Collection page reads the library index above; each account sees in it what
 Navidrome lets that account access. **Refresh music** updates it at once, in bounded
@@ -129,8 +152,10 @@ interrupted. Personal library choices survive metadata cleanup and adding the mu
 Original and catalog origin are tracked per song, including partly filled albums;
 downloading a catalog track does not turn it into an original import.
 
-Explicitly saved catalog music, and catalog songs an active import is linked to, keep
-their library metadata from unused-release cleanup. Downloaded and kept audio (**Saved
+Catalog music someone added explicitly, favorited (the song, or its album: any account's
+current favorite in Navidrome, also one made before a fill or by an account Shijhon has
+not seen) or chose by hand in Your library or a custom library, and catalog songs an
+active import is linked to, keep their library metadata from unused-release cleanup. Downloaded and kept audio (**Saved
 audio** on the Cleanup page) has separate retention settings.
 
 ## Reads covered by the adapters
@@ -138,7 +163,7 @@ audio** on the Cleanup page) has separate retention settings.
 | Surface | Selected library behavior |
 | --- | --- |
 | OpenSubsonic `getAlbumList`, `getAlbumList2` | Filter before paging; return exact `X-Total-Count` and selected album counts/duration. A partly owned album carries its complete counts/duration, as on the album page, while all its original songs are selected: before its fill those of the matched release, while its original songs are still the ones the match found, after it Navidrome's for the whole album, whose added songs need not be selected. With `type=newest`, an account that follows artists gets its [new releases](../how-it-works.md#new-releases) first, as catalog albums: they count before the selected albums for paging and in `X-Total-Count`, and a release in the library stays among them only while the selection hides its album. |
-| `getArtists`, `getIndexes` | Hide empty library artists. |
+| `getArtists`, `getIndexes` | The artists of the selected albums; with the `whole` album list, also the account's favorited artists. |
 | `getArtist` | Every native album the caller may access, independently of the active library; retain catalog discovery supplements. Partly owned albums shown complete carry their complete counts/duration, as on the album page. |
 | `search2`, `search3` | Apply the selection to local matches, including empty-query synchronization; retain separate catalog discovery. Album entries carry complete counts/duration as the album lists do. A catalog song or album whose library copy the selection hides stays among the catalog additions, once, and opens or plays that library copy without adding anything. |
 | `getGenres`, `getSongsByGenre`, `getRandomSongs`, `getScanStatus` | Selected genres, songs, shuffle candidates and song count. |
@@ -158,8 +183,16 @@ Navidrome remains the authority for every user's current library grants. A perso
 without access to Shijhon's configured library gets ordinary upstream answers for their
 other accessible native music, without catalog or collection work.
 
-Artist indexes list selected album artists, matching Navidrome. Partial OpenSubsonic
-artist album counts use `[navidrome] artist_participations`, which must match
+Artist indexes list selected album artists, matching Navidrome, and the favorited artists
+the album-list setting adds, all of them. A favorited artist is listed for as long as
+Navidrome has its entry in the library's music folder, credited on a song there or not
+(owner's decision, 2026-12-10): the last read of the account's favorites keeps that
+entry (`collection_artist_stars`: name, sort name, roles and the time it was favorited)
+and the list shows it, also where the account reads that folder beside others. The native
+website's artist list adds such artists after Navidrome's own rows, by name; its count
+sorts list them too, counting none, and its role and `starred` filters apply to them (a
+role as Navidrome gave it to the artist). A favorite
+with no entry yet is listed from the next read. Partial OpenSubsonic artist album counts use `[navidrome] artist_participations`, which must match
 Navidrome's `Subsonic.ArtistParticipations` setting ([configuration](../configuration.md)).
 Native participant-role filters and main-credit statistics use the selected tracks.
 

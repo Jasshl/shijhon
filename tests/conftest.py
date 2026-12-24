@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -74,13 +75,65 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             item.add_marker(pytest.mark.canary)
 
 
+@pytest.fixture(scope="session")
+def fresh_navidrome(
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> Iterator[Callable[[], NavidromeInstance]]:
+    """Overlap the next empty server's initial scan with tests on this one.
+
+    At most one spare per worker. No server, database, account or library is reused.
+    Allocate paths on the pytest thread and leave custom environments to the factory.
+    """
+
+    def start(instance: NavidromeInstance) -> NavidromeInstance:
+        try:
+            instance.start()
+            instance.create_admin()
+            return instance
+        except BaseException:
+            instance.stop()
+            raise
+
+    standby: Future[NavidromeInstance] | None = None
+
+    def take() -> NavidromeInstance:
+        nonlocal standby
+        current, standby = standby, None
+        if current is None:
+            return start(NavidromeInstance(tmp_path_factory.mktemp("navidrome")))
+        return current.result()
+
+    def make() -> NavidromeInstance:
+        nonlocal standby
+        instance = take()
+        try:
+            if request.session.testscollected > 1:
+                spare = NavidromeInstance(tmp_path_factory.mktemp("navidrome"))
+                standby = pool.submit(start, spare)
+        except BaseException:
+            instance.stop()
+            raise
+        return instance
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        yield make
+        if standby is not None:
+            standby.result().stop()
+
+
 @pytest.fixture(scope="module")
-def navidrome_factory(tmp_path_factory: pytest.TempPathFactory) -> Iterator[NavidromeFactory]:
+def navidrome_factory(
+    tmp_path_factory: pytest.TempPathFactory, fresh_navidrome: Callable[[], NavidromeInstance]
+) -> Iterator[NavidromeFactory]:
     started: list[NavidromeInstance] = []
 
     def make(
         env: dict[str, str | None] | None = None, *, root: Path | None = None
     ) -> NavidromeInstance:
+        if not env and root is None:
+            instance = fresh_navidrome()
+            started.append(instance)
+            return instance
         instance = NavidromeInstance(root or tmp_path_factory.mktemp("navidrome"), env=env)
         started.append(instance)  # (stopped also when its start fails half way)
         instance.start()

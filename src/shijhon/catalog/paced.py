@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 
 from aiolimiter import AsyncLimiter
 
+from shijhon.catalog import base
 from shijhon.catalog.base import Catalog, Kinds, SearchResults
 from shijhon.catalog.base import search as search_kinds
 from shijhon.catalog.model import (
@@ -66,6 +67,15 @@ class PacedCatalog:
 
     async def artist_releases(self, artist_id: str) -> tuple[CatalogRelease, ...]:
         return await self._paced(lambda: self.inner.artist_releases(artist_id))
+
+    async def discovery_kinds(self) -> Kinds:
+        return await base.discovery_kinds(self.inner)
+
+    async def similar_artists(self, artist_id: str, limit: int) -> tuple[CatalogArtist, ...]:
+        return await self._paced(lambda: base.similar_artists(self.inner, artist_id, limit))
+
+    async def similar_songs(self, song_id: str, limit: int) -> tuple[CatalogTrack, ...]:
+        return await self._paced(lambda: base.similar_songs(self.inner, song_id, limit))
 
     async def top_songs(self, artist_id: str, limit: int = 10) -> tuple[CatalogTrack, ...]:
         return await self._paced(lambda: self.inner.top_songs(artist_id, limit))

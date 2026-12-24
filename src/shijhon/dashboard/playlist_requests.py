@@ -17,6 +17,7 @@ from shijhon.dashboard.auth import Session
 from shijhon.playlists.api import API
 from shijhon.playlists.edits import Edits, remembered
 from shijhon.playlists.model import REFERENCE_PLAYLISTS, Definition, PlaylistError, Track
+from shijhon.playlists.preview_edits import check_revision, controls, edit
 from shijhon.playlists.references import plain, visible
 from shijhon.playlists.requests import PlaylistRequest
 
@@ -191,6 +192,15 @@ def edit_songs(found: list[Track]) -> dict[str, Any]:
     }
 
 
+def confirm_short(form: dict[str, str], data: dict[str, Any]) -> None:
+    """Only approve the exact length the owner saw on a held preview."""
+    if data.get("short"):
+        found = len(data.get("selected", []))
+        if not found or form.get("confirm_count") != str(found):
+            raise PlaylistError("Check the shorter selection before publishing.")
+        data["confirm_short"] = True
+
+
 def edits_view(run_edits: Any, kept: Edits) -> dict[str, Any] | None:
     """What refreshes learned from the owner's edits of their playlist, in display words:
     the songs remembered now (``kept``, which the forget button clears) and, from the run
@@ -291,8 +301,12 @@ class Pages:
         learning = None
         if ident:
             try:
-                shown = await service.requests.status(session.user_id, ident)
-                run = await service.repo.run(shown["run"])
+                await service.connection(session.user_id)
+                await service.requests.owned(session.user_id, ident, None)
+                # The songs and the revision on the edit buttons must come
+                # from the same snapshot, also with this page open twice.
+                run = (await service.repo.runs(ident))[0]
+                shown = await service.requests.describe(session.user_id, ident, run)
                 mix = await service.repo.mix(ident, session.user_id)
                 spec = Definition.model_validate_json(mix["definition"])
                 learning = edits_view(shown["edits"], await remembered(service.repo.store, ident))
@@ -315,6 +329,7 @@ class Pages:
             curation=curation(shown) if shown else None,
             learning=learning,
             run=run,
+            preview_edits=controls(run),
             spec=spec,
             agents_on=bool(self.dashboard.agent_access()[0]),
             request_key=secrets.token_hex(16),
@@ -367,6 +382,14 @@ class Pages:
             return await self.render(session, ident=ident)
         try:
             service = self.service
+            action = request.state.form.get("action", "")
+            if action in ("remove", "replace", "undo_remove"):
+                await service.requests.owned(session.user_id, ident, None)
+                connection = await service.connection(
+                    session.user_id, guard=self.dashboard.still_signed_in(session)
+                )
+                await edit(service, connection, ident, request.state.form, mode="prompt")
+                return self.dashboard._see(f"/playlists/describe/{ident}")
             async with service.changes:
                 await service.requests.owned(session.user_id, ident, None)
                 mix = await service.repo.mix(ident, session.user_id)
@@ -374,7 +397,6 @@ class Pages:
                     # The owner's own record: no connection or agent grant is needed.
                     await service.requests.forget_edits(session.user_id, ident)
                     return self.dashboard._see(f"/playlists/describe/{ident}")
-                action = request.state.form.get("action", "")
                 run = (await service.repo.runs(ident))[0]
                 # The owner takes over a run an agent asked for, under their own authority.
                 taken = "actor" in run["data"] and action in ("publish", "retry")
@@ -383,14 +405,16 @@ class Pages:
                 if action not in ("pause", "discard"):
                     await service.requests.guard(mix, {"actor": ""} if taken else None)
                 spec = Definition.model_validate_json(mix["definition"])
-                action = request.state.form.get("action", "")
                 if action in ("publish", "discard", "retry") and (
                     request.state.form.get("run") != run["id"] or run["mix"] != ident
                 ):
                     raise PlaylistError("This run is no longer current. Reload the page.")
+                if action in ("publish", "discard"):
+                    check_revision(run, request.state.form)
                 if action == "retry":
                     await service.requests.retry(session.user_id, ident)
                 elif action == "publish" and run["state"] == "preview":
+                    confirm_short(request.state.form, run["data"])
                     await service.repo.update(run["id"], "publishing", run["data"])
                 elif action == "discard" and run["state"] == "preview":
                     await service.repo.update(run["id"], "discarded", run["data"])

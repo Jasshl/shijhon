@@ -1,10 +1,27 @@
 {% extends "base.html" %}
+{% from "_songs.html" import song_tools, artist_mix with context %}
+{% from "_artwork.html" import item_cover with context %}
 {% set title = "Search catalog" %}
+{% macro song_list(tracks, heading) %}
+{% if tracks %}
+<section class="group" aria-labelledby="songs-title">
+  <div class="group-head"><h2 id="songs-title">{{ heading }}</h2></div>
+  <ul class="song-results">
+  {% for track in tracks %}
+    <li><div><strong>{{ track.title }}</strong><span class="cell-sub">{{ track.artist }}
+      {% if track.href|default('') %} · <a href="{{ track.href }}">{{ track.album or 'Open album' }}</a>{% elif track.album %} · {{ track.album }}{% endif %}
+    </span></div>{{ song_tools(track) }}</li>
+  {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% endmacro %}
 {% block main %}
+<link rel="stylesheet" href="{{ prefix }}/static/discovery.css">
 <div class="page-head">
   <div class="page-title">
     <h1>Search catalog</h1>
-    <p class="page-summary">Find an album in the catalog and add it to your library, also when your app can't search the catalog itself.</p>
+    <p class="page-summary">Play songs, start a mix or add an album to your library.</p>
   </div>
   <p><a href="{{ prefix }}/collection">Back to your collection</a></p>
 </div>
@@ -31,7 +48,7 @@
   </div>
   <form class="rows row" method="get" action="{{ prefix }}/collection/catalog" role="search">
     <div class="field">
-      <label for="catalog-q">Album or artist</label>
+      <label for="catalog-q">Song, album or artist</label>
       <div class="inline-form">
         <input id="catalog-q" name="q" type="search" autocomplete="off" spellcheck="false" maxlength="200" value="{{ term }}" required>
         <button class="btn-primary">Search catalog</button>
@@ -51,6 +68,7 @@
     <p class="group-help">Declared license (by its uploader, not verified): {% if album.license_url %}<a href="{{ album.license_url }}" rel="license noreferrer noopener">{{ album.license }}</a>{% else %}{{ album.license }}{% endif %}{% if album.source_url %} · <a href="{{ album.source_url }}" rel="noreferrer noopener">Release page</a>{% endif %}. Credit: {{ album.credit }}</p>
 {% endif %}
     <div class="list-tools">
+      {{ artist_mix(album.artist) }}
 {% if in_library and not (result and result.added) %}
       <p class="collection-muted">This album is in the server's library. Adding it puts it into yours.</p>
 {% endif %}
@@ -59,11 +77,17 @@
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <input type="hidden" name="q" value="{{ term }}">
         <input type="hidden" name="album_id" value="{{ album.id }}">
+{% if origin.artist is defined %}
+        <input type="hidden" name="artist" value="{{ origin.artist }}">
+        <input type="hidden" name="offset" value="{{ origin.offset }}">
+{% endif %}
         <input type="hidden" name="key" value="{{ request_key }}">
         <button class="btn-primary">Add to my library</button>
       </form>
 {% endif %}
-{% if term %}
+{% if origin.artist is defined %}
+      <a href="{{ back }}">Back to the artist</a>
+{% elif term %}
       <a href="{{ back }}">Back to the results</a>
 {% endif %}
     </div>
@@ -73,20 +97,64 @@
 {% endif %}
   <div class="table-wrap">
   <table class="table">
-    <thead><tr><th scope="col" class="num">#</th><th scope="col">Song</th><th scope="col" class="num">Length</th></tr></thead>
+    <thead><tr><th scope="col" class="num">#</th><th scope="col">Song</th><th scope="col" class="num">Length</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
     <tbody>
 {% for track in album.tracks %}
       <tr>
         <td class="num">{% if album.discs > 1 %}{{ track.disc }}-{% endif %}{{ track.number }}</td>
-        <th scope="row">{{ track.title }}{% if track.artist %}<span class="cell-sub">{{ track.artist }}</span>{% endif %}</th>
+        <th scope="row">{{ track.title }}{% if track.artist and track.artist != album.artist %}<span class="cell-sub">{{ track.artist }}</span>{% endif %}</th>
         <td class="num">{{ track.length }}</td>
+        <td>{{ song_tools(track) }}</td>
       </tr>
 {% endfor %}
     </tbody>
   </table>
   </div>
 </section>
+{% elif person %}
+<section class="group" aria-labelledby="artist-title">
+  <div class="group-head">
+    <div class="home-track">{{ item_cover('artist', person.id, person.name) }}<h2 id="artist-title">{{ person.name }}</h2></div>
+    <div class="list-tools">{{ artist_mix(person.name) }}{% if term %}<a href="{{ back }}">Back to the results</a>{% endif %}</div>
+  </div>
+  {% if person.follow is not none %}
+  <form class="discovery-actions" method="post" action="{{ prefix }}/new-releases/follow" aria-label="Follow {{ person.name }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="artist" value="{{ person.id }}">
+    <input type="hidden" name="origin" value="catalog">
+    <input type="hidden" name="q" value="{{ term }}">
+    <input type="hidden" name="offset" value="{{ origin.offset }}">
+    <a href="{{ prefix }}/new-releases">New releases</a>
+    {% for mode, label in [('auto','Automatic'), ('always','Always follow'), ('never','Stop following')] %}
+    <button class="btn-small" name="follow" value="{{ mode }}" aria-pressed="{{ 'true' if person.follow == mode else 'false' }}">{{ label }}</button>
+    {% endfor %}
+  </form>
+  {% endif %}
+  {% if person.partial %}<p class="notice notice-warn" role="status">The catalog could only list some releases. Try again later.</p>
+  {% elif not person.count %}<p class="empty">The catalog lists no releases for this artist.</p>{% endif %}
+</section>
+{{ song_list(person.songs, "Top songs") }}
+{% for heading, items in person.groups.items() if items %}
+<section class="group" aria-labelledby="releases-{{ loop.index }}">
+  <div class="group-head"><h2 id="releases-{{ loop.index }}">{{ heading }}</h2></div>
+  <ul class="home-albums">
+  {% for item in items %}
+    <li><a href="{{ item.href }}">
+      {{ item_cover('album', item.album_id, item.title) }}
+      <strong>{{ item.title }}</strong><span>{{ item.release_date[:4] }}</span>
+    </a></li>
+  {% endfor %}
+  </ul>
+</section>
+{% endfor %}
+{% if previous or following %}
+<nav class="form-actions" aria-label="More releases">
+  {% if previous %}<a class="btn" href="{{ previous }}">Newer releases</a>{% endif %}
+  {% if following %}<a class="btn" href="{{ following }}">Older releases</a>{% endif %}
+</nav>
+{% endif %}
 {% elif found is not none %}
+{{ song_list(found.songs|default([]), "Songs") }}
 <section class="group" aria-labelledby="results-title">
   <div class="group-head">
     <h2 id="results-title">Albums</h2>
@@ -115,14 +183,21 @@
     <p>Try the album's title, or the artist's name alone.</p>
   </div>
 {% endif %}
-{% if found.artists %}
-  <p class="page-note">Artists: {% for artist in found.artists %}<a href="{{ artist_links[artist.artist_id] }}">{{ artist.name }}</a>{{ ", " if not loop.last }}{% endfor %}</p>
-{% endif %}
 </section>
+{% if found.artists %}
+<section class="group" aria-labelledby="artists-title">
+  <div class="group-head"><h2 id="artists-title">Artists</h2></div>
+  <ul class="song-results">
+  {% for artist in found.artists %}
+    <li><a class="home-track" href="{{ artist_links[artist.artist_id] }}">{{ item_cover('artist', artist.artist_id, artist.name) }}{{ artist.name }}</a>{{ artist_mix(artist.name) }}</li>
+  {% endfor %}
+  </ul>
+</section>
+{% endif %}
 {% else %}
 <div class="empty">
-  <p class="empty-title">Search for an album or an artist</p>
-  <p>Open an album to see its songs, then add it. Added albums join your Shijhon library, and your apps show them after their next sync.</p>
+  <p class="empty-title">Search for a song, album or artist</p>
+  <p>Open an album to see its songs, then add it. Added albums join Your library, and your apps show them after their next sync.</p>
 </div>
 {% endif %}
 {% endif %}

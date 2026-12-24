@@ -9,14 +9,25 @@ from __future__ import annotations
 import asyncio
 import socket
 import threading
-import time
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any, TypeVar
 
 import uvicorn
 
 T = TypeVar("T")
+
+
+class _Server(uvicorn.Server):
+    """Signal the waiting test as soon as uvicorn accepts connections."""
+
+    def __init__(self, config: uvicorn.Config) -> None:
+        super().__init__(config)
+        self.ready = threading.Event()
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets)
+        self.ready.set()
 
 
 class RunningServer:
@@ -42,10 +53,14 @@ class RunningServer:
             lifespan=lifespan,
             timeout_graceful_shutdown=5,
         )
-        self.server = uvicorn.Server(self.config)
-        self.thread = threading.Thread(
-            target=self.server.run, kwargs={"sockets": [self.socket]}, daemon=True
-        )
+        self.server = _Server(self.config)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        try:
+            self.server.run(sockets=[self.socket])
+        finally:
+            self.server.ready.set()  # startup failed
 
     @property
     def base_url(self) -> str:
@@ -53,11 +68,9 @@ class RunningServer:
 
     def start(self, timeout: float = 15.0) -> None:
         self.thread.start()
-        deadline = time.monotonic() + timeout
-        while not self.server.started:
-            if not self.thread.is_alive() or time.monotonic() > deadline:
-                raise RuntimeError("server did not start")
-            time.sleep(0.02)
+        if not self.server.ready.wait(timeout) or not self.server.started:
+            self.stop()
+            raise RuntimeError("server did not start")
 
     def call(self, make: Callable[[], Coroutine[Any, Any, T]], timeout: float = 60.0) -> T:
         """Run a coroutine on the served app's own event loop (it must expose ``loop``)."""
@@ -65,11 +78,19 @@ class RunningServer:
         return asyncio.run_coroutine_threadsafe(make(), loop).result(timeout)
 
     def stop(self) -> None:
-        self.server.should_exit = True
-        try:
-            self.thread.join(timeout=15)
-        finally:
-            self.socket.close()  # (the server closes it too, when it ran)
+        self.stop_all([self])
+
+    @staticmethod
+    def stop_all(servers: Iterable[RunningServer]) -> None:
+        """Let independent servers drain together, each with its usual grace period."""
+        servers = list(servers)
+        for running in servers:
+            running.server.should_exit = True
+        for running in servers:
+            try:
+                running.thread.join(timeout=15)
+            finally:
+                running.socket.close()  # uvicorn closes it too when it ran
 
 
 @contextmanager

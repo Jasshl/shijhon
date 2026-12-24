@@ -15,7 +15,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
-from shijhon.collection.contracts import BrowseView, CollectionError, Query
+from shijhon.collection.contracts import SORTS, BrowseView, CollectionError, Query
+from shijhon.collection.policy import LIBRARY
 from shijhon.collection.profiles import BUILTINS
 from shijhon.collection.service import Collection
 from shijhon.dashboard.auth import Session
@@ -57,23 +58,33 @@ async def read_form(request: Request) -> dict[str, str]:
         ) from None
 
 
-# Show: the library's music, the music you collected that is not in it, or everything on
-# the server (browsing only: no app library is everything on the server).
+# Show: the library's music, the music you collected that is not in it, the catalog music
+# you played lately that it does not hold, or everything on the server (browsing only: no
+# app library is everything on the server).
 SHOWS: dict[str, tuple[BrowseView, Pool]] = {
     "saved": ("saved", "personal"),
     "unsaved": ("unsaved", "personal"),
+    "played": ("played", "personal"),
     "server": ("all", "server"),
 }
 SHOW_LABELS = {
     "saved": "In this library",
     "unsaved": "Not in this library",
+    "played": "Recently played",
     "server": "Everything on the server",
 }
 ORIGIN_LABELS = {"all": "Any", "imported": "Imported", "catalog": "From the catalog"}
-LIBRARY_ABOUT = {
-    "all": "Everything you collected",
-    "original": "Your imports, imported playlists and favorites",
-    "shijhon": "Catalog albums added for what you play or save",
+# Recently played always lists the last played first; "liked" is offered for Earlier
+# additions, to decide what to keep.
+SORT_LABELS = {
+    "artist": "Artist A–Z",  # noqa: RUF001 -- the page's own dash
+    "title": "Title A–Z",  # noqa: RUF001
+    "liked": "Most played and liked",
+}
+LIBRARY_ABOUT = {LIBRARY: "Your imports, favorites and the albums you add"}
+ALBUM_LIST_LABELS = {
+    "whole": "Albums you keep as albums",
+    "any": "Every album with a song you keep",
 }
 
 
@@ -84,7 +95,9 @@ def near_cap(used: int, limit: int) -> bool:
 
 
 def show_of(query: Query) -> str:
-    return "server" if query.pool == "server" else "unsaved" if query.view == "unsaved" else "saved"
+    if query.pool == "server":
+        return "server"
+    return query.view if query.view in ("unsaved", "played") else "saved"
 
 
 def parse_query(values: Any) -> Query:
@@ -95,8 +108,8 @@ def parse_query(values: Any) -> Query:
     }
     view = fields.get("view", "saved")
     show = values.get("show") or (
-        "unsaved"
-        if view == "unsaved"
+        view
+        if view in ("unsaved", "played")
         else "server"
         if view in ("all", "original") or (view != "saved" and fields.get("pool") == "server")
         else "saved"
@@ -104,9 +117,8 @@ def parse_query(values: Any) -> Query:
     if show not in SHOWS:
         raise CollectionError("Choose a valid collection filter and page.")
     fields["view"], fields["pool"] = SHOWS[show]
-    if fields.get("origin", "all") not in ORIGIN_LABELS or fields.get("sort", "artist") not in (
-        "title",
-        "artist",
+    if fields.get("origin", "all") not in ORIGIN_LABELS or (
+        fields.get("sort", "artist") not in SORTS
     ):
         raise CollectionError("Choose a valid collection filter and page.")
     pool_changed = bool(values.get("previous_pool")) and fields["pool"] != values.get(
@@ -128,7 +140,7 @@ def href(
     prefix: str,
     query: Query,
     *,
-    profile_id: str = "all",
+    profile_id: str = LIBRARY,
     layout: str = "grid",
     operation: str = "",
     **changes: Any,
@@ -142,6 +154,25 @@ def href(
             {**asdict(replace(query, **changes)), "profile_id": profile_id, "layout": layout}
         )
     )
+
+
+async def song_rows(
+    service: Collection, library: str, keys: list[str]
+) -> dict[str, dict[str, Any]]:
+    """A collection key can survive a reimport with a different native ID. Read
+    the current IDs for just this page together, without touching Navidrome."""
+    if not keys:
+        return {}
+    return {
+        row["track_key"]: dict(row)
+        for row in await service.store.fetchall(
+            "SELECT track_key, song_id AS id, title, artist, album,"
+            " CAST(duration AS INTEGER) AS duration"
+            " FROM collection_tracks WHERE library_id=? AND present=1"
+            " AND track_key IN (SELECT value FROM json_each(?))",
+            [library, json.dumps(keys)],
+        )
+    }
 
 
 class Pages:
@@ -189,12 +220,22 @@ class Pages:
         listing_ready = False
         state, profiles, recent = None, [], []
         page_adjusted = False
-        profile: dict[str, Any] = {"id": "", "selection_id": "all", "name": "All", "builtin": True}
+        profile: dict[str, Any] = {
+            "id": "",
+            "selection_id": LIBRARY,
+            "name": BUILTINS[LIBRARY],
+            "builtin": True,
+        }
         active = profile
         refresher = getattr(self.dashboard.services, "collection_refresh", None)
+        album_list = "whole"
         try:
             active = await self.service.profile(session.user_id)
+            album_list = await self.service.album_list(session.user_id)
             profile = await self.service.profile(session.user_id, profile_id)
+            if query.sort == "liked" and not profile.get("earlier"):
+                # Offered for Earlier additions only (a link from it keeps its sort).
+                query = replace(query, sort="artist")
             profiles = await self.service.list_profiles(session.user_id)
             state = await self.service.index_state(session.user_id, self.library)
             if refresher is not None and refresher.running:
@@ -205,11 +246,10 @@ class Pages:
                 and refresher is not None
                 and refresher.reader.has_bearer(session.user_id)
             ):
-                # The account's favorites bring albums into Original imported library:
-                # read with its own native sign-in when due (the first read is waited
-                # for, briefly).
+                # The account's favorites keep music in Your library: read with its own
+                # native sign-in when due (the first read is waited for, briefly).
                 reader, owner = refresher.reader, session.user_id
-                await reasons.due_with(owner, lambda: reader.starred(owner))
+                await reasons.due_with(owner, reasons.native(lambda: reader.sign_in(owner)))
             if state.generation:
                 listing = await self.service.browse(
                     session.user_id, self.library, query, profile_id=profile["selection_id"]
@@ -290,9 +330,14 @@ class Pages:
         libraries = [(key, name, LIBRARY_ABOUT[key]) for key, name in BUILTINS.items()] + [
             (p["id"], p["name"], "Your own selection") for p in profiles if not p["archived"]
         ]
+        songs = {}
+        if query.scope == "song" and listing["rows"]:
+            keys = [row["item_key"] for row in listing["rows"]]
+            songs = await song_rows(self.service, self.library, keys)
         return await self.dashboard._render(
             "collection.html",
             session=session,
+            songs=songs,
             current="collection",
             title="Your collection",
             adding=adding,
@@ -327,6 +372,8 @@ class Pages:
             active=active,
             custom_profiles=profiles,
             builtins=BUILTINS,
+            album_list=album_list,
+            album_lists=ALBUM_LIST_LABELS,
             layout=layout,
             preferred_layout=preferred_layout,
             asset_revision=sha256(
@@ -338,6 +385,11 @@ class Pages:
             show=show_of(query),
             shows=SHOW_LABELS,
             origins=ORIGIN_LABELS,
+            sorts={
+                key: label
+                for key, label in SORT_LABELS.items()
+                if key != "liked" or profile.get("earlier")
+            },
             page_adjusted=page_adjusted,
             first=href(self.dashboard.path, query, offset=0, **options),
             filter_summary=" · ".join(filters),
@@ -437,27 +489,30 @@ class Pages:
                 new = await self.service.create_profile(
                     session.user_id,
                     values.get("name", ""),
-                    start=values.get("start", "original"),
+                    start=values.get("start", LIBRARY),
                     source=values.get("source", ""),
                 )
                 # An empty library opens on the music you collected, to choose from at once.
                 start: BrowseView = "unsaved" if values.get("start") == "empty" else "saved"
                 return self.see(Query(view=start, scope=query.scope, pool="personal"), new, layout)
             if action == "activate":
-                await self.service.activate_profile(session.user_id, profile or "all")
-                return self.see(query, profile or "all", layout)
+                await self.service.activate_profile(session.user_id, profile or LIBRARY)
+                return self.see(query, profile or LIBRARY, layout)
+            if action == "album_list":
+                await self.service.set_album_list(session.user_id, values.get("album_list", ""))
+                return self.see(query, profile or LIBRARY, layout)
             if action == "rename":
                 await self.service.rename_profile(
                     session.user_id, profile or "", values.get("name", "")
                 )
-                return self.see(query, profile or "all", layout)
+                return self.see(query, profile or LIBRARY, layout)
             if action in ("archive", "restore"):
                 await self.service.archive_profile(
                     session.user_id, profile or "", archived=action == "archive"
                 )
                 return self.see(
                     replace(query, offset=0),
-                    "all" if action == "archive" else profile or "all",
+                    LIBRARY if action == "archive" else profile or LIBRARY,
                     layout,
                 )
             if action == "refresh":
@@ -467,7 +522,7 @@ class Pages:
                 if refresher is not None and session.principal is not None:
                     if refresher.requested():
                         # (with Shijhon's service account: no new sign-in needed)
-                        return self.see(query, profile or "all", layout)
+                        return self.see(query, profile or LIBRARY, layout)
                     token = await refresher.reader.token_for(session.principal)
                     if token is None:
                         return self.dashboard._see(
@@ -476,14 +531,14 @@ class Pages:
                                 href(
                                     self.dashboard.path,
                                     query,
-                                    profile_id=profile or "all",
+                                    profile_id=profile or LIBRARY,
                                     layout=layout,
                                 ),
                                 safe="/",
                             )
                         )
                     await refresher.signed_in(session.principal, token)
-                    return self.see(query, profile or "all", layout)
+                    return self.see(query, profile or LIBRARY, layout)
 
                 async def refresh() -> None:
                     with suppress(Exception):
@@ -491,7 +546,7 @@ class Pages:
 
                 if not self.dashboard.host.try_spawn(refresh):
                     raise CollectionError("The index worker is unavailable. Try again shortly.")
-                return self.see(query, profile or "all", layout)
+                return self.see(query, profile or LIBRARY, layout)
             selected = None
             browse_query = query
             target = await self.service.profile(session.user_id, profile)

@@ -1,0 +1,130 @@
+{% extends "base.html" %}
+{% from "_discovery.html" import tabs, rules, level, refresh with context %}
+{% from "_discovery.html" import sources with context %}
+{% set title = "Discovery settings" if discovery == "settings" else "Discovery" %}
+{% from "_mix_cards.html" import made_for_you, mix_cards with context %}
+{% block main %}
+{{ tabs(prefix, discovery) }}
+<div class="page-head">
+  <div class="page-title">
+    <h1>{{ title }}</h1>
+    <p class="page-summary">{{ "These choices apply to your account." if discovery == 'settings' else "Your mixes refresh in place in your music apps. They add nothing to Your library." }}</p>
+  </div>
+  {% if discovery == 'mixes' and connected %}<a class="btn btn-primary" href="#new-mix" data-opens="new-mix">Create your own mix</a>{% endif %}
+</div>
+{% if notice %}<p role="status" class="notice notice-{{ notice.tone }}">{{ notice.words }}</p>{% endif %}
+{% if error %}<p role="alert" class="notice notice-error">{{ error }}</p>{% endif %}
+{% if not connected or sign_in_again %}<p class="notice notice-info"><a href="{{ prefix }}/sign-in?reauth=1&amp;next={{ prefix }}/discovery">Sign in again</a> to make mixes.</p>{% endif %}
+{% if discovery == 'mixes' %}
+{% set live = listed|selectattr('running')|list %}
+<section id="mixes" data-live{% if live %} data-running data-live-every="5000"{% endif %} aria-labelledby="mix-title">
+  <div class="group-head"><h2 id="mix-title">{{ 'Your mixes' if listed else 'Start your first mix' }}</h2></div>
+  {% if listed %}
+  {{ mix_cards(listed) }}
+  {% if more %}<p class="field-help">Showing {{ listed|length }} mixes, with reviews first.</p>{% endif %}
+  {% elif connected %}
+  <div class="discovery-hero">
+    <p>Pick a few genres and react to songs, or start with your library and let your favorites and plays guide the mix.</p>
+    <div class="form-actions"><a class="btn btn-primary" href="{{ prefix }}/discovery/tune">Pick a few genres</a><a class="btn" href="#new-mix" data-opens="new-mix">Make a mix from my library</a></div>
+  </div>
+  {% endif %}
+</section>
+{% if connected %}
+<details id="new-mix" class="more-settings new-mix"{% if new_mix_open and not rules_definition.new_from_artists %} open{% endif %}>
+  <summary><span class="more-title">New mix</span></summary>
+  {% if history_setup %}<p class="notice notice-warn">{{ history_setup }} <a href="{{ prefix }}/discovery/settings">Check your connection</a></p>{% endif %}
+  <form class="rows playlist-form" method="post" action="{{ prefix }}/playlists">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="request_key" value="{{ request_key }}"><input type="hidden" name="origin" value="discovery">
+    {{ rules(rules_definition, rules_enabled) }}
+    <div class="form-actions"><button class="btn-primary" data-direct-label="Create and publish" data-review-label="Create preview">Create and publish</button></div>
+  </form>
+</details>
+{% endif %}
+{{ made_for_you() }}
+<details class="more-settings" id="new-music"{% if new_mix_open and rules_definition.new_from_artists %} open{% endif %}>
+  <summary><span class="more-title">New from your artists options</span></summary>
+  <div class="group-head">
+    <p class="group-help">{% if prefs.new_music == "rolling" %}A rolling inbox of the last 30 days. {% if prefs.stop_learning %}Played songs stay while learning from listening is off.{% else %}Played songs leave at the next refresh.{% endif %}{% else %}A weekly selection. Played songs stay until the next refresh.{% endif %} <a href="{{ prefix }}/discovery/settings#new-music">Change in Settings</a></p>
+  </div>
+  {% set existing = listed|selectattr('new_music')|first|default(none) %}
+  {% if not follows %}
+  <p class="field-help"><a href="{{ prefix }}/new-releases">Turn on daily release checks</a> to find new music by artists you follow.</p>
+  {% elif existing %}
+  <div class="form-actions"><a class="btn" href="{{ prefix }}{{ existing.href }}">Open {{ existing.name }}</a><a class="btn btn-quiet" href="{{ prefix }}/new-releases">Manage artists</a></div>
+  {% elif connected %}
+  <form class="rows playlist-form" method="post" action="{{ prefix }}/playlists">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="request_key" value="{{ new_music_key }}"><input type="hidden" name="origin" value="discovery">
+    <input type="hidden" name="publication_mode" value="direct"><input type="hidden" name="new_from_artists" value="true"><input type="hidden" name="name" value="New from your artists">
+    <div class="mix-options">
+      {{ refresh('daily' if prefs.new_music=='rolling' else 'weekly', false, true) }}
+      <label class="mix-check"><input type="checkbox" name="review_before_publishing" value="true"> Review before publishing</label>
+    </div>
+    <div class="form-actions"><button class="btn-primary" data-direct-label="Create and publish" data-review-label="Create preview">Create and publish</button><a href="{{ prefix }}/new-releases">Manage artists</a></div>
+  </form>
+  {% endif %}
+</details>
+{% if listed %}<div class="discovery-hero discovery-row"><div class="discovery-copy"><h2>Tune your taste</h2><p>Play a few songs and tell Shijhon which ones you love.</p></div><a class="btn" href="{{ prefix }}/discovery/tune">Start tuning</a></div>{% endif %}
+{% if live %}<script src="{{ prefix }}/static/progress.js" defer></script>{% endif %}
+{% elif ready %}
+<section class="group" aria-labelledby="excluded-title">
+  <div class="group-head"><h2 id="excluded-title">Exclude from my taste</h2></div>
+  <p>Choose songs or a playlist’s current songs to leave out of taste learning wherever you play them. Your listening history stays intact.</p>
+  <a class="btn" href="{{ prefix }}/discovery/exclusions">Manage exclusions</a>
+</section>
+<form method="post" action="{{ prefix }}/discovery/settings" class="rows playlist-form discovery-settings">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="mix-fields" id="ratings">
+    <div class="mix-wide">
+      <input type="hidden" name="ratings" value="false">
+      <label class="mix-check"><input name="ratings" type="checkbox" value="true"{% if prefs.rating_steering %} checked{% endif %}> Use my ratings for suggestions</label>
+      <p class="field-help">Four or five stars mean more like this. One star hides a song, album or artist.</p>
+    </div>
+    <div class="mix-wide">
+      <input type="hidden" name="stop_learning" value="false">
+      <label class="mix-check"><input name="stop_learning" type="checkbox" value="true"{% if prefs.stop_learning %} checked{% endif %}> Stop learning from listening</label>
+      <p class="field-help">Ignore plays and skips when learning your taste. Your favorites, ratings and choices still count.</p>
+    </div>
+    <label class="mix-wide" id="new-music">New from your artists
+      <select name="new_music">
+        <option value="rolling"{% if prefs.new_music == 'rolling' %} selected{% endif %}>Rolling 30 days · Played songs leave daily</option>
+        <option value="weekly"{% if prefs.new_music == 'weekly' %} selected{% endif %}>Weekly list · Keep played songs for the week</option>
+      </select>
+    </label>
+  </div>
+  <div class="group-head"><h2>When a playlist comes up short</h2>
+    <p class="group-help">Choose the minimum share for automatic publication. Below that, your apps keep the last playlist until you decide.</p>
+  </div>
+  <div class="mix-fields">
+    {% for key, label, value in [('mix_percent','Discovery mixes',prefs.mix_percent), ('prompt_percent','Described playlists',prefs.prompt_percent), ('agent_percent','Playlists from agents',prefs.agent_percent)] %}
+    <label>{{ label }} (%)<input type="number" min="1" max="100" step="1" required name="{{ key }}" value="{{ value }}" data-share>
+      <span class="field-help">At least <span data-count>{{ (value*50+99)//100 }}</span> of 50 songs</span>
+    </label>
+    {% endfor %}
+  </div>
+  <div class="form-actions"><button class="btn-primary">Save discovery settings</button>{% if is_admin %}<a href="{{ prefix }}/notifications">Server notifications</a>{% endif %}</div>
+</form>
+<section id="genres" class="group" aria-labelledby="genre-title">
+  <div class="group-head">
+    <h2 id="genre-title">Genres <span class="tag">Experimental</span></h2>
+    <p class="group-help">Choose Boost or Less, then press again to undo. To keep a genre out of one mix, edit that mix’s rules.</p>
+  </div>
+  {% if tags %}
+  <ul class="rows discovery-list">
+    {% for name, entry in tags %}
+    <li class="row discovery-row"><strong>{{ name }}</strong>{{ level(prefix, csrf, 'genre', name, name, entry) }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <form class="discovery-search" method="post" action="{{ prefix }}/discovery/steer">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="genre">
+    <label for="other-genre" class="visually-hidden">Another genre</label>
+    <input id="other-genre" name="name" placeholder="Another genre" maxlength="100" required>
+    <button name="action" value="boost">Boost</button><button name="action" value="turn_off">Less</button>
+  </form>
+</section>
+{% if connected %}{{ sources() }}{% endif %}
+{% else %}
+<p class="notice notice-info">Discovery is starting.</p>
+{% endif %}
+<script src="{{ prefix }}/static/playlists.js" defer></script>
+{% endblock %}

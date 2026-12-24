@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% from "_discovery.html" import tabs %}
+{% from "_editions.html" import keep_copy %}
+{% from "_songs.html" import song_tools, artist_mix with context %}
+{% set title = "Mix editions" %}
+{% block main %}
+{{ tabs(prefix, 'mixes') }}
+{% set path = prefix ~ '/playlists/' ~ mix.id ~ '/editions' %}
+<div class="page-head">
+  <div class="page-title">
+    <p class="page-back"><a href="{{ prefix }}/playlists/{{ mix.id }}">← {{ definition.name }}</a></p>
+    <h1>Mix editions</h1>
+    <p class="page-summary">Keep the songs as published in a separate playlist in your music apps. The copy stays the same when the mix refreshes.</p>
+  </div>
+  <a href="{{ prefix }}/home/history?source=mixes">Find that song again</a>
+</div>
+{% if notice %}<p role="status" class="notice notice-{{ notice.tone }}">{{ notice.words }}</p>{% endif %}
+<section class="group" aria-labelledby="edition-list">
+  <div class="group-head"><h2 id="edition-list">{{ definition.name }}</h2></div>
+  <ul class="rows discovery-list">
+  {% for edition in editions %}
+    {% set active = live and live.id == edition.id %}
+    <li class="row discovery-row" id="edition-{{ edition.id }}">
+      <div class="discovery-copy">
+        <strong>{{ edition.published|day }} · {{ edition.published|hm }}</strong>
+        {% if active %}<span class="tag">Current edition</span>{% endif %}
+        {% if edition.tracks %}
+        <p><a href="{{ path }}?offset={{ offset }}&amp;show={{ edition.id }}#songs">See {{ edition.tracks|length }} {{ 'song' if edition.tracks|length == 1 else 'songs' }}</a></p>
+        {% else %}<p class="field-help">No complete song list is available.</p>{% endif %}
+      </div>
+      {{ keep_copy(edition, prefix, csrf, 'Keep a copy') }}
+    </li>
+  {% else %}
+    <li class="row">No published editions here yet.</li>
+  {% endfor %}
+  </ul>
+  {% if newer != none or older != none %}
+  <div class="form-actions">
+    {% if newer != none %}<a href="{{ path }}?offset={{ newer }}">Newer editions</a>{% endif %}
+    {% if older != none %}<a href="{{ path }}?offset={{ older }}">Older editions</a>{% endif %}
+  </div>
+  {% endif %}
+</section>
+{% if shown and shown.tracks %}
+<section class="group" id="songs" aria-labelledby="chosen-edition">
+  <div class="group-head"><h2 id="chosen-edition">{{ shown.published|day }} · {{ shown.published|hm }}</h2></div>
+  <ol class="mix-tracks discovery-tracks">
+    {% for track in shown.tracks %}
+    <li><div class="discovery-row">
+      <div class="discovery-copy">
+        <strong>{{ track.title }}</strong> · {{ track.artist }} {{ artist_mix(track.artist) }}
+        {% if track.album %}<p class="field-help">{{ track.album }}</p>{% endif %}
+      </div>
+      {{ song_tools(track) }}
+    </div></li>
+    {% endfor %}
+  </ol>
+  {% if live and live.id != shown.id %}
+  <details class="confirm playlist-forget">
+    <summary class="btn">Restore this edition…</summary>
+    <div class="confirm-body">
+      <p>Replace the songs in “{{ definition.name }}” with this edition? Your rules and refresh schedule stay the same.</p>
+      <form method="post" action="{{ path }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="run" value="{{ shown.id }}">
+        <input type="hidden" name="current" value="{{ live.id }}">
+        <button class="btn-primary" name="action" value="restore">Restore this edition</button>
+      </form>
+    </div>
+  </details>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

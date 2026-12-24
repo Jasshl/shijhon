@@ -158,19 +158,18 @@ def test_the_cleanup_takes_out_by_the_export_and_keeps_what_anyone_uses(
     assert not in_library(world, unused) and in_library(world, starred)
     for song in unused_songs:
         assert world.nd.native("GET", f"song/{song}").json()["missing"] is True
-    # Seen in the export, recorded: the playlist entry keeps its release once it is gone.
+    # Once the playlist entry is gone, it keeps nothing.
     user.ok("deletePlaylist", {"id": playlist["id"]})
     with listing_only(world, listed):
         done = sweep(world, days=0)
-    assert done.removed == [] and in_library(world, listed)
-    assert [c.kept for c in done.listed.due] == [["in a playlist once"]]  # type: ignore[union-attr]
+    assert done.removed == ["Artist x-listed - Album x-listed"] and not in_library(world, listed)
     # The command lists by the export there now, and says of when it is.
     assert exported.cleanup.usage is not None
     state = world.tmp / "state"
     main(["cleanup", "--database", str(state / "shijhon.sqlite3"),
           "--usage-export", str(exported.cleanup.usage.path)])  # fmt: skip
     out = capsys.readouterr().out
-    assert "kept (in use): 2" in out and "(who uses what: the usage export of 20" in out
+    assert "kept (in use): 1" in out and "(who uses what: the usage export of 20" in out
 
 
 def test_a_use_made_after_the_listing_is_found_in_the_export_made_after_the_removal(

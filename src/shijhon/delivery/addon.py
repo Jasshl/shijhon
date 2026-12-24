@@ -1115,6 +1115,12 @@ class Addon:
     async def catalog_track(self, track_id: str) -> Any:
         return await self._json("catalog/track/" + _segment(track_id))
 
+    async def catalog_similar(self, kind: str, ident: str, limit: int) -> Any:
+        resource = {"artist": "similarartists", "track": "similartracks"}[kind]
+        if resource not in (await self.manifest()).resources:
+            raise AddonError("unavailable", "add-on does not offer these recommendations")
+        return await self._json(f"catalog/{kind}/{_segment(ident)}/similar", {"limit": str(limit)})
+
     async def catalog_isrc(self, isrc: str) -> Any:
         return await self._json("catalog/isrc/" + _segment(isrc))
 

@@ -137,7 +137,7 @@ class Importer:
 
         async def visible() -> set[str]:
             return set(
-                await collection.visible_song_ids(self.owner, "1", song_ids, profile_id="original")
+                await collection.visible_song_ids(self.owner, "1", song_ids, profile_id="library")
             )
 
         return self.world.delivery.server.call(visible)

@@ -74,6 +74,20 @@ class DeliveryWorld:
     def client(self, **kwargs: Any) -> SubsonicClient:
         return SubsonicClient(self.server.base_url, ADMIN_USER, ADMIN_PASSWORD, **kwargs)
 
+    def wait_for_index(self) -> None:
+        """Wait for startup to publish the library snapshot and clear its staged aliases."""
+
+        async def indexed() -> None:
+            refresh = self.services.collection_refresh
+            assert refresh is not None and refresh.prepared is not None
+            library = str(refresh.reader.library_id)
+            with anyio.fail_after(60):
+                while not await refresh.prepared(library) or refresh.running:
+                    assert not refresh.problem, refresh.problem
+                    await anyio.sleep(0.01)
+
+        self.server.call(indexed, timeout=65)
+
     def addon(self, name: str, **kwargs: Any) -> FakeAddon:
         addon = FakeAddon(name, **kwargs)
         addon.start()
@@ -295,8 +309,9 @@ class DeliveryWorld:
 
     def stop(self) -> None:
         self.server.stop()
-        for addon in self.addons:
-            addon.stop()
+        RunningServer.stop_all(
+            server for addon in self.addons for server in (addon.main, addon.cdn)
+        )
 
 
 @contextmanager

@@ -122,7 +122,7 @@ The review shows each entry as pending, matched, unresolved or ambiguous, with t
 recording chosen for each match. The entry pages list all rows, 100 at a time, and **Show
 only entries not found** lists just the entries without a match, with their number,
 original input and reason. The releases that publishing can add are listed on those pages
-too. Ambiguous entries offer a choice. When there are too many choices to show, enter a
+too. Ambiguous entries offer a choice, the original release first. When there are too many choices to show, enter a
 precise native song ID or import again with a more specific path.
 
 Review the recordings and releases, then choose **Publish** (the button shows the number

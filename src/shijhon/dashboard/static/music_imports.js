@@ -251,8 +251,8 @@
     el('import-helper').textContent = canceled
       ? 'Importing has stopped. Uploaded files that were not added are deleted and their space is freed after cleanup. Stop keeps files already published, including those awaiting indexing. Use Review removal below to change their availability.'
       : complete ? (status.linked_files || status.skipped_files
-        ? 'Your imported music is in Original imported library and All, songs that were already in the library included. Show "Music the library already had" to see what was not added again, what joined the library\'s albums, and why.'
-        : 'Your imported music is in Original imported library and All.')
+        ? 'Your imported music is in Your library, songs that were already in the library included. Show "Music the library already had" to see what was not added again, what joined the library\'s albums, and why.'
+        : 'Your imported music is in Your library.')
         : checking ? 'You can leave this page while files are checked. Nothing is imported until you approve the review.'
         : importing ? 'You can leave this page. Import progress is saved. Songs appear after their library records are verified.'
           : state === 'review' && (status.low_quality_files || status.unchecked_files || status.below_minimum_files)

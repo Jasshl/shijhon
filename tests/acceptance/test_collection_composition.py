@@ -236,7 +236,7 @@ def test_partial_album_opens_complete_before_and_after_fill_without_enabling_tra
             0
         ]
         own = native.ok("getAlbumList2", {"type": "alphabeticalByName"})["albumList2"]["album"][0]
-        # All holds the whole album of the account's original songs, its placeholders
+        # Your library holds the whole album of the account's original songs, its placeholders
         # included, without any choice made for them.
         assert own["songCount"] == 17
         assert (listed["songCount"], listed["duration"]) == (17, own["duration"])
@@ -250,7 +250,7 @@ def test_partial_album_opens_complete_before_and_after_fill_without_enabling_tra
                 "SELECT count(*) n FROM collection_membership"
             )
             assert row is not None and row["n"] == 0
-            assert (await collection.profile(owner))["selection_id"] == "all"
+            assert (await collection.profile(owner))["selection_id"] == "library"
 
         world.server.call(unchanged_choices)
 
@@ -360,12 +360,12 @@ def choose_in(
 
 
 def leave_out(world: DeliveryWorld, owner: str, song: str) -> None:
-    """Activate a custom library copied from Original imported library without ``song``."""
+    """Activate a custom library copied from Your library without ``song``."""
     collection = world.services.collection
     assert collection is not None
 
     async def custom() -> None:
-        profile = await collection.create_profile(owner, "Without one song", start="original")
+        profile = await collection.create_profile(owner, "Without one song", start="library")
         await collection.activate_profile(owner, profile)
         operation = await collection.prepare(
             owner,
@@ -421,7 +421,7 @@ def test_library_lists_show_complete_counts_only_when_every_owned_song_is_select
         for fmt in ("jsonp", "json", "xml"):
             assert library_counts(case.client, fmt) == [partial, partial], fmt
         assert case.client.ok("getAlbum", {"id": album})["album"]["songCount"] == 17
-        activate(case.world, case.owner, "all")
+        activate(case.world, case.owner, "library")
         assert library_counts(case.client, "json") == [shown, shown]
         assert library_counts(case.client, "xml") == [shown, shown]
 
@@ -453,13 +453,13 @@ def test_a_plan_does_not_count_an_album_whose_new_song_is_left_out(
 def test_a_filled_album_lists_navidrome_s_counts_while_its_own_songs_are_selected(
     navidrome_factory: NavidromeFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Once filled, the album's placeholders are in Original imported library with its
-    original songs (the whole album), and so in All. Removed from All by hand, they are
-    songs Shijhon added, not selected: the library lists' JSON and XML GET count the album
-    as Navidrome does (17) while the selection holds all of its original songs, also with
-    some catalog songs added. A selection without one of them (a custom library, or
-    Shijhon library holding only catalog songs) keeps its selected counts; HEAD and JSONP
-    describe the selected lists."""
+    """Once filled, the album's placeholders are in Your library with its original songs
+    (the whole album). Removed by hand, they are songs Shijhon added, not selected: the
+    library lists' JSON and XML GET count the album as Navidrome does (17) while the
+    selection holds all of its original songs, also with some catalog songs added. A
+    selection without one of them (a custom library holding only catalog songs, or one
+    copied without an original song) keeps its selected counts; HEAD and JSONP describe the
+    selected lists."""
     with partly_owned(navidrome_factory, tmp_path / "filled") as case:
         album, other, original = case.album, case.other, case.original
         catalog = [
@@ -530,26 +530,32 @@ def test_a_filled_album_lists_navidrome_s_counts_while_its_own_songs_are_selecte
         assert five[0] == 5
         assert library_counts(case.client, "json") == [own, own]
         assert library_counts(case.client, "xml") == [own, own]
-        # Shijhon library: the three catalog songs, added there by hand (nothing of this
-        # account's activity brings the album in; a song added brings its album, so the
-        # album's other songs are removed there by hand), the original songs left out.
-        choose_in(case.world, case.owner, "shijhon", catalog[:3])
+
+        # A custom library of the three catalog songs, added there by hand (a song added
+        # brings its album, so the album's other songs are removed there by hand), the
+        # original songs left out.
+        async def empty() -> str:
+            assert collection is not None
+            return await collection.create_profile(case.owner, "Three", start="empty")
+
+        three_only = case.world.server.call(empty)
+        choose_in(case.world, case.owner, three_only, catalog[:3])
         others = ["catalog:" + ref for ref in catalog[3:]]
         others += ["native:" + song["id"] for song in original["song"]]
-        choose_in(case.world, case.owner, "shijhon", [], keys=others, action="remove")
-        activate(case.world, case.owner, "shijhon")
+        choose_in(case.world, case.owner, three_only, [], keys=others, action="remove")
+        activate(case.world, case.owner, three_only)
         three = library_counts(case.client, "jsonp")[0][album]
         assert three[0] == 3 and three[1] < own[album][1]
         for fmt in ("jsonp", "json", "xml"):
             assert library_counts(case.client, fmt) == [{album: three}] * 2, fmt
-        # A custom library copied from Original imported library (the whole album) without
-        # one of the two original songs.
+        # A custom library copied from Your library (the original songs and three catalog
+        # songs) without one of the two original songs.
         leave_out(case.world, case.owner, original["song"][0]["id"])
         one = library_counts(case.client, "jsonp")[0][album]
-        assert one[0] == 16 and one[1] < own[album][1]
+        assert one[0] == 4 and one[1] < own[album][1]
         for fmt in ("jsonp", "json", "xml"):
             assert library_counts(case.client, fmt) == [{**selected, album: one}] * 2, fmt
-        activate(case.world, case.owner, "all")
+        activate(case.world, case.owner, "library")
         assert library_counts(case.client, "json") == [own, own]
         detail = case.client.ok("getAlbum", {"id": album})["album"]
         assert detail["songCount"] == len(detail["song"]) == 17

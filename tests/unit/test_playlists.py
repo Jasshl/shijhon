@@ -25,7 +25,7 @@ from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack, Rele
 from shijhon.config import PlaylistSettings
 from shijhon.navidrome.client import NavidromeService
 from shijhon.playlists import client as owner_client
-from shijhon.playlists.ai import Curator, plain, run_process
+from shijhon.playlists.ai import Curator, interleaved, plain, run_process
 from shijhon.playlists.client import REFUSAL_HOLD, UNAVAILABLE_HOLD, OwnerClient, Refusals
 from shijhon.playlists.history import History
 from shijhon.playlists.model import (
@@ -696,6 +696,24 @@ def test_plain_selection_respects_familiarity_and_artist_limits() -> None:
         plain(pool, Definition(count=8, max_per_artist=1))
 
 
+def test_plain_selection_spreads_new_songs_among_familiar_ones() -> None:
+    """The same songs as before (the unfamiliar minimum, then by evidence), with the new
+    ones spread evenly instead of one block at the top, each kind in its order."""
+    pool = [
+        track(f"n{i}", artist=f"Invented new artist {i}", title=f"New {i}", unfamiliar=True)
+        for i in range(3)
+    ] + [track(f"k{i}", artist=f"Invented known artist {i}", title=f"Known {i}") for i in range(7)]
+    result = plain(pool, Definition(count=10, unfamiliar_percent=30, max_per_artist=1))
+    assert [s.id for s in result] == [
+        "k0", "k1", "n0", "k2", "k3", "n1", "k4", "k5", "n2", "k6",
+    ]  # fmt: skip
+    half = plain(pool[:2] + pool[3:5], Definition(count=4, unfamiliar_percent=50))
+    assert [s.id for s in half] == ["k0", "n0", "k1", "n1"]
+    # Only one kind: the order stays as chosen.
+    assert [s.id for s in interleaved(pool[:3])] == ["n0", "n1", "n2"]
+    assert [s.id for s in interleaved(pool[3:5])] == ["k0", "k1"]
+
+
 def test_blank_or_unbounded_definitions_refused() -> None:
     for changes in ({"name": " "}, {"count": 0}, {"count": 101}, {"brief": "evening"}):
         with pytest.raises(ValidationError):
@@ -1351,14 +1369,15 @@ def test_new_direct_publication_recovers_frozen_selection_after_restart(tmp_path
         )
         owner = connection()
         await service.repo.connect(owner)
-        mix = await service.repo.create(owner.user_id, Definition())
+        rules = Definition(count=1)
+        mix = await service.repo.create(owner.user_id, rules)
         ident = await service.repo.enqueue(mix, enable_after=True)
 
         async def validate(c: Connection) -> None:
             pass
 
         async def generate(c: Connection, row: dict[str, Any]) -> dict[str, Any]:
-            return {"definition": Definition().model_dump(), "selected": [track().model_dump()]}
+            return {"definition": rules.model_dump(), "selected": [track().model_dump()]}
 
         async def interrupted(c: Connection, row: dict[str, Any], run: str, data: Any) -> None:
             saved = await service.repo.run(run)
@@ -1445,7 +1464,8 @@ def test_pause_during_manual_selection_keeps_publication_but_revokes_refreshes(
         )
         owner = connection()
         await service.repo.connect(owner)
-        mix = await service.repo.create(owner.user_id, Definition())
+        rules = Definition(count=1)
+        mix = await service.repo.create(owner.user_id, rules)
         ident = await service.repo.enqueue(mix, enable_after=True)
 
         async def validate(c: Connection) -> None:
@@ -1453,7 +1473,7 @@ def test_pause_during_manual_selection_keeps_publication_but_revokes_refreshes(
 
         async def generate(c: Connection, row: dict[str, Any]) -> dict[str, Any]:
             await service.repo.pause(mix)
-            return {"selected": [track().model_dump()]}
+            return {"definition": rules.model_dump(), "selected": [track().model_dump()]}
 
         async def publish(c: Connection, row: Any, run: str, data: Any) -> None:
             assert not data["enable_after"]

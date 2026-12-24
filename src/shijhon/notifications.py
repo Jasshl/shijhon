@@ -70,8 +70,9 @@ CLEANUP = "cleanup_blocked"
 EXPORT = "usage_export"
 IMPORT = "import_review"
 PLAYLIST = "playlist_refresh"
+SHORT_MIX = "short_mix"
 SNAPSHOT = "snapshot_skipped"
-EVENTS = (SIGN_IN, CLEANUP, EXPORT, IMPORT, PLAYLIST, SNAPSHOT)
+EVENTS = (SIGN_IN, CLEANUP, EXPORT, IMPORT, PLAYLIST, SHORT_MIX, SNAPSHOT)
 # The least time between two notifications about the same thing.
 SPACING_SECONDS = 3600.0
 # One notification's whole time at its addresses (Apprise's own bound, and a little more
@@ -291,6 +292,14 @@ def playlist_notice(accounts: list[str]) -> Notice:
         "Shijhon: playlist refreshes failed",
         f"Scheduled refreshes of {len(accounts)} playlists, of {_accounts(accounts)}, failed,"
         " and their refreshes are paused. The Playlists page says why and can try them again.",
+    )
+
+
+def short_notice(accounts: list[str]) -> Notice:
+    return Notice(
+        "Shijhon: a playlist came up short",
+        f"Shijhon found too few songs for {_accounts(accounts)}."
+        " Review the selection on the dashboard. The playlist in your apps hasn't changed.",
     )
 
 
@@ -555,6 +564,17 @@ class Notices:
                 " WHERE m.enabled = 0 AND r.automatic = 1 AND r.state IN ('failed', 'uncertain')"
             ),
             playlist_notice,
+        )
+        await self._sync(
+            "short:",
+            SHORT_MIX,
+            await self.store.fetchall(
+                "SELECT m.id AS ident, m.owner AS owner, o.username"
+                " FROM playlist_runs r JOIN playlist_mixes m ON m.id=r.mix"
+                " JOIN playlist_owners o ON o.id=m.owner"
+                " WHERE r.state='preview' AND json_extract(r.data, '$.short')=1"
+            ),
+            short_notice,
         )
         await self._forget()
 

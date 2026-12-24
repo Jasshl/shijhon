@@ -1,0 +1,149 @@
+{% extends "base.html" %}
+{% from "_discovery.html" import tabs, level %}
+{% from "_songs.html" import artist_mix, song_preview with context %}
+{% set title = "Your taste" %}
+{% set labels = {'boost':'Boost', 'turn_off':'Less', 'less':'Less', 'clear':'Automatic', 'love':'Love', 'hide':'Hidden', 'not_for_me':'Not for me', 'unhide':'Unhidden', 'always_follow':'Always follow', 'stop_following':'Stop following', 'automatic':'Automatic', 'ratings_on':'Rating steering on', 'ratings_off':'Rating steering off'} %}
+{% macro undo(entry) %}
+  {% if entry.kind == 'song' and entry.item_id in previews %}{{ song_preview(previews[entry.item_id]) }}{% endif %}
+  {% if entry.agent_id %}
+    <a class="btn btn-small" href="#agent-{{ entry.agent_id }}">See agent change</a>
+  {% else %}
+    <form method="post" action="{{ prefix }}/discovery/steer">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="entry" value="{{ entry.id }}"><button class="btn-small" name="action" value="undo">Undo</button>
+    </form>
+  {% endif %}
+{% endmacro %}
+{% block main %}
+{{ tabs(prefix, 'taste') }}
+<div class="page-head">
+  <div class="page-title"><h1>Your taste</h1>
+    <p class="page-summary">Your strongest artists come first. Boost gives you more like them. Less makes them rarer. Hide keeps them out of suggestions.</p>
+  </div>
+  <div class="form-actions">
+    <a href="{{ prefix }}/discovery/tune" class="btn btn-primary">Tune your taste</a>
+    <a href="{{ prefix }}/discovery/exclusions" class="btn">Exclude from my taste</a>
+  </div>
+</div>
+{% if notice %}<p role="status" class="notice notice-{{ notice.tone }}">{{ notice.words }}</p>{% endif %}
+{% if not ready %}
+<p class="notice notice-info">Discovery is starting.</p>
+{% else %}
+{% if settings.stop_learning %}<p class="notice notice-info">Learning from listening is off. <a href="{{ prefix }}/discovery/settings">Change in Settings</a></p>{% endif %}
+<section class="group" aria-labelledby="top-artists">
+  <div class="group-head"><h2 id="top-artists">Artists you love</h2>{% if count %}<p class="group-meta">{{ count }} artists</p>{% endif %}</div>
+  {% if artists %}
+  <ol class="rows discovery-list">
+    {% for artist, strength in artists %}
+    <li class="row discovery-row">
+      <div class="discovery-copy">
+        <strong>{{ artist.name }}</strong>
+        {{ artist_mix(artist.name) }}
+        <meter min="0" max="{{ highest }}" value="{{ strength }}" aria-label="Relative strength for {{ artist.name }}"></meter>
+        {% if artist.reason %}<p class="field-help">{{ artist.reason }}</p>{% endif %}
+      </div>
+      {{ level(prefix, csrf, 'artist', artist.artist_id, artist.name, levels.get(artist.artist_id)) }}
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <div class="discovery-hero"><p>Favorite an artist or tune your taste to give Shijhon a starting point.</p></div>
+  {% endif %}
+  {% if previous is not none or following is not none %}
+  <nav class="form-actions" aria-label="More artists">{% for number, label in [(previous, 'Previous'), (following, 'Next')] %}{% if number is not none %}<a class="btn" href="{{ prefix }}/discovery/taste?offset={{ number }}">{{ label }}</a>{% endif %}{% endfor %}</nav>
+  {% endif %}
+</section>
+{% if genres %}
+<section class="group" aria-labelledby="top-genres">
+  <div class="group-head"><h2 id="top-genres">Genres you love <span class="tag">Experimental</span></h2><p class="group-meta"><a href="{{ prefix }}/discovery/settings#genres">Adjust genres</a></p></div>
+  <ol class="genre-tags">{% for genre, entry in genres %}<li>{{ genre }}{% if entry %} · {{ labels[entry.action] }}{% endif %}</li>{% endfor %}</ol>
+</section>
+{% endif %}
+<section class="group" aria-labelledby="ratings">
+  <div class="group-head"><h2 id="ratings">Ratings</h2><p class="group-meta"><a href="{{ prefix }}/discovery/settings#ratings">Change in Settings</a></p></div>
+  {% if settings.rating_steering %}
+  <p class="group-help">{{ ratings.more }} with four or five stars guide your suggestions. One star hides a song, album or artist.</p>
+  {% if ratings.earlier_one_star %}
+  <div class="rows">
+    <div class="row discovery-row">
+      <p>{{ ratings.earlier_one_star }} earlier one-star rating{{ 's' if ratings.earlier_one_star != 1 }} {{ 'in effect' if settings.earlier_ratings else 'ignored' }}.</p>
+      <form method="post" action="{{ prefix }}/discovery/steer"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="value" value="{{ 'false' if settings.earlier_ratings else 'true' }}"><button class="btn-small" name="action" value="earlier">{{ 'Undo' if settings.earlier_ratings else 'Use earlier ratings' }}</button></form>
+    </div>
+  </div>
+  {% endif %}
+  {% else %}
+  <p class="group-help">Ratings don’t affect your suggestions.</p>
+  {% endif %}
+</section>
+{% if choices or skips %}
+<section class="group" aria-labelledby="recent">
+  <div class="group-head"><h2 id="recent">Noticed lately</h2></div>
+  <ul class="rows discovery-list">
+    {% for entry in choices %}
+    <li class="row discovery-row"><div class="discovery-copy"><strong>{{ entry.name or entry.item_id }}</strong><p class="field-help">{{ labels[entry.action] }} · {{ entry.created_at|when }}</p></div>{{ undo(entry) }}</li>
+    {% endfor %}
+    {% for skip in skips %}
+    {% set track = previews.get(skip.song_id) %}
+    <li class="row discovery-row">
+      <div class="discovery-copy"><strong>{% if track %}{{ track.title }} · {{ track.artist }}{% else %}Skipped song{% endif %}</strong><p class="field-help">Skipped after {{ skip.listened|int }} seconds · {{ skip.started_at|when }}</p></div>
+      {% if track %}{{ song_preview(track) }}{% endif %}
+      <form method="post" action="{{ prefix }}/discovery/steer">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="app" value="{{ skip.app }}"><input type="hidden" name="started" value="{{ skip.started_at }}"><button class="btn-small" name="action" value="undo_skip">Undo</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% for agent, actions in agents.items() %}
+<section class="group" id="agent-{{ agent }}" aria-labelledby="agent-title-{{ loop.index }}">
+  <div class="group-head"><h2 id="agent-title-{{ loop.index }}">Changes by {{ actions[0].agent_name }}</h2></div>
+  <ul class="rows discovery-list">
+  {% for change in actions %}
+    <li class="row discovery-row">
+      <div class="discovery-copy">
+        <strong>{{ labels.get(change.action, change.action) }}{% if change.name %} · {{ change.name }}{% endif %}</strong>
+        <p class="field-help">{% if change.note %}{{ change.note }} · {% endif %}{{ change.created_at|when }}</p>
+      </div>
+      {% if change.kind == 'song' and change.item_id in previews %}{{ song_preview(previews[change.item_id]) }}{% endif %}
+      <form method="post" action="{{ prefix }}/discovery/steer">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="agent" value="{{ agent }}"><input type="hidden" name="change" value="{{ change.id }}"><button class="btn-small" name="action" value="undo_agent">Undo</button>
+      </form>
+    </li>
+  {% endfor %}
+  </ul>
+  <form class="form-actions" method="post" action="{{ prefix }}/discovery/steer">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="agent" value="{{ agent }}"><button class="btn-small" name="action" value="undo_agent">Undo everything from this agent</button>
+  </form>
+</section>
+{% endfor %}
+<section id="hidden" class="group" aria-labelledby="hidden-title">
+  <div class="group-head"><h2 id="hidden-title">Hidden</h2><p class="group-help">These songs, albums and artists stay out of suggestions and radio. Change one-star ratings in your music app.</p></div>
+  <ul class="rows discovery-list">
+    {% for item in snoozes %}
+    <li class="row discovery-row">
+      <div class="discovery-copy"><strong>{{ item.name or item.item_id }}</strong><p class="field-help">Hidden until {{ item.expires_at|when }}</p></div>
+      {% if item.item_id in previews %}{{ song_preview(previews[item.item_id]) }}{% endif %}
+      <form method="post" action="{{ prefix }}/discovery/steer">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="entry" value="{{ item.id }}">
+        <button class="btn-small" name="action" value="unsnooze">Undo</button>
+      </form>
+    </li>
+    {% endfor %}
+    {% for entry in hidden %}
+    <li class="row discovery-row">
+      <div class="discovery-copy"><strong>{{ entry.name or entry.item_id }}</strong><p class="field-help">{{ entry.kind|capitalize }} · {{ labels[entry.action] }} · {{ {'dashboard':'Shijhon', 'app':'Music app', 'agent':'Agent'}.get(entry.source, entry.source) }}</p></div>
+      {{ undo(entry) }}
+    </li>
+    {% endfor %}
+    {% for rating in earlier %}
+    {% set track = previews.get(rating.item_id) if rating.kind == 'song' else none %}
+    <li class="row discovery-row">
+      <div class="discovery-copy"><strong>{% if track %}{{ track.title }} · {{ track.artist }}{% else %}{{ rating.name or rating.item_id }}{% endif %}</strong><p class="field-help">{{ rating.kind|capitalize }} · One star in your music app{% if not settings.rating_steering or (rating.earlier and not settings.earlier_ratings) %} · Currently ignored{% endif %}</p></div>
+      {% if track %}{{ song_preview(track) }}{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% if not hidden and not earlier and not snoozes %}<p class="empty">Nothing hidden.</p>{% endif %}
+</section>
+{% endif %}
+{% endblock %}

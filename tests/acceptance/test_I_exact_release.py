@@ -154,12 +154,6 @@ def setup(
         disc_total=1 if case == "totals" else None,
         recording_date="2020",
     )
-    if case == "spelledother":  # another album of the title, the release's date tag
-        album = replace(
-            album,
-            tracks=(OwnedTrack("Earlier Song", 1), OwnedTrack("Earlier Hymn", 2)),
-            release_date=release.release_date,
-        )
     if case in COVERED:  # other songs, the release's date tag: Navidrome would group them
         album = replace(
             album,
@@ -240,9 +234,8 @@ def setup(
     if case == "larger":
         release = replace(release, title=release.title + " (Deluxe)")
     nd.scan(full=True)
-    # (Covers of the albums with their own picture gain a hash once Navidrome's artwork
-    # queue gets to them: the tests compare albums before and after.)
-    nd.wait_artwork()
+    if case in COVERED:
+        nd.wait_artwork()  # the cover is part of the match
     listed = nd.client().ok("getAlbumList2", {"type": "alphabeticalByName", "size": "500"})
     album_id = next(a["id"] for a in listed["albumList2"]["album"] if a["name"] == album.title)
     catalog = Replay().catalog()
@@ -572,6 +565,7 @@ def test_unsafe_exact_release_never_falls_back_or_changes_owned_decisions(
     nothing is written."""
     world, release, album_id, paths = setup
     original_files = hashes(paths)
+    world.nd.wait_artwork()  # compare the complete native response, including cover IDs
     before = world.nd.client().ok("getAlbum", {"id": album_id})["album"]
     fills, commits = world.services.fills, world.services.commits
     assert fills and commits
@@ -622,6 +616,7 @@ def test_a_release_no_owned_album_fits_is_added_as_its_own_album(
     it is added as an album of its own, and the owned albums stay as they are."""
     world, release, album_id, paths = setup
     original_files = hashes(paths)
+    world.nd.wait_artwork()  # compare the complete native response, including cover IDs
     before = world.nd.client().ok("getAlbum", {"id": album_id})["album"]
     fills, commits = world.services.fills, world.services.commits
     assert fills and commits
@@ -1283,6 +1278,7 @@ def test_a_retag_to_another_recordings_isrc_is_not_filled_from_its_plan(
     tags.save()
     world.nd.scan(full=True)
     original_files = hashes(paths)
+    world.nd.wait_artwork()  # compare the complete native response, including cover IDs
     before = world.nd.client().ok("getAlbum", {"id": album_id})["album"]
 
     async def use() -> None:

@@ -1,7 +1,7 @@
 """An account's listening history and the songs similar to it, for discovery mixes, from the
 sources the account chose on the Playlists page (no audio or catalog role):
 
-- history: Navidrome's own plays (``navidrome.py``; read as they are), or the listens of a
+- history: Shijhon's log of confirmed plays, Navidrome's own plays, or the listens of a
   Last.fm or ListenBrainz user, imported in bounded pages (each import adds what is new);
 - similar songs: Last.fm (with ListenBrainz beside it), ListenBrainz, or Navidrome's own,
   which also stands in for the seeds ListenBrainz gives none for.
@@ -17,7 +17,7 @@ import logging
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import anyio.lowlevel
@@ -26,7 +26,9 @@ from aiolimiter import AsyncLimiter
 from pydantic import SecretStr
 
 from shijhon.config import PlaylistSettings
+from shijhon.matching.normalize import lead_credit
 from shijhon.playlists.client import OwnerClient
+from shijhon.playlists.discovery_cache import DiscoveryCache, SoundCache
 from shijhon.playlists.listenbrainz import (
     ListenBrainz,
     ListeningUnavailable,
@@ -34,15 +36,26 @@ from shijhon.playlists.listenbrainz import (
     Similar,
 )
 from shijhon.playlists.model import Connection, PlaylistError, music_key
-from shijhon.playlists.navidrome import NavidromeOwn
+from shijhon.playlists.navidrome import NavidromeOwn, Plays
 from shijhon.playlists.repository import AI_FIELDS
 from shijhon.store import Store
+from shijhon.taste.exclusions import current as exclusions
+from shijhon.taste.tuning import (
+    BLEND_DAYS,
+    DAY,
+    HALF_LIFE_DAYS,
+    PLAYS_KEEP_DAYS,
+    SEEDS,
+    SEEDS_PER_ARTIST,
+    SIMILAR_PER_SEED,
+)
+
+if TYPE_CHECKING:
+    from shijhon.taste.steering import Steering
 
 log = logging.getLogger(__name__)
 
 ENDPOINT = "https://ws.audioscrobbler.com/2.0/"
-SEEDS = 12  # the history's songs whose similar songs a discovery mix is chosen from
-SIMILAR_PER_SEED = 30
 LISTENING_SECONDS = 30.0  # ListenBrainz's similar songs for discovery, at most
 LISTENING_GRACE = 10.0  # ... and once Last.fm's are all there
 
@@ -114,16 +127,62 @@ def text(value: Any) -> str:
     return str(value or "")[:300]
 
 
+def _seeds(
+    listens: list[dict[str, Any]],
+    key_for: Callable[[str, str], str],
+) -> tuple[list[tuple[dict[str, Any], float]], Counter[str], dict[str, dict[str, Any]]]:
+    now = time.time()
+    weights: Counter[str] = Counter()
+    examples: dict[str, dict[str, Any]] = {}
+    for listen in listens:
+        key = key_for(listen["artist"], listen["title"])
+        age = max(0, now - listen["at"]) / DAY
+        weights[key] += listen.get("plays", 1) * 2 ** (-age / HALF_LIFE_DAYS)
+        examples.setdefault(key, listen)
+    seeds: list[tuple[dict[str, Any], float]] = []
+    seen: Counter[str] = Counter()
+    for key, weight in weights.most_common():
+        artist = lead_credit(examples[key]["artist"])
+        if seen[artist] < SEEDS_PER_ARTIST:
+            seeds.append((examples[key], weight))
+            seen[artist] += 1
+        if len(seeds) >= SEEDS:
+            break
+    return seeds, weights, examples
+
+
+type Influences = dict[str, dict[str, float]]
+
+
+def _support(
+    song: dict[str, Any],
+    seed: dict[str, Any],
+    score: float,
+    influences: Influences | None,
+) -> None:
+    song["score"] += score
+    song["support"] = song.get("support", 0) + 1
+    if influences is not None:
+        # Sum different songs and sources from the same artist. Keep the listener's
+        # starting points out of recording requests and the shared music cache.
+        key = music_key(song["artist"], song["title"])
+        weights = influences.setdefault(key, {})
+        name = lead_credit(seed["artist"])
+        weights[name] = weights.get(name, 0) + score
+
+
 class History:
     def __init__(self, store: Store, settings: PlaylistSettings) -> None:
         self.store, self.settings = store, settings
         self.http = httpx.AsyncClient(timeout=20, trust_env=False)
         self.pace = AsyncLimiter(2, 1)
         self.refusals = RefusedKeys()  # the keys Last.fm refused (see ``is_refusal``)
+        self.sound_cache = SoundCache()
         # ListenBrainz's songs listened together, next to Last.fm's similar songs (set by
         # the app; None: not asked).
         self.listenbrainz: ListenBrainz | None = None
         self.client: OwnerClient | None = None  # Navidrome as the account (set by Playlists)
+        self.steering: Steering | None = None
 
     def own(self) -> NavidromeOwn:
         """Navidrome's own plays and similar songs, read as the account."""
@@ -225,21 +284,140 @@ class History:
                     "Last.fm did not return usable data. Check the profile and API key."
                 ) from None
 
+    async def _for_taste(self, connection: Connection, plays: Plays) -> Plays:
+        if plays and self.steering is not None:
+            excluded = await exclusions(self.store, connection.user_id, self.steering.library_id)
+            if excluded.songs:
+                plays[:] = await excluded.filter(plays)
+        return plays
+
+    async def local_plays(self, connection: Connection, *, since: int = 0) -> Plays:
+        """Listening evidence for local suggestions, without network requests."""
+        plays = await self._local_plays(connection, since=since)
+        return await self._for_taste(connection, plays)
+
+    async def _imported(self, owner: str) -> Plays:
+        """A long import must not hold up plays on the shared store connection."""
+        async with self.store.snapshot() as db:
+            rows = await db.execute_fetchall(
+                "SELECT at,artist,title,album FROM playlist_listens WHERE owner=? ORDER BY at DESC",
+                [owner],
+            )
+        return await anyio.to_thread.run_sync(lambda: Plays(dict(row) for row in rows))
+
+    async def _local_plays(self, connection: Connection, *, since: int = 0) -> Plays:
+        """The actual plays for reports and for reconciling all-time counts."""
+        if self._stopped(connection):
+            return Plays()
+        if connection.listens_source in ("lastfm", "listenbrainz"):
+            return await self._imported(connection.user_id)
+        owner = connection.user_id
+        now = int(time.time())
+        first = max(since, now - int(PLAYS_KEEP_DAYS * DAY))
+        native = self.own()
+        async with self.store.snapshot() as db:
+            library = str(native.client.native.library_id)
+            if connection.listens_source == "navidrome":
+                # The index has the last play, without an all-time count. Do not
+                # substitute the per-play log for a different choice of history.
+                cursor = await db.execute(
+                    "SELECT p.played_at, t.song_id, t.artist, t.title, t.album, t.duration"
+                    " FROM collection_history p JOIN collection_tracks t"
+                    " ON t.library_id=p.library_id AND t.track_key=p.track_key AND t.present=1"
+                    " WHERE p.library_id=? AND p.owner_id=? AND p.played_at BETWEEN ? AND ?"
+                    " ORDER BY p.played_at DESC",
+                    [library, owner, max(first, now - self.settings.history_days * DAY), now + 1],
+                )
+            else:
+                cursor = await db.execute(
+                    "SELECT p.played_at, p.song_id, t.artist, t.title, t.album, t.duration"
+                    " FROM taste_plays p JOIN collection_tracks t ON t.song_id=p.song_id"
+                    " AND t.library_id=? AND t.present=1"
+                    " WHERE p.owner_id=? AND p.played_at BETWEEN ? AND ? ORDER BY p.played_at DESC",
+                    [library, owner, first, now + 1],
+                )
+            rows = await cursor.fetchall()
+
+        def unpack() -> Plays:
+            return Plays(
+                {
+                    "id": row["song_id"],
+                    "at": int(row["played_at"]),
+                    "plays": 1,
+                    "artist": row["artist"],
+                    "title": row["title"],
+                    "album": row["album"],
+                    "duration": int(row["duration"]),
+                }
+                for row in rows
+                if row["artist"] and row["title"]
+            )
+
+        return await anyio.to_thread.run_sync(unpack)
+
+    async def _logged(
+        self,
+        connection: Connection,
+        authorize: Callable[[], Awaitable[None]] | None,
+    ) -> tuple[Plays, int]:
+        """One entry per confirmed play, including repeated plays of the same song.
+
+        For a new log, subtract its plays from Navidrome's all-time song counts.
+        Earlier plays of a song in the log cannot all be dated at its latest play.
+        """
+        now = int(time.time())
+        native = self.own()
+        plays = await self.local_plays(connection)
+        oldest = plays[-1]["at"] if plays else now
+        if oldest > now - BLEND_DAYS * DAY:
+            since = now - self.settings.history_days * int(DAY)
+            before = await native.plays(connection, since, authorize=authorize)
+            logged = Counter(p["id"] for p in plays)
+            for entry in before:
+                left = entry["plays"] - logged[entry["id"]]
+                if left > 0:
+                    at = min(oldest, entry["at"]) if logged[entry["id"]] else entry["at"]
+                    plays.append({**entry, "at": at, "plays": left})
+            plays.sort(key=lambda p: -p["at"])
+            plays.complete = before.complete
+            oldest = min(since, oldest)
+        return plays, oldest
+
+    def _stopped(self, connection: Connection) -> bool:
+        return self.steering is not None and self.steering.stopped(connection.user_id)
+
     async def sync(
         self,
         connection: Connection,
         *,
         authorize: Callable[[], Awaitable[None]] | None = None,
+        observed_only: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
         """The account's listening history from its chosen source, the newest first, and
         when it begins. Last.fm's and ListenBrainz's listens are imported (each import
-        adds what is new); Navidrome's plays are read as they are, never saved."""
+        adds what is new); Navidrome's plays are read as they are, never saved.
+        For a Shijhon history report, ``observed_only`` omits all estimated earlier
+        plays and limits the log to the configured history window."""
         if authorize:
             await authorize()
+        if self._stopped(connection):
+            return [], int(time.time())
         connection.require_history()
-        if connection.listens_source == "navidrome":
-            first = int(time.time()) - self.settings.history_days * 86400
-            listens = await self.own().plays(connection, first, authorize=authorize)
+        if connection.listens_source in ("navidrome", "shijhon"):
+            if connection.listens_source == "shijhon" and observed_only:
+                first = int(time.time() - min(PLAYS_KEEP_DAYS, self.settings.history_days) * DAY)
+                listens = await self._local_plays(connection, since=first)
+            elif connection.listens_source == "shijhon":
+                listens, first = await self._logged(connection, authorize)
+            else:
+                first = int(time.time()) - self.settings.history_days * 86400
+                listens = await self.own().plays(connection, first, authorize=authorize)
+            if authorize:
+                await authorize()
+            if self._stopped(connection):
+                return [], int(time.time())
+            if not observed_only:
+                listens = await self._for_taste(connection, listens)
             return listens, first
         row = await self.store.fetchone(
             "SELECT * FROM playlist_owners WHERE id=?", [connection.user_id]
@@ -262,6 +440,8 @@ class History:
             await authorize()
         # Only a complete import advances the cursor. An overlap catches delayed scrobbles.
         async with self.store.transaction() as db:
+            if self._stopped(connection):
+                return [], int(time.time())
             cursor = await db.execute(
                 "SELECT connection,generation FROM playlist_owners WHERE id=?", [connection.user_id]
             )
@@ -281,11 +461,12 @@ class History:
             )
         if authorize:
             await authorize()
-        rows = await self.store.fetchall(
-            "SELECT at,artist,title,album FROM playlist_listens WHERE owner=? ORDER BY at DESC",
-            [connection.user_id],
-        )
-        return [dict(r) for r in rows], first
+        imported = await self._imported(connection.user_id)
+        if self._stopped(connection):
+            return [], int(time.time())
+        if not observed_only:
+            imported = await self._for_taste(connection, imported)
+        return imported, first
 
     async def _listenbrainz_listens(
         self, connection: Connection, start: int, until: int
@@ -416,7 +597,13 @@ class History:
         return key
 
     async def candidates(
-        self, connection: Connection, listens: list[dict[str, Any]]
+        self,
+        connection: Connection,
+        listens: list[dict[str, Any]],
+        *,
+        cache: DiscoveryCache | None = None,
+        key_for: Callable[[str, str], str] = music_key,
+        influences: Influences | None = None,
     ) -> list[dict[str, Any]]:
         """The songs similar to the history's most played recent songs, then its familiar
         songs. From the account's source of similar songs: Last.fm (with ListenBrainz, asked
@@ -427,15 +614,7 @@ class History:
         get Navidrome's own instead."""
         if not listens:
             raise PlaylistError("The imported listening history is empty.")
-        now = time.time()
-        weights: Counter[str] = Counter()
-        examples: dict[str, dict[str, Any]] = {}
-        for listen in listens:
-            key = music_key(listen["artist"], listen["title"])
-            age = max(0, now - listen["at"]) / (30 * 86400)
-            weights[key] += listen.get("plays", 1) / (1 + age)
-            examples.setdefault(key, listen)
-        seeds = [(examples[key], weight) for key, weight in weights.most_common(SEEDS)]
+        seeds, weights, examples = await anyio.to_thread.run_sync(_seeds, listens, key_for)
         pool: dict[str, dict[str, Any]] = {}
         listened: dict[int, Similar] = {}
         heard = anyio.Event()
@@ -453,7 +632,10 @@ class History:
                 if self.listenbrainz is not None and self.listenbrainz.on:
                     with anyio.move_on_after(LISTENING_SECONDS):
                         songs = [(seed["artist"], seed["title"]) for seed, _ in seeds]
-                        await self.listenbrainz.similar_to_many(songs, listened)
+                        if cache is None:
+                            await self.listenbrainz.similar_to_many(songs, listened)
+                        else:
+                            await cache.together(self.listenbrainz, songs, listened)
             except ListeningUnavailable:
                 pass
             except Exception as exc:  # optional: never the run's failure
@@ -461,27 +643,28 @@ class History:
             finally:
                 heard.set()
 
+        local = cache is not None and cache.local
         failure: PlaylistError | None = None
         if source != "navidrome":
             async with anyio.create_task_group() as group:
                 group.start_soon(ask_listenbrainz)
                 try:
-                    if lastfm is not None:
+                    if lastfm is not None and not local:
                         for seed, weight in seeds:
-                            await self._similar(connection, seed, weight, pool)
+                            await self._similar(connection, seed, weight, pool, influences)
                         with anyio.move_on_after(LISTENING_GRACE):
                             await heard.wait()
                 except PlaylistError as exc:
                     if lastfm is None or not self.refusals.refused(lastfm):
                         failure = exc
                     source = "listenbrainz"  # (refused meanwhile: as without a key)
-                if failure is None and source == "listenbrainz":
+                if failure is None and (local or source == "listenbrainz"):
                     await heard.wait()
                 group.cancel_scope.cancel()
         if failure is not None:
             raise failure
         for at, similar in sorted(listened.items()):
-            weight = seeds[at][1]
+            seed, weight = seeds[at]
             for artist, title, score in similar[:SIMILAR_PER_SEED]:
                 entry = pool.setdefault(
                     music_key(artist, title),
@@ -495,15 +678,19 @@ class History:
                         "lastfm": False,  # (Last.fm may not know it)
                     },
                 )
-                entry["score"] += min(1.0, max(0.0, score)) * weight
-        if source != "lastfm":
+                _support(entry, seed, min(1.0, max(0.0, score)) * weight, influences)
+        if source != "lastfm" and not local:
             # Navidrome's own similar songs: of every seed when chosen, else of the seeds
             # ListenBrainz gave none for.
             await self._navidrome_similar(
                 connection,
                 [(seed, weight) for at, (seed, weight) in enumerate(seeds) if at not in listened],
                 pool,
+                influences,
             )
+        if cache is not None:
+            # A mix ranks its re-listens separately and may have favorite-only seeds.
+            return sorted(pool.values(), key=lambda x: -x["score"])
         # Familiar older songs can supply the requested familiar share too.
         for key, weight in weights.most_common(100):
             seed = examples[key]
@@ -526,6 +713,7 @@ class History:
         connection: Connection,
         seeds: list[tuple[dict[str, Any], float]],
         pool: dict[str, dict[str, Any]],
+        influences: Influences | None,
     ) -> None:
         """Navidrome's own similar songs of these seeds, into the pool (a seed the library
         lacks has none). Optional: Navidrome failing leaves the pool as it is."""
@@ -555,7 +743,7 @@ class History:
                         "lastfm": False,
                     },
                 )
-                entry["score"] += (1 - rank / max(1, len(songs))) * weight
+                _support(entry, seed, (1 - rank / max(1, len(songs))) * weight, influences)
 
     async def _similar(
         self,
@@ -563,6 +751,7 @@ class History:
         seed: dict[str, Any],
         weight: float,
         pool: dict[str, dict[str, Any]],
+        influences: Influences | None,
     ) -> None:
         """Last.fm's similar songs of one seed, into the pool."""
         data = await self.ask(
@@ -596,7 +785,7 @@ class History:
                     "reason": "Similar to tracks in your listening history",
                 },
             )
-            entry["score"] += score
+            _support(entry, seed, score, influences)
         await anyio.lowlevel.checkpoint()
 
     async def info(self, connection: Connection, song: dict[str, Any]) -> dict[str, Any]:

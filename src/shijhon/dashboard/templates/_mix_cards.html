@@ -1,0 +1,89 @@
+{% from "_artwork.html" import mix_cover with context %}
+{% from "_discovery.html" import shortfall %}
+{% macro mix_cards(items) %}
+<ul class="discovery-grid">
+  {% for item in items %}
+  <li>
+    <a class="discovery-card{% if item.attention %} needs-attention{% endif %}" href="{{ prefix }}{{ item.href }}">
+      {% if item.mix|default(true) %}{{ mix_cover(item.id, item.name, preview=item.preview|default(false)) }}{% endif %}
+      <div class="discovery-copy">
+        <strong>{{ item.name }}</strong>
+        {% if item.short %}
+          {{ shortfall(item.found, item.count, item.minimum, item.previous) }}
+        {% elif not item.mix|default(true) %}
+          <p>{{ item.made }}</p>
+        {% else %}
+          <p>{% if item.new_music %}{{ 'Last 30 days' if prefs.new_music == 'rolling' else 'Weekly picks' }}{% elif item.found is not none %}{{ item.found }} of {{ item.count }} songs{% else %}{{ item.count }} songs{% endif %}
+            · {{ item.refreshes or 'By hand' }}</p>
+          {% if item.error %}<p>{{ item.error }}</p>{% elif item.refreshes and item.due %}<p>Next refresh {{ item.due|when }}</p>{% endif %}
+        {% endif %}
+        {% if item.state %}<span class="tag{% if item.attention %} tag-restart{% endif %}">{{ item.state }}</span>{% endif %}
+      </div>
+    </a>
+  </li>
+  {% endfor %}
+</ul>
+{% endmacro %}
+
+{% set blurbs = {
+  'discover_weekly': 'Meet new lead artists, sometimes with a guest you know.',
+  'daily_mix': 'Familiar artists with a few new finds.',
+  'on_repeat': 'Songs you keep coming back to.',
+  'rediscover': 'Old favorites you haven’t played in a while.',
+  'hidden_gems': 'Unheard songs from artists and albums you know.',
+  'new_from_artists': 'One song from each new release.'
+} %}
+{% macro made_for_you() %}
+{% if starters and connected %}
+<section aria-labelledby="personal-title" class="group">
+  <div class="group-head">
+    <h2 id="personal-title">Made for you</h2>
+    <p class="group-help">Start a mix to put it in your apps. You can pause it or change the rules anytime.</p>
+  </div>
+  <ul class="starter-grid">
+  {% for item in starters %}
+    <li class="starter {{ item.key }}">
+      <div class="starter-illustration" aria-hidden="true">
+        <svg viewBox="0 0 160 60" fill="none" stroke="currentColor" stroke-width="2.5" focusable="false">
+        {% if item.key == 'discover_weekly' %}
+          {% for n in range(13) %}<ellipse cx="80" cy="30" rx="64" ry="17" transform="rotate({{ 15*n }} 80 30)"/>{% endfor %}
+        {% elif item.key == 'daily_mix' %}
+          {% for n in range(9) %}<path d="M-5 {{ n*6+30 }} Q35 {{ n*2-50 }} 80 {{ n*5+10 }} T165 {{ n*6-12 }}"/>{% endfor %}
+        {% elif item.key == 'on_repeat' %}
+          {% for n in range(10) %}<circle cx="{{ n*10+35 }}" cy="30" r="29"/>{% endfor %}
+        {% elif item.key == 'rediscover' %}
+          {% for n in range(11) %}<circle cx="80" cy="59" r="{{ n*7+6 }}"/>{% endfor %}
+        {% elif item.key == 'hidden_gems' %}
+          {% for n in range(10) %}<path d="M80 -12l55 42-55 42-55-42z" transform="translate({{ n*9-40 }} 0)"/>{% endfor %}
+        {% else %}
+          {% for h in [9,20,13,35,45,19,32,14,25,48,38,53,22,17,30,39,12,22,14] %}<path stroke-width="4" d="M{{ loop.index*8 }} {{ (60-h)/2 }}v{{ h }}"/>{% endfor %}
+        {% endif %}
+        </svg>
+      </div>
+      <div class="starter-body">
+        <h3>{{ item.name }}</h3>
+        <p>{{ blurbs[item.key] }}</p>
+        {% if item.href %}
+          <a class="btn btn-small" href="{{ prefix }}{{ item.href }}">Open mix</a>
+        {% elif item.needs_learning %}
+          <a class="btn btn-small" href="{{ prefix }}/discovery/settings#ratings">Requires learning from listening</a>
+        {% elif item.key == 'new_from_artists' and not follows %}
+          <a class="btn btn-small" href="{{ prefix }}/new-releases">Choose artists</a>
+        {% else %}
+          <form method="post" action="{{ prefix }}/playlists">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="request_key" value="{{ item.request_key }}">
+            <input type="hidden" name="origin" value="discovery">
+            <input type="hidden" name="start" value="{{ item.key }}">
+            <input type="hidden" name="refresh" value="{{ 'daily' if item.daily else 'weekly' }}">
+            <button type="submit" class="btn-small" aria-label="Start {{ item.name }} and refresh {{ 'daily' if item.daily else 'weekly' }}">Start {{ 'daily' if item.daily else 'weekly' }} mix</button>
+          </form>
+          {% if item.key == 'new_from_artists' %}<a class="field-help" href="{{ prefix }}/discovery#new-music">Preview or change schedule</a>{% endif %}
+        {% endif %}
+      </div>
+    </li>
+  {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% endmacro %}

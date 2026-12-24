@@ -20,6 +20,7 @@ from shijhon.playlists.prompt import Unresolved, generate, summary
 from shijhon.playlists.requests import PlaylistRequest, RequestError, TrackAddition
 from shijhon.playlists.resolve import Explanation, Resolver, choose, originals
 from shijhon.playlists.service import Playlists
+from shijhon.taste.steering import Settings
 from shijhon.views.ids import song_id
 from tests.unit.test_playlist_requests import connected, service_at
 
@@ -216,6 +217,9 @@ CATALOG_SONG = Track(
 def install(service: Playlists, missing: str = "not_found") -> dict[str, Any]:
     """Library songs ``SONGS``; any other title is left out for ``missing``; a native
     playlist the run publishes."""
+    # These fixtures exercise partial publication and later additions. The owner
+    # accepts any nonempty selection here. The default hold is tested separately.
+    service.preferences = AsyncMock(return_value=Settings(agent_percent=1))
     native: dict[str, Any] = {}
     by_id = {s.id: s for s in SONGS.values()}
 
@@ -267,6 +271,18 @@ async def published(service: Playlists, spec: PlaylistRequest) -> str:
     ident, _ = await service.requests.create("owner", "explicit-key", spec)
     await service.process((await service.repo.runs(ident))[0]["id"])
     return ident
+
+
+@pytest.mark.anyio
+async def test_partial_selection_waits_for_review_by_default(tmp_path: Path) -> None:
+    async with service_at(tmp_path / "db", ai=False) as service:
+        native = install(service)
+        del service.preferences
+        ident = await published(service, request("Night Bloom", "Unheard Song"))
+        run = (await service.repo.runs(ident))[0]
+        assert run["state"] == "preview"
+        assert run["data"]["short"] and run["data"]["done_percent"] == 90
+        assert not native
 
 
 def test_the_resolved_tracks_publish_in_order_and_each_left_out_one_says_why(

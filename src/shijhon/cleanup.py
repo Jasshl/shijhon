@@ -2,18 +2,19 @@
 
 **What:** whole releases only - a catalog album added to the library (a commit), or the
 songs added to a partly owned album (a fill) - never single tracks. **When:** once nobody
-has used it since it was added, ``unused_days`` (30) after it was added; checked daily.
-**Anything used even once is kept** - also when the use ended: Navidrome's database
-shows only the playlists, queues, bookmarks and shares there are now, so every check - the
-daily one in any mode, a dry run - records the uses it sees of every release (``seen_uses``),
-and a use recorded keeps its release from then on. What begins and ends between two checks
-is not seen. By any user: a favorite, rating or play of one of
-its songs (also one taken back), a playlist entry, a play queue, a bookmark, a share (of
-a song, the album, its artist or a playlist holding it), delivered audio or an offline
-download, a stream Shijhon served; for a catalog album also a favorite, rating or play
-of the album, for a fill a favorite or rating of the album given after the fill (the
-album's plays are its owned songs' too). The action that added it (a commit) is not
-itself a use: what counts is what is recorded afterwards. Every user's records come from
+keeps or uses it, ``unused_days`` (30) after it was added; checked daily. **Always
+kept** (``collection/retention.py``): an explicit add to someone's library, a current
+favorite of one of its songs or of its album, a hand choice in a library, an imported
+song. **Kept while it lasts**, by any user: a playlist holding one of its songs, a play
+queue, a bookmark, a share (of a song, the album, its artist or a playlist holding it), a
+rating of 2 or more, delivered audio in place, and a play - or a stream or download
+Shijhon served - within the last ``unused_days``; for a catalog album also the album's
+own favorite, rating of 2 or more or play, for a fill a favorite or rating of the album
+given after the fill. A one-star rating, a favorite taken back and a play longer ago keep
+nothing. The action that added it (a commit) is not itself a use. The uses a check sees
+are still recorded (``seen_uses``, for the album pages), but they no longer keep a release
+once they end; one fill taken out on request (``Cleanup.take_out_now``) is kept by any use
+ever seen. Every user's records come from
 Navidrome's own database: by the usage export a process beside Shijhon makes of it
 (``[navidrome] usage_export_path``), or read from it directly (``database_path``); without
 either, no cleanup (``navidrome/usage.py``). The cleanup acts only on what was read
@@ -50,7 +51,7 @@ import anyio
 import anyio.to_thread
 
 from shijhon.catalog.model import CatalogRef, release_from_data
-from shijhon.collection.retention import KEPT_RELEASE
+from shijhon.collection.retention import CLEANUP_KEPT_RELEASE, KEPT_RELEASE
 from shijhon.navidrome.export import Snapshot
 from shijhon.navidrome.usage import (
     NO_EXPORT,
@@ -83,6 +84,7 @@ from shijhon.placeholders.engine import (
     Statements,
     UsageCheck,
     used_here,
+    used_lately,
 )
 from shijhon.proxy.app import Reply, RequestContext
 from shijhon.proxy.auth import CheckFailed
@@ -133,6 +135,10 @@ class Listing:
     waiting: int = 0  # releases not due yet (added within ``unused_days``)
     next_due: float | None = None  # when the first of those becomes due
     unused_days: float = 30.0  # the settings it was made with
+    # By the cleanup's rule only what lasts keeps a release (a play: within
+    # ``unused_days``); one release taken out on request (``take_out_now``) is kept by any
+    # use, even one taken back.
+    lasting: bool = True
     # Why nothing may be taken out by this listing: the database read is not this library's
     # Navidrome. Its "unused" releases are then not known to be unused.
     refused: str = ""
@@ -164,12 +170,14 @@ def listing(
     catalog_albums: bool = True,
     fills: bool = True,
     only: str | None = None,
+    lasting: bool = True,
 ) -> Listing:
     """What the cleanup would take out now, and what it keeps and why (read only). The
     uses it sees are those of every release with placeholders (``seen``) - also of the
     kinds the settings leave alone, and of those not due. ``only``: of this release alone
-    (one release asked about, as ``Cleanup.take_out_now`` does)."""
-    found = Listing(now, [], unused_days=unused_days)
+    (one release asked about, as ``Cleanup.take_out_now`` does). ``lasting``: only the
+    uses there are now keep a release (``Listing.lasting``); else any use ever seen."""
+    found = Listing(now, [], unused_days=unused_days, lasting=lasting)
     if why := not_navidrome(navidrome):
         found.refused = f"what is read as Navidrome's records is not its database ({why})"
         return found
@@ -200,9 +208,9 @@ def listing(
             [str(r["song_id"]) for r in rows],
             paths=recorded_paths(rows),
         )
-        # Every release's uses, due or not: one seen now is recorded and keeps it, also
-        # once it is removed again.
-        there = used_in_navidrome(usage, candidate)
+        # Every release's uses, due or not: the listing records the use it sees now (a
+        # use that ended keeps nothing at the next listing).
+        there = used_in_navidrome(usage, candidate, since if lasting else None, now)
         if there:
             found.seen[candidate.ref] = there
         if not (fills if fill else catalog_albums):
@@ -213,9 +221,14 @@ def listing(
             due = known + unused_days * DAY
             found.next_due = due if found.next_due is None else min(found.next_due, due)
             continue
-        candidate.kept = used_here(rows) + there + past(recorded.get(candidate.ref, ()), there)
+        candidate.kept = (
+            used_lately(rows, since) + there
+            if lasting
+            else used_here(rows) + there + past(recorded.get(candidate.ref, ()), there)
+        )
+        rules = CLEANUP_KEPT_RELEASE if only is None else KEPT_RELEASE
         candidate.kept.extend(
-            why for sql, why in KEPT_RELEASE if shijhon.execute(sql, [candidate.ref]).fetchone()
+            why for sql, why in rules if shijhon.execute(sql, [candidate.ref]).fetchone()
         )
         found.due.append(candidate)
     found.refused = foreign(navidrome, found.unused)
@@ -282,15 +295,23 @@ def stale(candidate: Candidate, gone: bool, why: list[str]) -> str:
     )
 
 
-def used_in_navidrome(navidrome: sqlite3.Connection | Usage, candidate: Candidate) -> list[str]:
+def used_in_navidrome(
+    navidrome: sqlite3.Connection | Usage,
+    candidate: Candidate,
+    played_since: float | None = None,
+    now: float | None = None,
+) -> list[str]:
     """Uses in Navidrome's records: a catalog album's own too, a fill's album's
-    favorite or rating given after the fill."""
+    favorite or rating given after the fill. ``played_since``: only those that last at
+    ``now`` (a play since then, a current favorite of the album whenever it was given)."""
     usage = navidrome if isinstance(navidrome, Usage) else Usage(navidrome)
     return usage.in_use(
         candidate.songs,
         candidate.album_id,
         album_since=candidate.created_at if candidate.fill else 0.0,
         album_plays=not candidate.fill,
+        played_since=played_since,
+        now=now,
     )
 
 
@@ -449,6 +470,7 @@ class Cleanup:
         catalog_albums: bool | None = None,
         fills: bool | None = None,
         only: str | None = None,
+        lasting: bool = True,
     ) -> Listing:
         """What a check would take out now: with its settings, or the ones given. From the
         usage export only one that covers ``mark`` (made after the check asked)."""
@@ -475,6 +497,7 @@ class Cleanup:
                 catalog_albums=(self.catalog_albums if catalog_albums is None else catalog_albums),
                 fills=(self.fills if fills is None else fills) and self.filler is not None,
                 only=only,
+                lasting=lasting,
             )
             found.snapshot, found.mark, found.exported = snapshot, mark, self.usage.export
             return found
@@ -732,7 +755,12 @@ class Cleanup:
             async with self._listing_lock:
                 found = await anyio.to_thread.run_sync(
                     lambda: self._listing(
-                        mark, unused_days=0, catalog_albums=True, fills=True, only=ref
+                        mark,
+                        unused_days=0,
+                        catalog_albums=True,
+                        fills=True,
+                        only=ref,
+                        lasting=False,
                     ),
                     abandon_on_cancel=True,
                 )
@@ -875,11 +903,13 @@ class Cleanup:
         def late() -> None:
             done.export_late = True
 
-        check = self._check(candidate, listed, refused, late)
+        check = self._check(candidate, listed, refused, late, automatic=True)
         try:
             # (never beside a listing: what one saw is recorded before this looks)
             async with self._listing_lock:
-                removal = await self.engine.remove_release(candidate.ref, check=check, also=also)
+                removal = await self.engine.remove_release(
+                    candidate.ref, check=check, also=also, lately=self._since(listed)
+                )
         except Exception as exc:  # the others still get their turn
             done.failed += 1
             done.outcomes[candidate.ref] = "failed"
@@ -910,6 +940,8 @@ class Cleanup:
         listed: Listing,
         refused: list[str],
         late: Callable[[], None] | None = None,
+        *,
+        automatic: bool = False,
     ) -> UsageCheck:
         """A removal's own look at who uses the release (``PlaceholderEngine.remove_release``):
         what it finds keeps the release; why what it read cannot say goes to ``refused``.
@@ -919,12 +951,16 @@ class Cleanup:
 
         async def check(rows: list[Any], gone: bool) -> list[str]:
             """Checked again under the release's locks, and once its files are gone."""
-            for sql, kept in KEPT_RELEASE:
+            for sql, kept in CLEANUP_KEPT_RELEASE if automatic else KEPT_RELEASE:
                 if await self.engine.store.fetchone(sql, [candidate.ref]):
                     return [kept]
             candidate.songs = [str(r["song_id"]) for r in rows]
             candidate.paths = recorded_paths(rows)
-            if why := used_here(rows) or past(await self.engine.seen_uses(candidate.ref), ()):
+            since = self._since(listed)
+            if since is not None:
+                if why := used_lately(rows, since):
+                    return why
+            elif why := used_here(rows) or past(await self.engine.seen_uses(candidate.ref), ()):
                 return why
             # What the listing was read from shows the release before it is touched; once
             # its files are gone, only what is read after that (the export: one made
@@ -933,7 +969,7 @@ class Cleanup:
                 mark = await self._asked(self.removal_wait) if gone else listed.mark
                 assert mark is not None
                 why, known = await anyio.to_thread.run_sync(
-                    self._navidrome, candidate, gone, mark, listed.snapshot
+                    self._navidrome, candidate, gone, mark, listed.snapshot, since, listed.at
                 )
             except NotFresh as exc:
                 refused.append(str(exc) + (f"; {name} was put back" if gone else ""))
@@ -950,8 +986,19 @@ class Cleanup:
 
         return check
 
+    @staticmethod
+    def _since(listed: Listing) -> float | None:
+        """Since when a play keeps a release by the listing's rule (None: any use ever)."""
+        return listed.at - listed.unused_days * DAY if listed.lasting else None
+
     def _navidrome(
-        self, candidate: Candidate, gone: bool, mark: Mark, listed: Snapshot | None
+        self,
+        candidate: Candidate,
+        gone: bool,
+        mark: Mark,
+        listed: Snapshot | None,
+        played_since: float | None = None,
+        now: float | None = None,
     ) -> tuple[list[str], bool]:
         """The removal's own reading of Navidrome's records: (why the release stays, whether
         that is a use). What is read must be Navidrome's current records (``current``),
@@ -966,7 +1013,7 @@ class Cleanup:
                 return [NOT_SAME], False
             if why := current(navidrome, candidate.paths, gone):
                 return why, False
-            return used_in_navidrome(navidrome, candidate), True
+            return used_in_navidrome(navidrome, candidate, played_since, now), True
         finally:
             navidrome.close()
 

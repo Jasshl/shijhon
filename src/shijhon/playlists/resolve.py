@@ -419,6 +419,8 @@ class Resolver:
                 catalog, f"{wanted['artist']} {wanted['title']}", 50, TRACKS
             )
         except CatalogError as exc:
+            if wanted.get("discovery") and exc.kind == "rate_limited":
+                raise
             if by_release and exc.kind in UNANSWERED:
                 raise
             if failures is not None:
@@ -426,6 +428,15 @@ class Resolver:
             return None
         tracks = searched(results.songs, by_release=by_release)
         found = choose(wanted, tracks)
+        if (
+            not found
+            and wanted.get("discovery")
+            and not by_release
+            and not matching(wanted, tracks)
+        ):
+            # Some catalog add-ons only give an album title in search results.
+            # The album itself must still list this exact track ID.
+            found = choose(wanted, searched(results.songs, by_release=True))
         if not found:
             if ambiguous is not None:
                 ambiguous.extend(s for s in tracks if same_recording(wanted, s))
@@ -461,13 +472,15 @@ class Resolver:
         song: CatalogTrack | None
         release: CatalogRelease | None
         try:
-            if by_release:
+            if by_release or (wanted.get("discovery") and not found.release):
                 answer = await listed(catalog, cid.ref, found.release)
                 song, release = answer if answer is not None else (None, None)
             else:
                 song = await catalog.song(cid.ref.id)
                 release = await catalog.album(song.album.id) if song.album else None
         except CatalogError as exc:
+            if wanted.get("discovery") and exc.kind == "rate_limited":
+                raise
             if by_release and exc.kind in UNANSWERED:
                 raise
             if failures is not None:

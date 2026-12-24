@@ -20,7 +20,12 @@ from pydantic import SecretStr
 from shijhon.access import AccessDenied, AccessService, AccessUnavailable, Principal
 from shijhon.navidrome import connect
 from shijhon.navidrome.client import NavidromeError, NavidromeService
-from shijhon.playlists.model import PlaylistError, SignInRefused, UpstreamUnavailable
+from shijhon.playlists.model import (
+    ErrorAnswer,
+    PlaylistError,
+    SignInRefused,
+    UpstreamUnavailable,
+)
 
 
 class OwnerAuthorization(Protocol):
@@ -355,7 +360,11 @@ class OwnerClient:
                     # Wrong username or password for the saved token, or Navidrome's login
                     # limit: the same answer.
                     raise self.refusals.refused(connection, order)
-                raise PlaylistError("Navidrome could not complete the owner-authenticated request.")
+                code = error.get("code") if isinstance(error, dict) else None
+                raise ErrorAnswer(
+                    "Navidrome could not complete the owner-authenticated request.",
+                    code if isinstance(code, int) else None,
+                )
             self.refusals.accepted(connection, order)
             return envelope
         except httpx.HTTPError:

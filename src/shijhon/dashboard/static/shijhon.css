@@ -1045,7 +1045,7 @@ hr {
    A plain <button> is the secondary button. Add one class for another kind:
    btn-primary (the page's main action), btn-danger (destructive, outlined),
    btn-danger-fill (the final confirmation), btn-quiet (low-emphasis text button).
-   Size: btn-small. Square icon button: btn-icon. Links styled as buttons: class "btn". */
+   Use btn-small for smaller buttons and btn for links styled as buttons. */
 
 :where(button, .btn) {
   display: inline-flex;
@@ -1122,18 +1122,6 @@ hr {
   min-height: 1.875rem;
   padding: 0.25rem 0.625rem;
   font-size: var(--text-xs);
-}
-
-.btn-icon {
-  width: var(--control-height);
-  padding: 0;
-}
-.btn-icon.btn-small {
-  width: 1.875rem;
-}
-.btn-icon svg {
-  width: 1rem;
-  height: 1rem;
 }
 
 /* Buttons that belong together sit in a row; joined ones share borders. */
@@ -1232,8 +1220,7 @@ legend {
 .field + .field {
   margin-top: var(--space-4);
 }
-.field > label,
-.field-label {
+.field > label {
   font-size: var(--text-sm);
   font-weight: 600;
 }
@@ -1845,16 +1832,6 @@ select.select-small {
 .source-switch {
   grid-area: switch;
   margin: -0.375rem 0 0;
-}
-/* The row's own actions: the arrows. */
-.source-actions {
-  grid-area: move;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-1) var(--space-2);
-  margin: -0.25rem 0 0;
 }
 /* All on, all off: beside the list's help. */
 .group-head:has(> .list-tools) > .group-help {
@@ -3016,6 +2993,8 @@ select.select-small {
    table-stack: on phones each row becomes a block; cells need data-label="…". */
 
 .table-wrap {
+  /* Keep offscreen labels inside the scrolling table on narrow screens. */
+  position: relative;
   overflow-x: auto;
   background: var(--surface);
   border: 1px solid var(--rule);
@@ -3792,10 +3771,6 @@ progress::-moz-progress-bar {
       "order led name"
       ".     .   health";
   }
-  .source-actions {
-    justify-content: flex-start;
-    margin: 0;
-  }
 }
 
 @media (max-width: 40rem) {
@@ -3863,9 +3838,6 @@ progress::-moz-progress-bar {
   .table-stack .num {
     text-align: left;
   }
-  .review-actions {
-    min-width: 0;
-  }
 }
 
 /* Larger targets for fingers. */
@@ -3875,9 +3847,6 @@ progress::-moz-progress-bar {
   }
   .btn-small {
     min-height: 2.5rem;
-  }
-  .btn-icon.btn-small {
-    width: 2.5rem;
   }
   select.select-small {
     min-height: 2.5rem;
@@ -3967,11 +3936,21 @@ progress::-moz-progress-bar {
 .mix-fields > .mix-check {
   flex-direction: row;
 }
+.dial-ends {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.adventure input[type="range"] {
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent-fill);
+}
 .mix-tracks {
   padding-left: 1.5rem;
 }
-.mix-tracks > li,
-.mix-list > li {
+.mix-tracks > li {
   margin-block: 0.8rem;
 }
 .mix-tracks p {
@@ -4261,15 +4240,9 @@ progress::-moz-progress-bar {
 .playlist-forget {
   margin-top: var(--space-3);
 }
-.playlist-admin .rows {
-  border-color: var(--warn-rule);
-}
-.playlist-admin .group-meta .tag {
-  white-space: normal;
-}
 
 /* Folded form options (Advanced settings) inside a form, and details folded in a card. */
-.music-card details:not(.confirm) > summary,
+.music-card details:not(.confirm, .song-options) > summary,
 .form-more > summary {
   display: inline-flex;
   align-items: center;
@@ -4280,11 +4253,11 @@ progress::-moz-progress-bar {
   cursor: pointer;
   list-style: none;
 }
-.music-card details:not(.confirm) > summary::-webkit-details-marker,
+.music-card details:not(.confirm, .song-options) > summary::-webkit-details-marker,
 .form-more > summary::-webkit-details-marker {
   display: none;
 }
-.music-card details:not(.confirm) > summary::before,
+.music-card details:not(.confirm, .song-options) > summary::before,
 .form-more > summary::before {
   content: "";
   border-left: 0.3125rem solid currentColor;
@@ -4292,15 +4265,15 @@ progress::-moz-progress-bar {
   border-bottom: 0.3125rem solid transparent;
   transition: transform 120ms ease-out;
 }
-.music-card details:not(.confirm)[open] > summary::before,
+.music-card details:not(.confirm, .song-options)[open] > summary::before,
 .form-more[open] > summary::before {
   transform: rotate(90deg);
 }
-.music-card details:not(.confirm)[open] > summary,
+.music-card details:not(.confirm, .song-options)[open] > summary,
 .form-more[open] > summary {
   margin-bottom: var(--space-3);
 }
-.music-card details:not(.confirm) > :not(summary) + * {
+.music-card details:not(.confirm, .song-options) > :not(summary) + * {
   margin-top: var(--space-2);
 }
 .mix-options {
@@ -4314,68 +4287,6 @@ progress::-moz-progress-bar {
   gap: var(--space-1);
 }
 
-/* New releases: the follow switch beside its words, the artists followed, the releases. */
-.follow-row,
-.release-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-}
-.follow-row {
-  padding: 0;
-}
-.follow-words,
-.release-words {
-  min-width: 0;
-}
-.follow-title,
-.release-title {
-  margin: 0;
-  font-weight: 600;
-}
-.follow-words .field-help,
-.release-words .field-help {
-  margin-block: 0.15rem 0;
-}
-.follow-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  columns: 16rem auto;
-  column-gap: var(--space-5);
-}
-.follow-list > li {
-  break-inside: avoid;
-  padding-block: 0.2rem;
-}
-.release-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.rows.release-list > li {
-  padding: var(--space-3) var(--space-5);
-}
-.rows.release-list > li + li {
-  margin-top: 0;
-  border-top: 1px solid var(--rule);
-}
-.release-meta {
-  flex: none;
-  margin: 0;
-  color: var(--muted);
-  font-size: var(--text-sm);
-  text-align: right;
-  white-space: nowrap;
-}
-@media (max-width: 34rem) {
-  .release-row {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--space-1);
-  }
-}
 .downloads-batch + .downloads-batch {
   margin-top: var(--space-3);
 }

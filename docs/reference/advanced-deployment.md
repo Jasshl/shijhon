@@ -121,7 +121,15 @@ The cleanup acts only on an export made after it asked. When none comes, the dai
 waits up to an hour and tries again within the hour, a dry run waits 90 seconds, and a
 removal waits ten minutes, holding the requests for its release, then puts the release
 back. An export of another database (a copy, an old backup) takes nothing out, and the
-Cleanup page says why.
+Cleanup page says why. An export holds each song's latest play and each share's expiry; one
+an earlier version made has neither, so until the next export every play and share in it
+keeps its release.
+
+An earlier version of Shijhon refuses an export this version made, and its cleanup waits.
+When you upgrade, start the new Shijhon first and update the exporter's image after it
+(with Compose both come up together; a timer below runs its own image tag). To go back to
+an earlier version, set the exporter back to that version's image first, run one export
+with it so a fresh one replaces the newer file, and only then start the earlier Shijhon.
 
 ### From a systemd timer
 
@@ -264,8 +272,7 @@ reported.
 
 The first start at schema 24 also lists the catalog albums already in the library that no
 account's records explain (many were added before Shijhon recorded who caused them); they
-are in no account's library. To give them to one account's Shijhon library (and so its
-**All**), run `shijhon carry-over --account <name>` once after that start, with the
+are in no account's library. To give them to one account's library, run `shijhon carry-over --account <name>` once after that start, with the
 account's Navidrome user name. It can run while Shijhon runs; other accounts never get them
 (`--replace` gives them to another account instead), and `shijhon carry-over` alone shows
 them and who has them.
@@ -276,7 +283,7 @@ it in a moment even on a large library. Older versions refuse this schema, so go
 means the coordinated recovery below. `collection-queries/` beside the database is a cache:
 its old lists are replaced as they are used.
 
-This release's database is at schema 47. Up to schema 31, playlists, collections, music
+This release's database is at schema 57. Up to schema 31, playlists, collections, music
 imports and agent access add tables, discovery mixes remember their creation requests,
 agents' playlist requests keep the permissions they were made with, discarded import
 uploads are deleted through recorded steps, placeholders and track links gain release
@@ -299,7 +306,16 @@ dry run planned to fill is shown complete, review reasons that need nobody's dec
 sorted into picks (matched again), albums not completed, complete albums and matches
 tried again by themselves, albums kept as they are become albums an administrator chose
 not to complete, track lists a dry run found changes in are read again, and the values
-the dashboard saved for the removed `[fill]` settings are deleted. Library files are not
+the dashboard saved for the removed `[fill]` settings are deleted. Schemas 48 to 51 record
+the album artists that the artist lists set, the community tags by their source and the
+album grouping Navidrome uses. Schema 52 makes one built-in library, Your library, of the
+three earlier ones and adds an "Earlier additions" custom library for accounts whose apps
+showed more ([details](library-visibility.md#collection-rules)). Schemas 53 and 54 add
+[taste profiles](taste.md), release rankings and discovery settings. Existing agent
+connections keep their earlier permissions until you reconnect them. Schema 55 records
+taste exclusions and which mix editions you kept. Schema 56 indexes songs by playlist
+position for faster progress updates in Downloads. Schema 57 tracks failure notices on
+Home separately from the playlist requests you can retry. Library files are not
 touched by the conversion itself: songs written ahead of use that nobody used stay, and the
 cleanup takes them out when it is on. Shijhon writes after the start, though, also with
 nobody using it: the background check's first runs read track lists again and apply what
@@ -329,10 +345,10 @@ snapshot holds the database that matches it. Deleted unpublished uploads require
 backup to recover. To roll back before newer activity, restore the paired backup and its
 previous settings; older versions cannot use the converted bindings or newer schema.
 
-Upgrading from 0.1.0b1: apps show each account's **All**
-  ([Your collection](../collection.md)): catalog albums that 0.1.0b1 added only because a
-  song was played or put in an app's playlist are in it again once the account plays
-  them or acts on them, and **Add whole album** on the Collection page adds them.
+Upgrading from 0.1.0b1: catalog albums that 0.1.0b1 added only because a song was played
+  or put in an app's playlist are not in an account's library
+  ([Your collection](../collection.md)); **Add whole album** on the Collection page adds
+  them.
 
 ## Backups in detail
 

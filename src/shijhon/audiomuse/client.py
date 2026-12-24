@@ -35,7 +35,6 @@ MANIFEST_PAGE = 1000  # the most it lists on a page (app_sync.py: _MAX_MANIFEST_
 MAX_RESULTS = 200  # what its own pages offer at most (config.py: ALCHEMY_MAX_N_RESULTS)
 MAX_PATH_STEPS = 200  # config.py: PATH_MAX_LENGTH
 
-NOT_SET_UP = "AudioMuse-AI is not set up."
 UNREACHABLE = "AudioMuse-AI cannot be reached."
 SLOW = "AudioMuse-AI took too long to answer."
 DENIED = "The network setting does not allow this address."

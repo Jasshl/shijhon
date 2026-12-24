@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
@@ -31,6 +32,7 @@ from shijhon.proxy.auth import CREDENTIAL_PARAMS, subsonic_answer
 from shijhon.proxy.params import RestCall, header
 from shijhon.proxy.responses import callback_refused, subsonic_error
 from shijhon.proxy.upstream import Receive, Send, Upstream, relay, request_headers, send_bytes
+from shijhon.taste.logs import TasteLogs
 from shijhon.views.answers import LibraryAnswer, captured, raw_library_answer
 from shijhon.views.commits import Commits
 from shijhon.views.ids import CatalogId
@@ -42,8 +44,9 @@ DRAIN_SECONDS = 60.0  # kept actions are looked at again after this, at most
 RETRY_SECONDS = 60.0  # a kept item that failed waits this long, doubling each time...
 MAX_RETRY_SECONDS = 3600.0  # ...up to this
 _MAX_ANSWER = 8 * 1024 * 1024
-# Fetching audio (including a transcode decision) and saving a future queue never
-# prove that its music was played. Explicitly removing a choice proves no addition.
+# The account's activity (Listen and Rate): recorded, never a reason to keep music.
+# Fetching audio (including a transcode decision) and saving a future queue never prove
+# that its music was played. Explicitly removing a choice proves no addition.
 _ACTIONS = {
     "download": ("id",),
     "star": ("id", "albumId"),
@@ -55,6 +58,98 @@ _ACTIONS = {
     "createBookmark": ("id",),
     "createShare": ("id",),
 }
+
+
+# How far ahead of Shijhon's clock a scrobble's own time may be (an app's clock).
+_CLOCK_SKEW = 300.0
+
+
+def _play_times(call: RestCall, now: float | None = None) -> dict[str, float]:
+    """When the songs of a play were played, by their IDs: a scrobble's own times (in
+    milliseconds, one per ID, as Navidrome takes them; also an app's offline listens), else
+    now. A report that a song plays is now. Not a play: empty."""
+    if call.name not in ("scrobble", "reportPlayback"):
+        return {}
+    now = time.time() if now is None else now
+    ids = [v for k, v in call.params if k == ("id" if call.name == "scrobble" else "mediaId")]
+    times = [v for k, v in call.params if k == "time"] if call.name == "scrobble" else []
+    found: dict[str, float] = {}
+    for n, ident in enumerate(ids):
+        at = now
+        if len(times) == len(ids):
+            try:
+                given = int(times[n]) / 1000
+            except ValueError:
+                given = 0.0
+            if 0 < given <= now + _CLOCK_SKEW:
+                at = min(given, now)
+        found[ident] = max(found.get(ident, 0.0), at)
+    return found
+
+
+def _submissions(call: RestCall, now: float | None = None) -> list[tuple[str, float]]:
+    """Each play a ``scrobble`` submission gives, in order, as Navidrome takes them: one per
+    ID and time, so the same song at two times is two plays (the play log); a
+    ``reportPlayback`` stop is one play now."""
+    if call.name == "reportPlayback":
+        media = call.get("mediaId")
+        return [(media, time.time() if now is None else now)] if media else []
+    now = time.time() if now is None else now
+    ids = [v for k, v in call.params if k == "id"]
+    times = [v for k, v in call.params if k == "time"]
+    found: list[tuple[str, float]] = []
+    for n, ident in enumerate(ids):
+        at = now
+        if len(times) == len(ids):
+            try:
+                given = int(times[n]) / 1000
+            except ValueError:
+                given = 0.0
+            if 0 < given <= now + _CLOCK_SKEW:
+                at = min(given, now)
+        if (ident, at) not in found:
+            found.append((ident, at))
+    return found
+
+
+# Navidrome's own checks of a ``reportPlayback`` (0.65.0): a report it would refuse is not
+# logged, without waiting for its answer.
+_PLAYBACK_STATES = ("starting", "playing", "paused", "stopped")
+# The app's own instance ID, as Navidrome reads it (a header, else its cookie).
+_DEVICE = "X-ND-Client-Unique-Id"
+
+
+def _device(call: RestCall) -> str:
+    """The playing app's own instance ID when the request gives one, else ''."""
+    if found := header(call.headers, _DEVICE.lower().encode()):
+        return found[:200]
+    for part in header(call.headers, b"cookie").split(";"):
+        name, _, value = part.strip().partition("=")
+        if name == _DEVICE and value:
+            return value[:200]
+    return ""
+
+
+def _playback_valid(call: RestCall) -> bool:
+    """Whether Navidrome would accept the ``reportPlayback`` (its parameter checks)."""
+    if not call.get("mediaId") or not call.get("mediaType"):
+        return False
+    try:
+        if int(call.get("positionMs") or "") < 0:
+            return False
+    except ValueError:
+        return False
+    if call.get("state") not in _PLAYBACK_STATES:
+        return False
+    rate = call.get("playbackRate")
+    if rate is not None:
+        try:
+            value = float(rate)
+        except ValueError:
+            return False
+        if not (math.isfinite(value) and value > 0):
+            return False
+    return True
 
 
 def _actor(principal: Principal) -> Actor:
@@ -102,9 +197,13 @@ class CollectionRequests:
         self.commits, self.upstream, self.history = commits, upstream, history
         self.store = history.store
         self.library_id = str(commits.navidrome.library_id)
-        # The account's favorites, for the albums they bring into its Original imported library.
+        # The account's favorites, which keep music in its Your library.
         self.reasons: Reasons | None = None
         self.query_index: QueryIndex | None = None
+        # Each person's listening logs (``taste/logs.py``) and their profile, told of a
+        # changed favorite or rating.
+        self.taste: TasteLogs | None = None
+        self.taste_changed: Callable[[str], None] | None = None
         self._wake = anyio.Event()
 
     async def _tracks(
@@ -187,6 +286,25 @@ class CollectionRequests:
             log.debug("%d recordings cannot be recorded", len(tracks) - len(kept))
         return kept
 
+    async def _by_play(
+        self,
+        values: Sequence[tuple[str, str]],
+        tracks: list[CatalogTrack],
+        played: Mapping[str, float],
+    ) -> list[tuple[float | None, list[CatalogTrack]]]:
+        """The recordings by the time they were played (None: not a play). A request whose
+        songs were played at different times (an app sending its offline listens) is
+        looked up per time."""
+        times = {played[item] for _, item in values if item in played}
+        if len(times) <= 1:
+            return [(next(iter(times), None), tracks)]
+        groups: list[tuple[float | None, list[CatalogTrack]]] = []
+        for at in sorted(times):
+            group = await self._recordable([(k, v) for k, v in values if played.get(v) == at])
+            if group:
+                groups.append((at, group))
+        return groups
+
     def _read_call(self, original: RestCall, ident: str) -> RestCall:
         params = [(k, v) for k, v in original.params if k in CREDENTIAL_PARAMS or k in ("v", "c")]
         params += [("f", "json"), ("id", ident)]
@@ -238,9 +356,12 @@ class CollectionRequests:
     async def __call__(
         self, call: RestCall, ctx: RequestContext, result: HandlerResult
     ) -> HandlerResult:
+        # Attribution can capture the upstream reply, replacing Forward. Keep the
+        # exact IDs Navidrome received for accepted plays and ratings.
+        forwarded = result.call if isinstance(result, Forward) else call
         result = await self._attribute(call, ctx, result)
         if (
-            self.query_index is None
+            (self.query_index is None and self.taste is None)
             or call.name not in ("star", "unstar", "setRating", "scrobble", "reportPlayback")
             or ctx.head
             or callback_refused(call)
@@ -261,9 +382,10 @@ class CollectionRequests:
             and call.get("state") == "stopped"
             and (call.get("ignoreScrobble") or "false").lower() in ("false", "0", "f")
         )
+        if self.taste is not None and not (annotation or submitted or stopped):
+            self._now_playing(self.taste, principal.user_id, call, forwarded)
         if not (annotation or submitted or stopped):
             return result
-        forwarded = result.call if isinstance(result, Forward) else call
         before = await self._play_count(forwarded) if stopped else None
         answer = await self._answer(forwarded, result)
         if answer is None:
@@ -271,15 +393,65 @@ class CollectionRequests:
                 call, 0, "The library request could not be verified.", self.commits.server()
             )
         if _accepted(answer):
+            owner = principal.user_id
             if annotation:
-                await self.query_index.annotations_changed(principal.user_id, every=True)
-            elif submitted or (
+                if self.query_index is not None:
+                    await self.query_index.annotations_changed(owner, every=True)
+                self._annotated(owner, forwarded)
+            elif submitted:
+                if self.query_index is not None:
+                    await self.query_index.annotations_changed(owner)
+                if self.taste is not None:
+                    self.taste.played(owner, call.client, _submissions(forwarded), "scrobble")
+            elif (
                 before is not None
                 and (after := await self._play_count(forwarded)) is not None
                 and after != before
             ):
-                await self.query_index.annotations_changed(principal.user_id)
+                if self.query_index is not None:
+                    await self.query_index.annotations_changed(owner)
+                if self.taste is not None:
+                    self.taste.played(owner, call.client, _submissions(forwarded), "report")
         return answer.reply()
+
+    def _now_playing(self, taste: TasteLogs, owner: str, asked: RestCall, call: RestCall) -> None:
+        """A report that a song plays, for the now-playing log (kept in memory: it never
+        waits), as Navidrome takes it: a "now playing" ``scrobble``'s first ID and its
+        position, a valid ``reportPlayback`` starting or playing. ``asked``: the request as
+        the app sent it (a catalog ID ``call`` forwards as its native song's)."""
+        position: float | None = None
+        if call.name == "scrobble":
+            if (call.get("submission") or "true").lower() not in ("false", "0", "f"):
+                return
+            media, shown = call.get("id"), asked.get("id")
+            if (given := call.get("position")) is not None:
+                try:
+                    position = float(int(given))
+                except ValueError:
+                    position = 0.0  # (Navidrome takes 0)
+        else:
+            if not _playback_valid(call) or call.get("state") not in ("starting", "playing"):
+                return
+            if (call.get("mediaType") or "").lower() != "song":
+                return
+            media, shown = call.get("mediaId"), asked.get("mediaId")
+            position = int(call.get("positionMs") or "0") / 1000
+        if media:
+            taste.now_playing(
+                owner, call.client, media, position, device=_device(call), shown=shown or ""
+            )
+
+    def _annotated(self, owner: str, call: RestCall) -> None:
+        """A favorite or rating Navidrome accepted: the rating kept, the profile soon."""
+        if self.taste is not None and call.name == "setRating":
+            try:
+                rating = int(call.get("rating") or "")
+            except ValueError:
+                rating = -1
+            if ident := call.get("id"):
+                self.taste.rated(owner, ident, rating)
+        if self.taste_changed is not None:
+            self.taste_changed(owner)
 
     async def _play_count(self, call: RestCall) -> int | None:
         ident = call.get("mediaId")
@@ -325,26 +497,30 @@ class CollectionRequests:
         if principal is None:
             return result
         owner = principal.user_id
+        # A play (for "Recently played"): a scrobble, at the time it says, or a report that
+        # the song plays.
+        played = _play_times(call)
 
         async def record() -> None:
             if tracks is None:
-                await self._queue(owner, values)
+                await self._queue(owner, values, played=played)
                 return
             try:
                 with anyio.fail_after(5):
                     verified = await self._verify(call, tracks)
                     if verified is True:
-                        await self.history.record_catalog(
-                            _actor(principal), self.library_id, tracks
-                        )
+                        for at, group in await self._by_play(values, tracks, played):
+                            await self.history.record_catalog(
+                                _actor(principal), self.library_id, group, played_at=at
+                            )
                     elif verified is None:
-                        await self._queue(owner, values)
+                        await self._queue(owner, values, played=played)
             except Exception as exc:
                 # An accepted native mutation must never be sent a second time merely
                 # because attribution failed. Keep the already captured native answer, and
                 # the action to record later from the ledger.
                 log.warning("collection request attribution failed: %s", type(exc).__name__)
-                await self._queue(owner, values)
+                await self._queue(owner, values, played=played)
 
         forwarded = result.call if isinstance(result, Forward) else call
         if call.name == "download":
@@ -482,10 +658,16 @@ class CollectionRequests:
         it commits."""
         await queue_pending(db, owner, self.library_id, items)
 
-    async def _queue(self, owner: str, items: Sequence[tuple[str, str]]) -> None:
+    async def _queue(
+        self,
+        owner: str,
+        items: Sequence[tuple[str, str]],
+        *,
+        played: Mapping[str, float] | None = None,
+    ) -> None:
         try:
             async with self.store.transaction() as db:
-                await queue_pending(db, owner, self.library_id, items)
+                await queue_pending(db, owner, self.library_id, items, played=played)
         except Exception as exc:
             log.warning("accepted action not kept to record: %s", type(exc).__name__)
             return
@@ -494,32 +676,49 @@ class CollectionRequests:
     def notify(self) -> None:
         self._wake.set()
 
-    async def added(self, principal: Principal, albums: Sequence[str]) -> bool:
-        """Albums the verified account ``principal`` asked to have in its library by a
-        request that is no app's (an agent acting for it), once they are in the library:
-        recorded as its activity like an app's action on the album, so they join its
-        Shijhon library. ``albums`` name them as an action's ``albumId`` does (catalog or
-        native IDs); their recordings come from the placeholder ledger. True: recorded
-        now; False: kept to record (``drain``), as an app's action is when it cannot be
-        recorded at once. The caller verified the account and that Navidrome shows it
-        the albums."""
+    async def added(self, principal: Principal, release: str, album_id: str) -> None:
+        """An album the verified account ``principal`` explicitly asked to have in its
+        library (the dashboard's Search catalog or New releases, an agent's
+        ``add_to_library``), once Navidrome shows it the album: an explicit add, which keeps
+        the album in its Your library (``collection_reasons`` 'add'). Keyed by the catalog
+        release (``release``: its ref, ``<catalog>:<id>``) and the album Navidrome showed
+        (``album_id``), whatever the release's songs in the library index are - also an
+        owned album that has every song of it. Written before this returns: an error here
+        means nothing was kept. An add the account makes of an album given to it by
+        ``shijhon carry-over`` is its own from then on. Its songs are recorded as the
+        account's activity too (its missing songs, an import's removal), every song of the
+        release, at once or kept to record (``drain``), as an app's action is."""
         if self.library_id not in _actor(principal).library_ids:
             raise CollectionError("Your access to this music library could not be verified.")
-        values = [("albumId", album) for album in dict.fromkeys(albums)]
-        if not values:
-            return True
+        try:
+            ref = CatalogRef.parse(release)
+        except ValueError:
+            raise CollectionError("An added album needs its release and album.") from None
+        if not album_id:
+            raise CollectionError("An added album needs its release and album.")
+        async with self.store.transaction() as db:
+            await db.execute(
+                "INSERT INTO collection_reasons(owner_id,library_id,reason,item,at,album_id)"
+                " VALUES (?,?,'add',?,?,?) ON CONFLICT DO UPDATE SET at=excluded.at,"
+                "album_id=excluded.album_id,via=''",
+                [principal.user_id, self.library_id, release, time.time(), album_id],
+            )
+        # By the release (also its songs linked to an owned file, another account's import
+        # among them: its removal asks who has the song), not by the album Navidrome showed.
+        values = [("albumId", str(CatalogId("al", ref)))]
         try:
             with anyio.fail_after(5):
                 tracks = await self._tracks(values)
                 if tracks is not None:
                     await self.history.record_catalog(
-                        _actor(principal), self.library_id, [t for t in tracks if recordable(t)]
+                        _actor(principal),
+                        self.library_id,
+                        [t for t in tracks if recordable(t)],
                     )
-                    return True
+                    return
         except Exception as exc:
-            log.warning("collection addition not recorded at once: %s", type(exc).__name__)
+            log.warning("added album's songs not recorded at once: %s", type(exc).__name__)
         await self._queue(principal.user_id, values)
-        return False
 
     async def run(self) -> None:
         """Record the kept actions, at once when told of new ones (``notify``), else every
@@ -558,8 +757,8 @@ class CollectionRequests:
                 return
             owner = str(head["owner_id"])
             rows = await self.store.fetchall(
-                "SELECT param,item FROM collection_pending WHERE owner_id=? AND library_id=?"
-                " AND next_at<=? ORDER BY next_at,queued_at LIMIT ?",
+                "SELECT param,item FROM collection_pending WHERE owner_id=?"
+                " AND library_id=? AND next_at<=? ORDER BY next_at,queued_at LIMIT ?",
                 [owner, self.library_id, now, DRAIN_ITEMS],
             )
             items = [(str(r["param"]), str(r["item"])) for r in rows]
@@ -577,22 +776,36 @@ class CollectionRequests:
                 log.warning("kept actions: %d of %d wait to be tried again", failed, len(items))
 
     async def _record_kept(self, owner: str, items: Sequence[tuple[str, str]]) -> None:
-        """Record these kept items and take them out of the queue, in one transaction."""
+        """Record these kept items (param, item) and take them out of the queue, in one
+        transaction, as the queue has them then: what a later action kept to the same items
+        meanwhile (a newer play) is recorded with them, never lost."""
+        actor = Actor(owner, frozenset({self.library_id}))
+        skipped = 0
         async with self.store.transaction() as db:
-            tracks = await self._tracks(items, db=db, cap=None) or []
-            kept = [track for track in tracks if recordable(track)]
-            actor = Actor(owner, frozenset({self.library_id}))
-            for start in range(0, len(kept), _MAX_TRACKS):
-                await self.history.record_catalog(
-                    actor, self.library_id, kept[start : start + _MAX_TRACKS], db=db
-                )
-            await db.executemany(
-                "DELETE FROM collection_pending WHERE owner_id=? AND library_id=?"
-                " AND param=? AND item=?",
-                [(owner, self.library_id, param, item) for param, item in items],
-            )
-        if len(kept) < len(tracks):
-            log.info("kept actions: %d recordings cannot be recorded", len(tracks) - len(kept))
+            groups: dict[float, list[tuple[str, str]]] = {}
+            for param, item in items:
+                async with db.execute(
+                    "DELETE FROM collection_pending WHERE owner_id=? AND library_id=?"
+                    " AND param=? AND item=? RETURNING played",
+                    [owner, self.library_id, param, item],
+                ) as cursor:
+                    row = await cursor.fetchone()
+                if row is not None:
+                    groups.setdefault(float(row[0]), []).append((param, item))
+            for played, values in groups.items():
+                tracks = await self._tracks(values, db=db, cap=None) or []
+                kept = [track for track in tracks if recordable(track)]
+                skipped += len(tracks) - len(kept)
+                for start in range(0, len(kept), _MAX_TRACKS):
+                    await self.history.record_catalog(
+                        actor,
+                        self.library_id,
+                        kept[start : start + _MAX_TRACKS],
+                        db=db,
+                        played_at=played or None,
+                    )
+        if skipped:
+            log.info("kept actions: %d recordings cannot be recorded", skipped)
 
     async def _later(self, owner: str, item: tuple[str, str]) -> None:
         """An item that failed: due again after a backoff that doubles, up to an hour."""

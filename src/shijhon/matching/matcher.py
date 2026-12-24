@@ -59,6 +59,7 @@ from shijhon.catalog.model import CatalogRef, CatalogRelease, CatalogTrack, Twin
 from shijhon.matching.normalize import (
     close_duration,
     fold,
+    recording_key,
     same_artist,
     same_title,
     title_key,
@@ -403,25 +404,33 @@ def _find(
     own = version_marker(song.title) or version_marker(owned.title) or _version(owned.clean)
 
     def compatible(track: CatalogTrack) -> bool:
+        if not own:
+            return True
         want = (
             version_marker(track.title)
             or _version(track.clean or None, track.explicit)
             or version_marker(release.title)
             or _version(release.clean or None, release.explicit)
         )
-        return not (own and want and own != want)
+        return not want or own == want
 
-    tracks = [track for track in tracks if compatible(track)]
-    for track in tracks:
-        if track.isrc and track.isrc in song.isrcs:
-            return track
+    if song.isrcs:
+        for track in tracks:
+            if track.isrc and track.isrc in song.isrcs and compatible(track):
+                return track
+
+    title = recording_key(song.title)
+    if not title:
+        return None
 
     def same(track: CatalogTrack) -> bool:
-        return same_title(track.title, song.title) and close_duration(
-            track.duration_ms, song.duration_ms, DURATION_MS
+        return (
+            close_duration(track.duration_ms, song.duration_ms, DURATION_MS)
+            and recording_key(track.title) == title
+            and compatible(track)
         )
 
-    at = [t for t in tracks if (t.disc, t.number) == (song.disc, song.number)]
+    at = (t for t in tracks if t.disc == song.disc and t.number == song.number)
     return next((t for t in at if same(t)), None) or next((t for t in tracks if same(t)), None)
 
 

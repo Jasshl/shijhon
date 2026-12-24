@@ -85,8 +85,16 @@ def validate_create(value: object) -> dict:
     ):
         raise ClientError("Invalid creation values; see references/api.md.")
     body = defaults | value
-    if isinstance(body["tracks"], list) and body["tracks"]:
-        body["count"] = len(body["tracks"])  # explicit tracks are their own count
+    tracks = body["tracks"]
+    if (
+        isinstance(tracks, list)
+        and tracks
+        and (
+            "count" not in value
+            or (_integer(body["count"], 1, 100) and body["count"] < len(tracks))
+        )
+    ):
+        body["count"] = len(tracks)
     if (
         not _text(body["name"], 100, required=body["name"] != "")
         or not _text(body["prompt"], 2000)

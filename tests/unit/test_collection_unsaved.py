@@ -5,11 +5,10 @@ from __future__ import annotations
 import json
 import secrets
 from dataclasses import replace
-from typing import get_args
 
 import pytest
 
-from shijhon.collection.contracts import MODES, CollectionError, Mode, Query
+from shijhon.collection.contracts import CollectionError, Query
 from tests.unit.test_collection import finish, setup_collection, song
 
 pytestmark = pytest.mark.anyio
@@ -62,8 +61,9 @@ async def library(tmp_path):
     )
     try:
         await apply(service, Query(view="all", scope="song"), selected=["catalog:s2", "catalog:s8"])
-        # All holds every song of an album with an original (a reason): the catalog songs
-        # of Cloud House and Briar Vale are out of it only when explicitly removed.
+        # Your library holds every song of an album with an original (a reason): the
+        # catalog songs of Cloud House and Briar Vale are out of it only when explicitly
+        # removed.
         await apply(
             service,
             Query(view="all", scope="song"),
@@ -75,43 +75,40 @@ async def library(tmp_path):
         await store.close()
 
 
-@pytest.mark.parametrize("profile", ["all", "shijhon", "original"])
+@pytest.mark.parametrize("profile", ["library", "empty"])
 @pytest.mark.parametrize("scope", ["song", "album", "artist"])
-async def test_builtin_missing_tracks_and_full_group_membership(library, profile, scope):
+async def test_missing_tracks_and_full_group_membership(library, profile, scope):
     _store, _access, service = library
+    if profile == "empty":
+        profile = await service.create_profile("one", "Empty", start="empty")
     result = await service.browse(
         "one", "1", Query(view="unsaved", scope=scope), profile_id=profile
     )
     assert result["query"]["view"] == "unsaved"
-    # Original holds the whole albums of the originals (shared: everyone's imports);
-    # All holds them as All's own choices left them; Shijhon library holds nothing yet
-    # (no activity, and All's choices are All's alone).
+    # Your library holds the whole albums of the originals (shared: everyone's imports)
+    # as its hand choices left them; an empty library holds nothing.
     every = {
         "song": {f"{'native' if n in (1, 4, 7) else 'catalog'}:s{n}" for n in range(1, 9)},
         "album": {"a1", "a2", "a3", "a4", "a5"},
         "artist": {"r1", "r2", "r3", "r4"},
     }[scope]
-    expected = {
-        "all": {
+    expected = (
+        {
             "song": {"catalog:s3", "catalog:s5", "catalog:s6"},
             "album": {"a1", "a2", "a3"},
             "artist": {"r1", "r2"},
-        }[scope],
-        "original": {
-            "song": {"catalog:s6", "catalog:s8"},
-            "album": {"a3", "a5"},
-            "artist": {"r2", "r4"},
-        }[scope],
-        "shijhon": every,
-    }[profile]
+        }[scope]
+        if profile == "library"
+        else every
+    )
     rows = {row["item_key"]: row for row in result["rows"]}
     assert rows.keys() == expected and result["total"] == len(expected)
-    missing = {"all": 3, "original": 2, "shijhon": 8}[profile]
+    missing = 3 if profile == "library" else 8
     assert sum(row["tracks"] for row in rows.values()) == missing
     assert all(row["saved"] == 0 for row in rows.values())
-    if profile != "shijhon":
+    if profile == "library":
         assert all(row["originals"] == 0 for row in rows.values())
-    if scope in ("album", "artist") and profile == "all":
+    if scope in ("album", "artist") and profile == "library":
         partial = rows["a1" if scope == "album" else "r1"]
         imported = 1 if scope == "album" else 2
         assert partial["tracks"] == (1 if scope == "album" else 2)
@@ -119,9 +116,9 @@ async def test_builtin_missing_tracks_and_full_group_membership(library, profile
         assert partial["all_imported"] == imported
         assert partial["full_saved"] == imported + 1
         assert partial["editable"] == 1
-    if scope in ("album", "artist") and profile == "shijhon":
+    if scope in ("album", "artist") and profile != "library":
         assert all(row["full_saved"] == 0 for row in rows.values())
-    saved = {"all": 5, "original": 6, "shijhon": 0}[profile]
+    saved = 5 if profile == "library" else 0
     assert result["counts"] == {"all_count": 8, "saved_count": saved, "unsaved_count": 8 - saved}
     assert result["sources"] == {"imported_count": 3, "catalog_count": 5}
     assert result["query"]["origin"] == "all"
@@ -129,7 +126,7 @@ async def test_builtin_missing_tracks_and_full_group_membership(library, profile
 
 async def test_owner_custom_profile_isolation_and_browsing_has_no_membership_effect(library):
     store, _access, service = library
-    custom = await service.create_profile("one", "Personal", start="original")
+    custom = await service.create_profile("one", "Personal", start="library")
     empty = await service.create_profile("one", "Empty", start="empty")
     await apply(service, Query(view="all", scope="song"), profile=custom, selected=["catalog:s3"])
     await apply(
@@ -146,12 +143,12 @@ async def test_owner_custom_profile_isolation_and_browsing_has_no_membership_eff
     ]
     query = Query(view="unsaved", scope="song")
     for owner, profile, expected in (
-        ("one", "all", {"catalog:s3", "catalog:s5", "catalog:s6"}),
+        ("one", "library", {"catalog:s3", "catalog:s5", "catalog:s6"}),
         # The shared originals of Cloud House and Briar Vale bring them whole into the
-        # second account's All; it chose nothing explicitly.
-        ("two", "all", {"catalog:s6", "catalog:s8"}),
-        # A copy of Original imported library: its whole albums, less the removed import.
-        ("one", custom, {"native:s1", "catalog:s6", "catalog:s8"}),
+        # second account's Your library; it chose nothing explicitly.
+        ("two", "library", {"catalog:s6", "catalog:s8"}),
+        # A copy of Your library as it was, less the removed import, plus s3 by hand.
+        ("one", custom, {"native:s1", "catalog:s5", "catalog:s6"}),
         (
             "one",
             empty,
@@ -206,12 +203,12 @@ async def test_missing_search_source_and_group_constraints_intersect(library, sc
     _store, _access, service = library
     custom = await service.create_profile("one", "Omit originals", start="empty")
     base = Query(view="unsaved", scope=scope, album_id="a1", artist_id="r1")
-    for profile in ("all", "shijhon", custom):
+    for profile in ("library", custom):
         for origin, search, expected in (
             ("catalog", "Song 3", 1),
             ("catalog", "Song 1", 0),
-            ("imported", "Song 1", int(profile != "all")),
-            ("original", "Song 1", int(profile != "all")),
+            ("imported", "Song 1", int(profile != "library")),
+            ("original", "Song 1", int(profile != "library")),
             ("catalog", "%", 0),
             ("catalog", "_", 0),
         ):
@@ -308,19 +305,9 @@ async def test_unsaved_freeze_retains_revision_protection_and_custom_original_su
         "s2",
     }
     protected = await service.prepare(
-        "one", "1", query, action="save", request_key="protected", profile_id="all"
+        "one", "1", query, action="save", request_key="protected", profile_id="library"
     )
     assert (await finish(service, protected))["total"] == 0
-    # Original imported library holds the import's whole album: nothing is missing there.
-    whole = await service.prepare(
-        "one",
-        "1",
-        replace(query, origin="all"),
-        action="save",
-        request_key="whole-album",
-        profile_id="original",
-    )
-    assert (await finish(service, whole))["total"] == 0
 
 
 async def test_missing_view_rechecks_access_and_worker_freeze_and_apply_authority(library):
@@ -376,22 +363,19 @@ async def test_unknown_absent_and_unprepared_candidates_fail_closed(library):
         await service.prepare("one", "1", query, action="save", request_key="not-ready")
 
 
-async def test_unsaved_is_a_browse_view_and_never_a_native_mode(library):
+async def test_unsaved_is_a_browse_view_and_never_a_library(library):
     _store, _access, service = library
-    assert get_args(Mode) == MODES == ("saved", "original", "all")
     with pytest.raises(CollectionError):
         Query(view="unknown")
     with pytest.raises(CollectionError):
-        await service.set_mode("one", "unsaved")
-    with pytest.raises(CollectionError):
-        await service.predicate("one", "1", mode="unsaved")
-    assert (await service.profile("one"))["selection_id"] == "all"
-    # Browsing Original imported library uses its rule: the imports' whole albums.
+        await service.activate_profile("one", "unsaved")
+    assert (await service.profile("one"))["selection_id"] == "library"
+    # Browsing Your library uses its rule and its hand choices.
     for view, albums in (
-        ("saved", {"a1", "a2", "a4"}),
+        ("saved", {"a1", "a2", "a4", "a5"}),
         ("original", {"a1", "a2", "a4"}),  # physical originals, for recorded changes
         ("all", {"a1", "a2", "a3", "a4", "a5"}),
     ):
-        listing = await service.browse("one", "1", Query(view=view), profile_id="original")
+        listing = await service.browse("one", "1", Query(view=view), profile_id="library")
         assert listing["query"]["view"] == view
         assert {row["item_key"] for row in listing["rows"]} == albums

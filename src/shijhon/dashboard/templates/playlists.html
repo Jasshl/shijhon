@@ -1,64 +1,26 @@
 {% extends "base.html" %}
 {% from "_macros.html" import learned_edits, playlist_tabs, chevron, setting %}
 {% set title = "Playlists" %}
-{% macro rules(spec, refresh_enabled=false) %}
-<input type="hidden" name="publication_mode" value="direct">
-<div class="mix-fields">
-  <label>Playlist name<input name="name" value="{{ spec.name }}" required maxlength="100"></label>
-  <label>Tracks<input name="count" type="number" min="1" max="100" value="{{ spec.count }}" required></label>
-  <label>Refresh schedule<select name="cadence">{% for key, label in [('manual','Manual only'),('daily','Every day'),('weekly','Every week')] %}<option value="{{ key }}"{% if spec.cadence == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-  <div class="mix-wide mix-options">
-    <div><label class="mix-check"><input name="enable" type="checkbox" value="true"{% if refresh_enabled %} checked{% endif %}> Enable regular refreshes after publishing</label><p class="field-help">Needs Every day or Every week. Leave it off to refresh by hand.</p></div>
-    <div><label class="mix-check"><input name="ai" type="checkbox" value="true"{% if spec.ai %} checked{% endif %}> Use AI curation</label><p class="field-help">The AI chooses the songs from the candidates, following your brief.</p></div>
-  </div>
-  <label class="mix-wide" data-show-for="ai" data-values="true">Music brief<textarea name="brief" rows="3" maxlength="2000" placeholder="For example: melodic, adventurous music for an evening walk">{{ spec.brief }}</textarea></label>
-</div>
-<details class="form-more"><summary>Advanced settings</summary>
-  <div class="mix-fields">
-    <label>At least this much unfamiliar music (%)<input name="unfamiliar_percent" type="number" min="0" max="100" value="{{ spec.unfamiliar_percent }}" required></label>
-    <label>Maximum tracks per artist<input name="max_per_artist" type="number" min="1" max="10" value="{{ spec.max_per_artist }}" required></label>
-    <label>Leave out music heard in the last (days)<input name="exclude_days" type="number" min="0" max="365" value="{{ spec.exclude_days }}" required></label>
-    <label>Leave out this mix's earlier tracks for (days)<input name="repeat_days" type="number" min="0" max="365" value="{{ spec.repeat_days }}" required></label>
-    <div class="mix-wide"><label class="mix-check"><input name="review_before_publishing" type="checkbox" value="true"{% if spec.review_before_publishing %} checked{% endif %}> Review before publishing</label><p class="field-help">New selections, scheduled refreshes too, wait on this page for you to publish them.</p></div>
-  </div>
-</details>
-<p class="field-help">Publishing can add whole releases as placeholders or missing tracks to a matched album. It does not download audio.</p>
-{% endmacro %}
-
+{% from "_discovery.html" import rules, tabs, shortfall, publish, refresh with context %}
+{% from "_songs.html" import song_tools with context %}
+{% from "_editions.html" import keep_mix %}
+{% from "_artwork.html" import mix_cover, item_cover with context %}
+{% from "_preview_edits.html" import removed with context %}
 {# The account's connection, then server AI: for administrators its connection, for
    everyone with a usable service their own choice. #}
 {% macro settings() %}
 <div class="playlist-settings-body">
-<section class="group" aria-labelledby="connection-title">
-  <div class="group-head"><h2 id="connection-title">Your connection</h2><p class="group-help">Connected as {{ user }} with your sign-in.</p></div>
-  <form class="rows playlist-form" method="post" action="{{ prefix }}/playlists/connection">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <div class="mix-fields">
-      {% if key_refused %}<p class="notice notice-warn mix-wide" role="status">Last.fm refuses this key because the key's account does not have Last.fm Pro. The free choices are Navidrome's plays or ListenBrainz for listening history, ListenBrainz or Navidrome's own for similar songs, and MusicBrainz for tags.</p>{% endif %}
-      <label>Listening history<select name="listens_source">{% for key, label in [('navidrome', "Navidrome's plays"),('listenbrainz','ListenBrainz'),('lastfm','Last.fm (needs Last.fm Pro)')] %}<option value="{{ key }}"{% if listens_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><span class="field-help">For discovery mixes, and for agents when you ask them to use it. The first read covers {{ history_days }} days.</span></label>
-      <label data-show-for="listens_source" data-values="listenbrainz">ListenBrainz username<input name="listenbrainz_user" value="{{ listenbrainz_user }}" maxlength="100" data-required-for="listens_source" data-required-values="listenbrainz"><span class="field-help">Its public listens are read.</span></label>
-      <label data-show-for="listens_source" data-values="lastfm">Last.fm username<input name="history_user" value="{{ history_user }}" maxlength="100" data-required-for="listens_source" data-required-values="lastfm"></label>
-      <label>Similar songs<select name="similar_source">{% for key, label in [('listenbrainz','ListenBrainz'),('navidrome', "Navidrome's own"),('lastfm','Last.fm (needs Last.fm Pro)')] %}<option value="{{ key }}"{% if similar_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><span class="field-help">For {% if radio %}radio and similar artists in your apps, {% endif %}discovery mixes and agents.<span data-show-for="similar_source" data-values="navidrome"> Navidrome's own covers music in your library.</span></span></label>
-      <label>Tags<select name="tags_source">{% for key, label in [('musicbrainz','MusicBrainz'),('lastfm','Last.fm (needs Last.fm Pro)'),('none','None')] %}<option value="{{ key }}"{% if tags_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select><span class="field-help">Describe songs for described playlists and agents.</span></label>
-      {% if not listening %}<p class="field-help mix-wide" data-show-for="listens_source similar_source tags_source" data-values="listenbrainz musicbrainz">ListenBrainz is turned off on this server. Until an administrator turns it on, ListenBrainz listens and MusicBrainz tags give nothing, and similar songs come from Navidrome's own.</p>{% endif %}
-      <label data-show-for="listens_source similar_source tags_source" data-values="lastfm">Last.fm API key source<select name="history_source">{% for key, label in [('navidrome', "Navidrome's key"),('manual','An API key')] %}<option value="{{ key }}"{% if history_source == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-      <div class="mix-wide" data-show-for="listens_source similar_source tags_source" data-values="lastfm">
-        <p class="field-help" data-show-for="history_source" data-values="navidrome">Shijhon reads the Last.fm key set up in Navidrome when you save.</p>
-        <label data-show-for="history_source" data-values="manual">Last.fm API key<input type="password" name="history_key" autocomplete="off">{% if saved_history_source == 'manual' %}<span class="field-help">Blank keeps the saved key.</span>{% endif %}</label>
-      </div>
-    </div>
-    <div class="form-actions"><button>Save connection</button></div>
-  </form>
+{% from "_discovery.html" import sources with context %}
+{{ sources() }}
 {% if connected %}
   <details class="confirm playlist-forget">
-    <summary class="btn btn-danger btn-small"><span class="if-closed">Forget my playlist settings and history…</span><span class="if-open">Keep them</span></summary>
+    <summary class="btn btn-danger btn-small"><span class="if-closed">Forget my playlist settings and imported history…</span><span class="if-open">Keep them</span></summary>
     <div class="confirm-body">
-      <p>Forget your playlist settings, discovery mixes and listening history? Shijhon also forgets your saved sign-in, so you sign in again to make playlists here. Downloads are disconnected too, and unfinished preparation pauses until you connect them again on Downloads. Navidrome playlists and library files stay in place.</p>
-      <form method="post" action="{{ prefix }}/playlists/forget"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn-danger-fill">Forget playlist settings and history</button></form>
+      <p>Forget your playlist settings, discovery mixes and imported history? Shijhon keeps its local play log. It forgets your saved sign-in, so you sign in again to make playlists here. Downloads are disconnected too, and unfinished preparation pauses until you connect them again on Downloads. Navidrome playlists and library files stay in place.</p>
+      <form method="post" action="{{ prefix }}/playlists/forget"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn-danger-fill">Forget playlist settings and imported history</button></form>
     </div>
   </details>
 {% endif %}
-</section>
 {% set choosing = connected and (shared_ai_available or ai_mode == 'keep') %}
 {% if is_admin or choosing %}
 <section class="group server-ai" id="server-ai" aria-labelledby="server-ai-title">
@@ -158,57 +120,110 @@
 
 {% block main %}
 {% set live = runs|selectattr('state', 'in', ['queued','generating','publishing'])|list or listed|selectattr('running')|list %}
-{{ playlist_tabs(prefix, "overview", detail=mix is not none) }}
+{% if mix %}{{ tabs(prefix, "mixes") }}{% else %}{{ playlist_tabs(prefix, "overview") }}{% endif %}
 {% if mix %}
+{% set reviewing = runs and runs[0].state == 'preview' %}
 <div class="page-part" id="mix-progress" data-live{% if live %} data-running{% endif %}>
 <div class="page-head">
   <div class="page-title">
-    <p class="page-back"><a href="{{ prefix }}/playlists">← Playlists</a></p>
+    <p class="page-back"><a href="{{ prefix }}/discovery">← Mixes</a></p>
+    <div class="mix-title">
+    {{ mix_cover(mix.id, definition.name, 'detail-cover', preview=reviewing) }}
     <h1>{{ definition.name }}</h1>
-    <p class="page-summary">Discovery mix · {{ definition.count }} tracks · {% if mix.enabled %}refreshes {{ {'daily':'every day','weekly':'every week'}.get(definition.cadence, definition.cadence) }}{% elif pending_refresh %}refreshes start after publishing{% elif definition.cadence == 'manual' %}refreshed by hand{% else %}refreshes paused{% endif %}</p>
+    <p class="page-summary">{% if definition.new_from_artists %}New from your artists · {{ 'Rolling 30 days' if prefs.new_music == 'rolling' else 'Weekly list' }} · Up to {{ definition.count }} songs{% elif definition.preset %}{{ preset_names[definition.preset] }} · Up to {{ definition.count }} songs{% else %}Discovery mix · {{ definition.count }} tracks · {{ definition.unfamiliar_percent }}% from new artists{% endif %} · {% if mix.enabled %}refreshes {{ {'daily':'every day','weekly':'every week'}.get(definition.cadence, definition.cadence) }}{% elif pending_refresh %}refreshes start after publishing{% elif definition.cadence == 'manual' %}refreshed by hand{% else %}refreshes paused{% endif %}</p>
+    </div>
   </div>
 </div>
 {% if error %}<div class="notice notice-error" role="alert"><p>{{ error }}</p>{% if sign_in_again %}<p><a href="{{ prefix }}/sign-in?reauth=1&amp;next={{ prefix }}/playlists">Sign in again</a></p>{% endif %}</div>{% endif %}
+{% macro manage_mix() %}
 <section class="group" aria-labelledby="refresh-title">
-  <div class="group-head"><h2 id="refresh-title">Refresh</h2><p class="group-help">{% if mix.enabled %}Regular refreshes are on. The next refresh is due {{ mix.due|when }}.{% elif pending_refresh %}Regular refreshes will start after publication.{% else %}Regular refreshes are paused.{% endif %} Refreshes replace this mix's tracks and keep its playlist ID.</p></div>
+  <div class="group-head"><h2 id="refresh-title">Refresh</h2><p class="group-help">{% if mix.enabled %}Regular refreshes are on. The next refresh is due {{ mix.due|when }}.{% elif pending_refresh %}Regular refreshes will start after publication.{% else %}Regular refreshes are paused.{% endif %} Refreshes replace this mix’s songs in your apps.{% if definition.new_from_artists %} <a href="{{ prefix }}/new-releases">Manage artists</a> · <a href="{{ prefix }}/discovery/settings#new-music">Change the schedule</a>{% endif %}</p></div>
   <form class="form-actions" method="post" action="{{ prefix }}/playlists/{{ mix.id }}/action">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <button{% if not runs|selectattr('state', 'equalto', 'preview')|list %} class="btn-primary"{% endif %} name="action" value="{{ 'preview' if definition.review_before_publishing else 'generate' }}">{{ 'Generate preview' if definition.review_before_publishing else 'Generate and publish' }}</button>
+    {% if not reviewing %}<button class="btn-primary" name="action" value="{{ 'preview' if definition.review_before_publishing else 'generate' }}">{{ 'Generate preview' if definition.review_before_publishing else 'Generate and publish' }}</button>{% endif %}
 {% if mix.enabled or pending_refresh %}<button name="action" value="pause">Pause refreshes</button>{% elif mix.playlist_id and definition.cadence != 'manual' %}<button name="action" value="enable">Enable refreshes</button>{% endif %}
     <a class="btn btn-quiet" href="{{ prefix }}/playlists/{{ mix.id }}" data-reload-hint>Reload progress</a>
   </form>
+  {{ keep_mix(edition, prefix, csrf) }}
 </section>
 {% if learning %}
 <section class="group">{{ learned_edits(learning, prefix ~ '/playlists/' ~ mix.id ~ '/action', csrf) }}</section>
 {% endif %}
+{% endmacro %}
+{% if not reviewing %}{{ manage_mix() }}{% endif %}
 {% for run in runs %}
 <section class="group playlist-run" aria-labelledby="run-{{ run.id }}">
   <div class="group-head"><h2 id="run-{{ run.id }}">{{ {'queued':'Waiting to generate','generating':'Choosing tracks','publishing':'Publishing playlist','published':'Ready in your music app','preview':'Ready to review','failed':'Needs attention','uncertain':'Check publication','discarded':'Stopped','postponed':'Put off until the next refresh'}.get(run.state, run.state|capitalize) }} · {{ run.created|when }}</h2></div>
   <div class="rows music-card">
 {% if run.error and run.state == 'postponed' %}<p role="status">{{ run.error }}</p>{% elif run.error %}<div class="notice notice-error" role="alert"><p>{{ run.error }}</p></div>{% endif %}
-{% set limited = run.data.get('daily_limit') %}{% if limited %}<p role="status">{{ limited }} song{{ ' was' if limited == 1 else 's were' }} left out of this playlist because the daily limit of added releases was reached. The rest was published.</p>{% endif %}
+{% set limited = run.data.get('daily_limit') %}{% if limited %}<p role="status">{{ limited }} song{{ ' was' if limited == 1 else 's were' }} left out of this playlist because the daily limit of added releases was reached. {% if run.state == "published" %}The rest was published.{% endif %}</p>{% endif %}
 {% if run.state in ['queued','generating','publishing'] %}<p role="status">Working in the background.<span data-reload-hint> Reload this page to see how far it is.</span></p>{% endif %}
 {% if run.data.selected is defined %}
-  <p>{{ run.data.selected|length }} tracks.{% if run.state == 'published' %} Open this playlist in your music app to listen.{% elif run.state == 'preview' %} Publish when you are ready to listen in your music app.{% endif %}</p>
+  {% if loop.first and definition.preset in ['on_repeat', 'rediscover', 'hidden_gems'] and not run.data.selected and prefs.stop_learning %}
+  <p><a href="{{ prefix }}/discovery/settings#ratings">Review learning settings</a></p>
+  {% endif %}
+  {% if run.data.get('clear_inbox') %}
+  <p>{% if run.state == 'published' %}Your inbox is empty.{% else %}No unheard songs remain. Publishing clears the playlist in your apps.{% endif %}</p>
+  {% elif run.state == 'preview' and run.data.get('short') %}
+  <div class="notice notice-warn" role="status">{{ shortfall(run.data.selected|length, run.data.definition.count, run.data.minimum, mix.playlist_id, run.data.get('empty_reason')) }}</div>
+  {% else %}
+  <p>{% if run.data.get('minimum') and run.data.get('definition') and run.data.selected|length < run.data.definition.count %}Found {{ run.data.selected|length }} of {{ run.data.definition.count }} songs. It takes {{ run.data.minimum }} to publish automatically.{% else %}{{ run.data.selected|length }} tracks.{% endif %}{% if run.state == 'published' %} Open this playlist in your music app to listen.{% elif run.state == 'preview' %} Publish when you are ready to listen in your music app.{% endif %}</p>
+  {% endif %}
   <details><summary>Track and release details</summary>
-  <p>{% if run.data.history_source == 'navidrome' %}Songs you last played in Navidrome since {{ run.data.history_from|day }}: {{ run.data.history_count }}, each counted with all its plays.{% if run.data.history_complete == false %} Only your most recently played albums were read in time.{% endif %}{% elif run.data.history_source == 'listenbrainz' %}Listens imported from ListenBrainz: {{ run.data.history_count }}, since {{ run.data.history_from|day }}.{% else %}Imported listens: {{ run.data.history_count }}, since {{ run.data.history_from|day }}.{% endif %} {{ run.data.skipped }} candidates were skipped because a recording could not be resolved confidently.</p>
-  <p>“Unfamiliar” means absent from your listening history. It does not establish that you have never heard the track.</p>
-  <p>Publishing catalog tracks can add their <strong>whole releases as placeholders</strong> or add missing tracks to a matched album. It does not download audio. A failed preparation can leave some releases added.</p>
+  {% if run.data.get("history_from") %}
+  {% set history_labels = {'shijhon': "Shijhon’s play log", 'navidrome': 'Navidrome', 'listenbrainz': 'ListenBrainz', 'lastfm': 'Last.fm'} %}
+  <p>{{ run.data.history_count }} listens since {{ run.data.history_from|day }} from {{ history_labels.get(run.data.get('history_source'), 'your listening history') }}.{% if run.data.get('history_complete') is false %} Only your most recently played albums were read in time.{% endif %}</p>
+  {% endif %}
+  {% if run.data.get('skipped') %}<p>{{ run.data.skipped }} candidates were skipped because a recording could not be resolved confidently.</p>{% endif %}
+  <p>{% if not definition.new_from_artists %}New artists are those missing from your listening history. {% endif %}Publishing adds nothing to Your library.</p>
 {% if run.data.releases is defined and run.data.releases %}
   <ul>{% for release in run.data.releases %}<li>{{ release.title }} · {{ release.artist }} · {{ release.tracks }} tracks in the catalog release</li>{% endfor %}</ul>
 {% endif %}
-  <ol class="mix-tracks">
-{% for track in run.data.selected %}
-    <li><div><strong>{{ track.title }}</strong> · {{ track.artist }}</div><div class="field-help">{{ track.album }}{% if track.unfamiliar %} · Unfamiliar{% endif %}{% if track.release %} · Catalog release may be added{% else %} · Already in library{% endif %}</div><p class="field-help">{{ track.reason }}</p></li>
-{% endfor %}
-  </ol>
   </details>
+  {% set current_run = loop.first and run.state in ['preview','published'] %}
+  {% if current_run %}{{ removed(preview_edits, run.id, prefix ~ '/playlists/' ~ mix.id ~ '/action') }}{% endif %}
+  {% if not current_run %}<details><summary>Songs in this selection</summary>{% endif %}
+  <ol class="mix-tracks discovery-tracks">
+  {% for track in run.data.selected %}
+    <li><div class="discovery-row">
+      <div class="home-track">
+        {{ item_cover("song", track.id, track.title) }}
+      <div class="discovery-copy">
+        <strong>{{ track.title }}</strong> · {{ track.artist }}
+        {% if track.get('album') %}<p class="field-help">{{ track.album }}{% if track.unfamiliar %} · New to you{% endif %}</p>{% endif %}
+        {% if track.get('reason') %}<p class="field-help">{{ track.reason }}</p>{% endif %}
+        {% if current_run and (track.id in leaves or track.id in hidden) %}<p class="field-help">Leaves at the next refresh.</p>{% endif %}
+      </div>
+      </div>
+      {% set pos = loop.index0 %}
+      {% call song_tools(track) %}
+        {% if current_run %}
+        <form method="post" action="{{ prefix }}/playlists/{{ mix.id }}/action">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="run" value="{{ run.id }}"><input type="hidden" name="position" value="{{ pos }}">
+          {% if run.data.get('preview_revision') %}<input type="hidden" name="revision" value="{{ run.data.preview_revision }}">{% endif %}
+          {% if preview_edits %}
+          <button class="btn-small" name="action" value="remove">Remove from this preview</button>
+          {% endif %}
+          {% if track.id in leaves %}<button class="btn-small" name="action" value="undo_leave">Undo</button>
+          {% elif track.id in hidden %}<a href="{{ prefix }}/discovery/taste#hidden">Hidden</a>
+          {% else %}<button class="btn-small" name="action" value="leave">Leave out of future refreshes</button>{% endif %}
+        </form>
+        {% endif %}
+      {% endcall %}
+    </div></li>
+  {% endfor %}
+  </ol>
+  {% if not current_run %}</details>{% endif %}
   <form class="form-actions" method="post" action="{{ prefix }}/playlists/{{ mix.id }}/action">
     <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="run" value="{{ run.id }}">
 {% if run.state == 'preview' %}
-    <button class="btn-primary" name="action" value="publish">Publish playlist</button>
+    {% if run.data.get('preview_revision') %}<input type="hidden" name="revision" value="{{ run.data.preview_revision }}">{% endif %}
+    {% if run.data.selected or run.data.get("clear_inbox") %}{{ publish(run.data) }}{% endif %}
+    {% if run.data.get('short') and run.data.get('loosen') %}<button name="action" value="loosen">{{ run.data.loosen }} and retry</button>{% endif %}
 {% if definition.cadence != 'manual' %}
-    <label class="mix-check"><input type="checkbox" name="enable" value="true"{% if mix.enabled or run.data.enable_after %} checked{% endif %}> Enable refreshes after publishing</label>
+    {% set refreshing = mix.enabled or run.data.get('enable_after') %}
+    <input type="hidden" name="original_refresh" value="{{ definition.cadence if refreshing else 'manual' }}">
+    {{ refresh(definition.cadence, refreshing, true) }}
 {% endif %}
     <button name="action" value="discard">Discard preview</button>
 {% elif run.state in ['uncertain','failed'] %}<button name="action" value="recheck">Retry publication</button>{% endif %}
@@ -216,15 +231,25 @@
 {% endif %}
   </div>
 </section>
+{% if reviewing and loop.first %}{{ manage_mix() }}{% endif %}
 {% endfor %}
 </div>
 <details class="more-settings"><summary><span class="more-title">Edit mix rules</span></summary>
-  <p class="group-help">Saving makes a new selection and publishes it, unless Review before publishing is on under Advanced settings.</p>
+  <p class="group-help">Saving makes a new selection and publishes it, unless Review before publishing is on.</p>
   <form class="rows playlist-form" method="post" action="{{ prefix }}/playlists/{{ mix.id }}">
     <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="version" value="{{ mix_version }}">
     {{ rules(rules_definition, rules_enabled) }}
     <div class="form-actions"><button class="btn-primary" data-direct-label="Save rules and publish" data-review-label="Save rules and preview">{{ 'Save rules and preview' if definition.review_before_publishing else 'Save rules and publish' }}</button></div>
   </form>
+  <details class="confirm playlist-forget">
+    <summary class="btn btn-danger btn-small">Delete this mix…</summary>
+    <div class="confirm-body"><p>Delete the mix and its history? The playlist stays in your music apps.</p>
+      <form method="post" action="{{ prefix }}/playlists/{{ mix.id }}/action">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="version" value="{{ mix_version }}">
+        <button class="btn-danger-fill" name="action" value="delete">Delete mix</button>
+      </form>
+    </div>
+  </details>
 </details>
 {% else %}
 <div class="page-head">
@@ -264,9 +289,15 @@
 </section>
 {% if connected %}
 <section class="group" id="yours" aria-labelledby="yours-title" data-live{% if live %} data-running data-live-every="5000"{% endif %}><div class="group-head"><h2 id="yours-title">Your playlists</h2>{% if listed %}<p class="group-meta">{{ listed|length }}{% if more %}+{% endif %}</p>{% endif %}</div>
-{% if listed %}<ul class="rows playlist-list playlist-all">{% for item in listed %}<li><a href="{{ prefix }}{{ item.href }}">{{ item.name }}</a><span class="tag">{{ item.made }}</span>{% if item.count %}<span>{{ item.count }} tracks</span>{% endif %}{% if item.state %}<span class="tag{{ ' tag-restart' if item.attention }}">{{ item.state }}</span>{% elif item.refreshes %}<span class="tag tag-set">{{ item.refreshes }}</span>{% endif %}{% if item.missing %}<span class="tag tag-restart">{{ item.missing }} not found</span>{% endif %}</li>{% endfor %}</ul>
-{% if more %}<p class="field-help">The newest {{ listed|length }} are listed.</p>{% endif %}
+{% if listed %}<ul class="rows playlist-list playlist-all">{% for item in listed %}<li><a href="{{ prefix }}{{ item.href }}">{{ item.name }}</a><span class="tag">{{ item.made }}</span>{% if item.count %}<span>{{ 'Up to ' if item.new_music }}{{ item.count }} tracks</span>{% endif %}{% if item.state %}<span class="tag{{ ' tag-restart' if item.attention }}">{{ item.state }}</span>{% elif item.refreshes %}<span class="tag tag-set">{{ item.refreshes }}</span>{% endif %}{% if item.missing %}<span class="tag tag-restart">{{ item.missing }} not found</span>{% endif %}</li>{% endfor %}</ul>
+{% if more %}<p class="field-help">Showing {{ listed|length }} playlists, with reviews first.</p>{% endif %}
 {% else %}<p class="empty">No playlists yet. {% if agent.on %}Ask your AI agent for one, or make one above.{% else %}Make one above.{% endif %}</p>{% endif %}
+{% if previous is not none or following is not none %}
+<nav class="form-actions" aria-label="More playlists">
+  {% if previous is not none %}<a class="btn" href="{{ prefix }}/playlists?offset={{ previous }}#yours">Previous</a>{% endif %}
+  {% if following is not none %}<a class="btn" href="{{ prefix }}/playlists?offset={{ following }}#yours">Next</a>{% endif %}
+</nav>
+{% endif %}
 </section>
 {% set ai_word = 'Server AI' if describing == 'ready' and ai_mode == 'shared' else 'Private AI' if describing == 'ready' and ai_mode == 'keep' else 'No AI' if describing == 'off' else '' %}
 <details class="more-settings playlist-settings" id="settings"><summary><span class="more-title">Connection and AI settings</span><span class="more-changed">Connected as {{ user }}{% if listens_source == 'lastfm' and history_user %} · Last.fm {{ history_user }}{% elif listens_source == 'listenbrainz' and listenbrainz_user %} · ListenBrainz {{ listenbrainz_user }}{% endif %}{% if ai_word %} · {{ ai_word }}{% endif %}</span></summary>

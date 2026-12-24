@@ -24,6 +24,7 @@ from typing import Any
 import anyio
 from async_lru import alru_cache
 
+from shijhon.catalog import base
 from shijhon.catalog.artwork import ArtworkIndex, raster_type
 from shijhon.catalog.base import (
     Catalog,
@@ -135,6 +136,12 @@ class CachedCatalog:
         self.top_songs = _noting(
             _one(alru_cache(maxsize=maxsize, ttl=ttl)(self._top_songs)), listed
         )
+        self.similar_artists = _noting(
+            _one(alru_cache(maxsize=maxsize, ttl=ttl)(self._similar_artists)), index.artists
+        )
+        self.similar_songs = _noting(
+            _one(alru_cache(maxsize=maxsize, ttl=ttl)(self._similar_songs)), listed
+        )
         # Failures are not cached: a later search asks again.
         self.artists_of = _one(alru_cache(maxsize=maxsize, ttl=ttl)(self._artists_of))
         # Images are larger: fewer are kept (clients' covers are kept on disk).
@@ -149,6 +156,8 @@ class CachedCatalog:
                 "artist",
                 "artist_releases",
                 "top_songs",
+                "similar_artists",
+                "similar_songs",
                 "artists_of",
                 "artwork",
             ):
@@ -306,6 +315,15 @@ class CachedCatalog:
     ) -> dict[str, tuple[CatalogRef, ...]]:
         lookup = getattr(self.inner, "artists_of", None)
         return await lookup(songs, albums) if lookup is not None else {}
+
+    async def discovery_kinds(self) -> Kinds:
+        return await base.discovery_kinds(self.inner)
+
+    async def _similar_artists(self, artist_id: str, limit: int) -> tuple[CatalogArtist, ...]:
+        return await base.similar_artists(self.inner, await self._real_artist(artist_id), limit)
+
+    async def _similar_songs(self, song_id: str, limit: int) -> tuple[CatalogTrack, ...]:
+        return await base.similar_songs(self.inner, song_id, limit)
 
     async def _top_songs(self, artist_id: str, limit: int = 10) -> tuple[CatalogTrack, ...]:
         lookup = getattr(self.inner, "top_songs", None)

@@ -199,9 +199,6 @@ LIVE: dict[tuple[str, str], tuple[Target, ...]] = {
     ("catalog", "new_releases_days"): (
         Target("new_releases.days", _same("new_releases_days"), optional=True),
     ),
-    ("catalog", "new_releases_most_played"): (
-        Target("new_releases.most_played", _same("new_releases_most_played"), optional=True),
-    ),
     ("catalog", "new_releases_artists_per_day"): (
         Target(
             "new_releases.artists_per_day", _same("new_releases_artists_per_day"), optional=True
@@ -246,6 +243,7 @@ LIVE: dict[tuple[str, str], tuple[Target, ...]] = {
             "usage_export",
             "import_review",
             "playlist_refresh",
+            "short_mix",
             "snapshot_skipped",
         )
     },

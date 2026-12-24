@@ -12,6 +12,7 @@ from shijhon.artist_lists.names import (
     maybe_joined,
     one_of,
     split,
+    split_around,
 )
 
 WIDE = "\uff2c\uff55\uff4d\uff45\uff4e"  # "Lumen" in full-width letters
@@ -203,3 +204,35 @@ def test_a_split_is_proposed_for_a_bounded_number_of_names_and_characters() -> N
     long = "A" * (SPLIT_TEXT - 4) + " & B"
     assert split(long) == ["A" * (SPLIT_TEXT - 4), "B"]
     assert split("A" + long) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "expected"),
+    [
+        ("Kali Fen & Orrin Pike", "Kali Fen", ["Kali Fen", "Orrin Pike"]),
+        ("Kali Fen & Orrin Pike", "orrin pike", ["Kali Fen", "Orrin Pike"]),
+        ("Rook Tam x Ivy Sel", "Ivy Sel", ["Rook Tam", "Ivy Sel"]),
+        ("Rook Tam with Ivy Sel and Cora", "Ivy Sel", ["Rook Tam", "Ivy Sel", "Cora"]),
+        ("Mira Dune,Kael Tor", "Kael Tor", ["Mira Dune", "Kael Tor"]),
+        # Cut around the name alone: the rest stays whole, a band or not.
+        ("Kali Fen, Salt, Ash & Ember", "Kali Fen", ["Kali Fen", "Salt, Ash & Ember"]),
+        # A word beside punctuation, and punctuation beginning a name, stay in it.
+        ("Malcolm Ivo X & Bell", "Bell", ["Malcolm Ivo X", "Bell"]),
+        ("Bell & X Ravens", "Bell", ["Bell", "X Ravens"]),
+        ("Ash & +44", "Ash", ["Ash", "+44"]),
+        ("Tyler Quill\\, The Maker & Kali Fen", "Kali Fen", ["Tyler Quill, The Maker", "Kali Fen"]),
+        # Not one of several names: the whole text, a part of a name, or absent.
+        ("Quill & Marrow", "Quill & Marrow", None),
+        ("Salt, Ash & Ember", "SALT, ASH & EMBER", None),
+        ("Ashen Vale & Bell", "Ash", None),
+        ("Kali Fen & Orrin Pike", "Sol Fen", None),
+        ("Ash & ash", "Ash", None),
+        ("Ash & Bell", "", None),
+    ],
+)
+def test_a_joined_text_cut_around_one_of_its_names(
+    text: str, name: str, expected: list[str] | None
+) -> None:
+    assert split_around(text, name) == expected
+    if expected is not None:  # (cut only where the name is one of several)
+        assert one_of(text, name)

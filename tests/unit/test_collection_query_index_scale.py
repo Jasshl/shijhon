@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -17,15 +18,18 @@ import anyio
 import pytest
 
 from shijhon.collection.contracts import REAL_AUDIO
-from shijhon.collection.policy import (
-    builtin_profile_id,
-    chosen_albums,
-    original_albums,
-    shijhon_albums,
+from shijhon.collection.policy import kept_albums, levels, library_profile_id
+from shijhon.collection.query_index import (
+    Binding,
+    Budgets,
+    IndexPending,
+    QueryIndex,
+    SourcePage,
+    favorite_artist_row,
 )
-from shijhon.collection.query_index import Binding, Budgets, IndexPending, QueryIndex, SourcePage
 from shijhon.proxy.params import RestCall
 from shijhon.store import apply_migrations
+from tests.unit.database import seed_database
 
 LIBRARY = "1"
 GENERATION = "gen"
@@ -67,6 +71,7 @@ def track(n: int, *, album: int, artist: int, original: bool) -> tuple[Any, ...]
 def library(path: Path, songs: int = 90, *, seed: int = 11) -> dict[str, list[str]]:
     """An invented library in which every rule of the policy holds a few albums."""
     rnd = random.Random(seed)
+    seed_database(path)
     with closing(sqlite3.connect(path)) as conn, conn:
         apply_migrations(conn)
         conn.execute(
@@ -90,15 +95,29 @@ def library(path: Path, songs: int = 90, *, seed: int = 11) -> dict[str, list[st
                     (OWNER, LIBRARY, t[1]),
                 )
             if not t[14] and rnd.random() < 0.1:
+                # A play (activity) and an explicit add of its album.
                 conn.execute(
                     "INSERT INTO collection_history(owner_id,library_id,track_key,added_at,"
                     "activity) VALUES (?,?,?,1,1)",
                     (OWNER, LIBRARY, t[1]),
                 )
+                conn.execute(
+                    "INSERT OR IGNORE INTO collection_reasons(owner_id,library_id,reason,item,at)"
+                    " VALUES (?,?,'add',?,1)",
+                    (OWNER, LIBRARY, t[3]),
+                )
         conn.execute(
             "INSERT INTO collection_favorites VALUES (?,?,'album','al4')", (OWNER, LIBRARY)
         )
         conn.execute("INSERT INTO collection_favorites VALUES (?,?,'song','s36')", (OWNER, LIBRARY))
+        conn.execute(
+            "INSERT INTO collection_favorites VALUES (?,?,'artist','ar5')", (OWNER, LIBRARY)
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO collection_reasons(owner_id,library_id,reason,item,at)"
+            " VALUES (?,?,'add','release12',1)",
+            (OWNER, LIBRARY),
+        )
         conn.execute(
             "INSERT INTO collection_profiles(id,owner_id,kind,name,base_original,created)"
             " VALUES ('custom-one',?,'custom','Hand picked',0,1)",
@@ -114,7 +133,7 @@ def library(path: Path, songs: int = 90, *, seed: int = 11) -> dict[str, list[st
             conn.execute(
                 "INSERT INTO collection_membership(owner_id,profile_id,library_id,track_key,"
                 "saved,revision,last_operation) VALUES (?,?,?,?,?,1,'')",
-                (OWNER, builtin_profile_id(OWNER, "all"), LIBRARY, key, saved),
+                (OWNER, library_profile_id(OWNER), LIBRARY, key, saved),
             )
     return {
         "song": [f"s{n}" for n in range(songs)],
@@ -176,14 +195,25 @@ def revisions(path: Path) -> dict[str, int]:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("mode", [None, "all", "original", "saved", REAL_AUDIO])
+@pytest.mark.parametrize("mode", [None, "any", "custom", REAL_AUDIO])
 @pytest.mark.parametrize("kind", ["song", "album", "artist"])
 async def test_the_kept_selection_answers_as_the_policy_does(
     tmp_path: Path, kind: str, mode: Any
 ) -> None:
-    """Whatever a read keeps, its pages and statistics are those of the policy read live."""
+    """Whatever a read keeps, its pages and statistics are those of the policy read live:
+    Your library with either albums list, a custom library, real audio."""
     collection = tmp_path / "collection.sqlite3"
     ids = library(collection)
+    if mode in ("any", "custom"):
+        active = "custom-one" if mode == "custom" else "library"
+        edit(
+            collection,
+            "INSERT INTO collection_preferences VALUES (?,?,0,?)",
+            OWNER,
+            active,
+            "any" if mode == "any" else "whole",
+        )
+        mode = None
     async with anyio.create_task_group() as group:
         index = QueryIndex(tmp_path / "cache" / "db", collection, group.start_soon)
         key = await index.ensure(BINDING, kind, source(rows_of(kind, ids[kind])), valid)
@@ -234,8 +264,16 @@ async def test_the_kept_selection_answers_as_the_policy_does(
         (
             "INSERT INTO collection_membership(owner_id,profile_id,library_id,track_key,saved,"
             "revision,last_operation) VALUES (?,?,?,'k12',1,1,'')",
-            (OWNER, builtin_profile_id(OWNER, "all"), LIBRARY),
+            (OWNER, library_profile_id(OWNER), LIBRARY),
         ),
+        (
+            "INSERT INTO collection_reasons(owner_id,library_id,reason,item,at)"
+            " VALUES (?,?,'add','release3',1)",
+            (OWNER, LIBRARY),
+        ),
+        ("DELETE FROM collection_reasons WHERE reason='add'", ()),
+        ("INSERT INTO collection_favorites VALUES (?,?,'song','s18')", (OWNER, LIBRARY)),
+        ("UPDATE collection_preferences SET album_list='any'", ()),
         ("UPDATE collection_membership SET saved=1 WHERE track_key='k0'", ()),
         ("UPDATE collection_library_policy SET mode='personal',setup_id='x'", ()),
         ("UPDATE collection_preferences SET active_profile_id='custom-one'", ()),
@@ -246,7 +284,7 @@ async def test_every_change_of_what_decides_a_selection_shows_in_the_next_read(
 ) -> None:
     collection = tmp_path / "collection.sqlite3"
     ids = library(collection)
-    edit(collection, "INSERT INTO collection_preferences VALUES (?,'all',0)", OWNER)
+    edit(collection, "INSERT INTO collection_preferences VALUES (?,'library',0,'whole')", OWNER)
     async with anyio.create_task_group() as group:
         index = QueryIndex(tmp_path / "cache" / "db", collection, group.start_soon)
         key = await index.ensure(BINDING, "song", source(rows_of("song", ids["song"])), valid)
@@ -271,11 +309,19 @@ def test_the_revisions_count_each_writer_and_leave_out_what_decides_nothing(
     library(collection)
     owner = "owner:" + OWNER
     before = revisions(collection)
-    # A song played before: its recorded activity is rewritten with the same value.
+    # Activity (plays, ratings...) decides nothing: Listen and Rate keep no music.
     edit(collection, "UPDATE collection_history SET activity=1,catalog_data='{\"a\":1}'")
+    edit(collection, "UPDATE collection_history SET activity=0,played_at=5")
     edit(collection, "UPDATE collection_tracks SET title='Another title'")
     assert revisions(collection) == before
-    edit(collection, "UPDATE collection_history SET activity=0")
+    # An explicit add does.
+    edit(
+        collection,
+        "INSERT INTO collection_reasons(owner_id,library_id,reason,item,at)"
+        " VALUES (?,?,'add','release1',2)",
+        OWNER,
+        LIBRARY,
+    )
     after = revisions(collection)
     assert after[owner] > before[owner] and after[""] == before[""]
     edit(collection, "UPDATE collection_tracks SET present=0 WHERE song_id='s0'")
@@ -326,12 +372,12 @@ async def test_a_page_runs_as_many_statements_however_many_items_it_lists(
     async with anyio.create_task_group() as group:
         index = QueryIndex(tmp_path / "cache" / "db", collection, group.start_soon)
         key = await index.ensure(BINDING, kind, source(rows_of(kind, ids[kind])), valid)
-        await index.page(key, BINDING, kind, "all", 0, 1)
+        await index.page(key, BINDING, kind, None, 0, 1)
         statements = count_statements(index, monkeypatch)
 
         async def statements_of(limit: int) -> int:
             statements.clear()
-            page = await index.page(key, BINDING, kind, "all", 0, limit, artist_count_role="x")
+            page = await index.page(key, BINDING, kind, None, 0, limit, artist_count_role="x")
             assert len(page.rows) == limit
             return len(statements)
 
@@ -374,8 +420,10 @@ async def test_a_changed_selection_does_not_wait_long_for_a_busy_writer(tmp_path
             group.start_soon,
             budgets=Budgets(selection_wait_seconds=0.01),
         )
+        # (The favorite album alone keeps its songs.)
+        edit(collection, "DELETE FROM collection_reasons WHERE item='release4'")
         key = await index.ensure(BINDING, "song", source(rows_of("song", ids["song"])), valid)
-        before = await index.page(key, BINDING, "song", "original", 0, 500)
+        before = await index.page(key, BINDING, "song", None, 0, 500)
         edit(collection, "DELETE FROM collection_favorites WHERE item_id='al4'")
         release = anyio.Event()
 
@@ -386,7 +434,7 @@ async def test_a_changed_selection_does_not_wait_long_for_a_busy_writer(tmp_path
         group.start_soon(write)
         await anyio.wait_all_tasks_blocked()
         with anyio.fail_after(1):
-            after = await index.page(key, BINDING, "song", "original", 0, 500)
+            after = await index.page(key, BINDING, "song", None, 0, 500)
         release.set()
         assert after.total == before.total - 5  # the favorite album's songs, exactly
         await index.close()
@@ -416,7 +464,12 @@ async def test_a_list_takes_its_rows_from_a_kept_order_only_while_that_order_sta
         assert changed.total == first.total - 1
         assert changed.rows[0]["id"] != first.rows[0]["id"]
         statements.clear()
-        assert (await index.page(key, BINDING, "song", "original", 0, 10)).total < changed.total
+        edit(
+            collection,
+            "INSERT INTO collection_preferences VALUES (?,'custom-one',0,'whole')",
+            OWNER,
+        )
+        assert (await index.page(key, BINDING, "song", None, 0, 10)).total < changed.total
         assert any("visible" in statement for statement in statements)
         await index.close()
         group.cancel_scope.cancel()
@@ -832,23 +885,25 @@ def test_each_rule_of_a_selection_finds_its_songs_by_the_index_made_for_it(tmp_p
     path = tmp_path / "collection.sqlite3"
     library(path)
     with closing(sqlite3.connect(path)) as conn, conn:
-        conn.execute("INSERT INTO collection_carryover_owner VALUES (1,?,'listener',1)", (OWNER,))
-        conn.execute("INSERT INTO collection_carryover VALUES ('release1')")
-        for rule in (
-            original_albums(OWNER, LIBRARY),
-            shijhon_albums(OWNER, LIBRARY),
-            chosen_albums(OWNER, LIBRARY, "all"),
+        song = levels(OWNER, LIBRARY, song_expression="t.song_id")
+        for sql, params in (
+            (kept_albums(OWNER, LIBRARY).sql, kept_albums(OWNER, LIBRARY).params),
+            (
+                f"SELECT ({song.sql}) FROM collection_tracks t WHERE t.song_id='s1'",  # noqa: S608
+                song.params,
+            ),
         ):
-            for row in conn.execute("EXPLAIN QUERY PLAN " + rule.sql, rule.params):
+            for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params):
                 assert "collection_tracks_cover" not in row[3], row[3]
         plan = " ".join(
             row[3]
             for row in conn.execute(
-                "EXPLAIN QUERY PLAN " + shijhon_albums(OWNER, LIBRARY).sql,
-                shijhon_albums(OWNER, LIBRARY).params,
+                "EXPLAIN QUERY PLAN " + kept_albums(OWNER, LIBRARY).sql,
+                kept_albums(OWNER, LIBRARY).params,
             )
         )
-        assert "collection_tracks_release" in plan
+        assert "collection_tracks_release" in plan, plan
+        assert "SCAN" not in plan.replace("SCAN CONSTANT ROW", ""), plan
         cover = (
             "EXPLAIN QUERY PLAN SELECT 1 FROM collection_tracks WHERE library_id=?"
             " AND present=1 AND json_extract(metadata,'$.coverArt')=?"
@@ -965,20 +1020,311 @@ async def test_a_reused_connection_keeps_nothing_of_the_read_before(tmp_path: Pa
     budgets = Budgets(read_workers=1)
     async with anyio.create_task_group() as group:
         index = QueryIndex(tmp_path / "cache" / "db", collection, group.start_soon, budgets=budgets)
-        first = SourcePage(rows_of("song", ["s10", "s11"]), 2, complete=True)
-        second = SourcePage(rows_of("song", ["s12"]), 1, complete=True)
-        assert [row["id"] for row in (await index.live_page(BINDING, "all", "song", first)).rows]
-        await index.count(BINDING, "all")
+        first = SourcePage(rows_of("song", ["s20", "s21"]), 2, complete=True)
+        second = SourcePage(rows_of("song", ["s22"]), 1, complete=True)
+        assert [row["id"] for row in (await index.live_page(BINDING, None, "song", first)).rows]
+        await index.count(BINDING, None)
         assert len(index._idle) == 1
         kept = index._idle[0]
         assert not kept.in_transaction
-        again = await index.live_page(BINDING, "all", "song", second)
+        again = await index.live_page(BINDING, None, "song", second)
         assert index._idle == [kept]
-        assert len(again.rows) <= 1 and all(row["id"] == "s12" for row in again.rows)
+        assert len(again.rows) <= 1 and all(row["id"] == "s22" for row in again.rows)
         # What was committed in the meantime is seen by the next read on it.
-        before = await index.count(BINDING, "all")
-        edit(collection, "UPDATE collection_tracks SET present=0 WHERE song_id='s12'")
-        assert await index.count(BINDING, "all") == before - 1
+        before = await index.count(BINDING, None)
+        edit(collection, "UPDATE collection_tracks SET present=0 WHERE song_id='s22'")
+        assert await index.count(BINDING, None) == before - 1
         await index.close()
         assert index._idle == []
+        group.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("album_list", ["whole", "any"])
+async def test_a_favorite_artist_of_a_compilation_or_a_collaboration_is_listed(
+    tmp_path: Path, album_list: str
+) -> None:
+    """Nothing kept: a favorite artist credited only on a compilation's song (arB) or as
+    a collaborator (arD) is in the artist index with every album kept whole, by its own
+    ID - read live and from the kept selection alike - and not with every album with a
+    song kept (the artists of the songs kept). So is one credited on no song while
+    Navidrome has its entry in the library's folder (arN), until it is taken back; one
+    it had no entry of at the last read (arE) is not."""
+    collection = tmp_path / "collection.sqlite3"
+    songs = [  # (song, album, album artist, its artists)
+        ("s0", "al0", "arV", ["arA"]),
+        ("s1", "al0", "arV", ["arB"]),
+        ("s2", "al1", "arC", ["arC", "arD"]),
+    ]
+    with closing(sqlite3.connect(collection)) as conn, conn:
+        apply_migrations(conn)
+        conn.execute(
+            "INSERT INTO collection_library_policy VALUES (?,'personal',1,NULL)", [LIBRARY]
+        )
+        conn.execute(
+            "INSERT INTO collection_index VALUES (?,?,'ready',3,1,'')", (LIBRARY, GENERATION)
+        )
+        for n, (song, album, album_artist, people) in enumerate(songs):
+            row = list(track(n, album=0, artist=0, original=False))
+            row[2], row[3], row[4], row[5] = song, "release-" + album, album, album_artist
+            row[13] = json.dumps(
+                {
+                    "albumArtistId": album_artist,
+                    "participants": {
+                        "albumartist": [{"id": album_artist}],
+                        "artist": [{"id": person} for person in people],
+                    },
+                }
+            )
+            conn.execute(
+                "INSERT INTO collection_tracks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row
+            )
+        for artist in ("arB", "arD", "arN", "arE"):
+            conn.execute(
+                "INSERT INTO collection_favorites VALUES (?,?,'artist',?)", (OWNER, LIBRARY, artist)
+            )
+        for artist in ("arB", "arD", "arN"):
+            conn.execute(
+                'INSERT INTO collection_artist_stars VALUES (?,?,?,\'{"name":"Fan"}\')',
+                (OWNER, LIBRARY, artist),
+            )
+        conn.execute(
+            "INSERT INTO collection_preferences VALUES (?,'library',0,?)", (OWNER, album_list)
+        )
+    # The native index lists album artists; Visibility adds the favorites to it.
+    rows = rows_of("artist", ["arV", "arC"]) + [
+        {**row, "__favorite": 1} for row in rows_of("artist", ["arB", "arD", "arN", "arE"])
+    ]
+    async with anyio.create_task_group() as group:
+        index = QueryIndex(tmp_path / "cache" / "db", collection, group.start_soon)
+        key = await index.ensure(BINDING, "artist", source(rows), valid)
+
+        def read(*, live: bool) -> set[str]:
+            def work(conn: sqlite3.Connection, view: Any) -> set[str]:
+                page = index._page(
+                    conn, view, key, BINDING, "artist", None, 0, 100, artist_role="albumartist"
+                )
+                return {str(r["id"]) for r in page.rows}
+
+            return index._in_snapshot(BINDING, None, work, live)
+
+        assert await index._read(BINDING, None, lambda conn, view: view.identity) is not None
+        expected = {"arB", "arD", "arN"} if album_list == "whole" else set()
+        assert read(live=True) == read(live=False) == expected
+        edit(collection, "DELETE FROM collection_favorites WHERE item_id='arN'")
+        assert read(live=True) == expected - {"arN"}
+        await index.close()
+        group.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_a_selection_written_into_a_full_cache_makes_its_room_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The selection's songs and favorited artists are counted before they are written,
+    so older lists make room for them instead of the write running out of it."""
+    collection = tmp_path / "collection.sqlite3"
+    ids = library(collection, songs=3000)
+    path = tmp_path / "cache" / "db"
+    rows = rows_of("song", ids["song"])
+    async with anyio.create_task_group() as group:
+        index = QueryIndex(path, collection, group.start_soon)
+        await index.ensure(BINDING, "first", source(rows), valid)
+        await index.ensure(BINDING, "second", source(rows), valid)
+        await index.close()
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            used = conn.execute("PRAGMA page_count").fetchone()[0]
+            size = conn.execute("PRAGMA page_size").fetchone()[0]
+        index = QueryIndex(
+            path, collection, group.start_soon, budgets=Budgets(bytes=(4 << 20) + used * size)
+        )
+        asked: list[int] = []
+        room = index._room
+
+        def counted(conn: sqlite3.Connection, incoming: int, keep: Any = ()) -> None:
+            asked.append(incoming)
+            room(conn, incoming, keep)
+
+        monkeypatch.setattr(index, "_room", counted)
+        # A changed choice: the selection is written again, every song of it.
+        edit(
+            collection,
+            "INSERT INTO collection_favorites VALUES (?,?,'album','al7')",
+            OWNER,
+            LIBRARY,
+        )
+        kept = await index._read(BINDING, None, lambda conn, view: view.identity)
+        assert kept is not None
+        with closing(sqlite3.connect(path)) as conn:
+            songs = conn.execute("SELECT count(*) FROM selected_songs").fetchone()[0]
+            artists = conn.execute("SELECT count(*) FROM selected_artists").fetchone()[0]
+        assert songs and artists
+        assert (songs + artists) * 128 in asked
+        await index.close()
+        group.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_an_unchanged_selection_kept_again_in_a_full_cache_keeps_the_list_read(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A changed revision with the same selected songs needs no room: the selection is
+    kept again in a cache with none left. The list being read is never what makes room
+    for a selection."""
+    collection = tmp_path / "collection.sqlite3"
+    ids = library(collection, songs=3000)
+    path = tmp_path / "cache" / "db"
+    async with anyio.create_task_group() as group:
+        index = QueryIndex(path, collection, group.start_soon)
+        key = await index.ensure(BINDING, "songs", source(rows_of("song", ids["song"])), valid)
+        before = await index.page(key, BINDING, "song", None, 0, 100)
+
+        def state() -> tuple[int, int, int]:
+            with closing(index._connect()) as conn:
+                return (
+                    conn.execute("PRAGMA page_count").fetchone()[0],
+                    conn.execute("SELECT count(*) FROM queries").fetchone()[0],
+                    conn.execute("SELECT count(*) FROM selected_songs").fetchone()[0],
+                )
+
+        used, _, selected = state()
+        assert selected > 1000
+        with closing(index._connect()) as conn:
+            size = conn.execute("PRAGMA page_size").fetchone()[0]
+        # The cache limit is now the cache's size: no room left at all.
+        index.budgets = replace(index.budgets, bytes=(4 << 20) + used * size)
+        stamp = revisions(collection)
+        # Favorited and unfavorited again: a new revision, the same songs.
+        edit(
+            collection,
+            "INSERT INTO collection_favorites VALUES (?,?,'album','al9')",
+            OWNER,
+            LIBRARY,
+        )
+        edit(collection, "DELETE FROM collection_favorites WHERE item_id='al9'")
+        assert revisions(collection) != stamp
+        caplog.set_level("WARNING")
+        after = await index.page(key, BINDING, "song", None, 0, 100)
+        assert "could not be kept" not in caplog.text
+        assert [r["id"] for r in after.rows] == [r["id"] for r in before.rows]
+        assert after.total == before.total
+        assert state()[1:] == (1, selected)
+        with closing(index._connect()) as conn:
+            kept = conn.execute("SELECT stamp FROM selections").fetchone()[0]
+            assert kept == index._stamp(conn, OWNER, None)
+        # A changed choice that does need room the cache cannot give without the list
+        # being read: the read works the selection out itself, and the list stays.
+        edit(
+            collection,
+            "INSERT INTO collection_favorites VALUES (?,?,'album','al7')",
+            OWNER,
+            LIBRARY,
+        )
+        changed = await index.page(key, BINDING, "song", None, 0, 3000)
+        assert "could not be kept" in caplog.text
+        assert {"s35", "s39"} <= {r["id"] for r in changed.rows}
+        assert state()[1] == 1
+        await index.close()
+        group.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_an_add_verified_again_under_another_album_moves_the_kept_album(
+    tmp_path: Path,
+) -> None:
+    """The same release added again, Navidrome showing it as another album: the warm
+    answer follows at once, as the live one does; added again as the same album, nothing
+    is worked out again."""
+    collection = tmp_path / "collection.sqlite3"
+    ids = library(collection)
+    edit(collection, "INSERT INTO collection_preferences VALUES (?,'library',0,'whole')", OWNER)
+    upsert = (
+        "INSERT INTO collection_reasons(owner_id,library_id,reason,item,at,album_id)"
+        " VALUES (?,?,'add','demo:rebound',2,?) ON CONFLICT DO UPDATE SET at=excluded.at,"
+        "album_id=excluded.album_id,via=''"
+    )
+    async with anyio.create_task_group() as group:
+        index = QueryIndex(tmp_path / "cache" / "db", collection, group.start_soon)
+        key = await index.ensure(BINDING, "album", source(rows_of("album", ids["album"])), valid)
+
+        async def shown() -> set[str]:
+            warm = {r["id"] for r in (await index.page(key, BINDING, "album", None, 0, 500)).rows}
+
+            def live(conn: sqlite3.Connection, view: Any) -> Any:
+                page = index._page(conn, view, key, BINDING, "album", None, 0, 500)
+                return {r["id"] for r in page.rows}
+
+            assert warm == await anyio.to_thread.run_sync(
+                index._in_snapshot, BINDING, None, live, True
+            )
+            return warm
+
+        first, second = sorted(set(ids["album"]) - await shown())[:2]
+        edit(collection, upsert, OWNER, LIBRARY, first)
+        assert first in await shown()
+        stamp = revisions(collection)
+        edit(collection, upsert, OWNER, LIBRARY, first)
+        assert revisions(collection) == stamp
+        edit(collection, upsert, OWNER, LIBRARY, second)
+        assert revisions(collection) != stamp
+        after = await shown()
+        assert second in after and first not in after
+        await index.close()
+        group.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_favorited_artists_come_with_navidrome_s_entries(tmp_path: Path) -> None:
+    """The favorited artists the artists list adds are those Navidrome had in the
+    library's folder at the last read, with its entry of each (its name, sort name, roles
+    and when it was favorited), however many songs the account favorited (17,000 here);
+    one credited on no song is among them. A favorite without an entry is not."""
+    collection = tmp_path / "collection.sqlite3"
+    native = {
+        "name": "Bright Lane",
+        "sortName": "bright lane",
+        "starred": "2024-01-02T03:04:05Z",
+        "roles": ["artist", "maincredit"],
+        "artistImageUrl": "http://elsewhere/picture",
+    }
+    with closing(sqlite3.connect(collection)) as conn, conn:
+        apply_migrations(conn)
+        conn.execute(
+            "INSERT INTO collection_library_policy VALUES (?,'personal',1,NULL)", [LIBRARY]
+        )
+        conn.executemany(
+            "INSERT INTO collection_favorites VALUES (?,?,'song',?)",
+            [(OWNER, LIBRARY, f"starred-song-{n}") for n in range(17000)],
+        )
+        for artist in ("arB", "arD", "nowhere"):
+            conn.execute(
+                "INSERT INTO collection_favorites VALUES (?,?,'artist',?)", (OWNER, LIBRARY, artist)
+            )
+        conn.execute(
+            "INSERT INTO collection_artist_stars VALUES (?,?,'arB',?)",
+            (OWNER, LIBRARY, json.dumps(native)),
+        )
+        conn.execute(
+            "INSERT INTO collection_artist_stars VALUES (?,?,'arD','{\"name\":\"Dune Hollow\"}')",
+            (OWNER, LIBRARY),
+        )
+    async with anyio.create_task_group() as group:
+        index = QueryIndex(tmp_path / "cache" / "db", collection, group.start_soon)
+        found = dict(await index.favorite_artists(BINDING))
+        assert set(found) == {"arB", "arD"}
+        assert favorite_artist_row("arB", found["arB"]) == {
+            "id": "arB",
+            "coverArt": "ar-arB",
+            "albumCount": 0,
+            **{k: v for k, v in native.items() if k != "artistImageUrl"},
+        }
+        assert favorite_artist_row("arD", found["arD"]) == {
+            "id": "arD",
+            "coverArt": "ar-arD",
+            "albumCount": 0,
+            "name": "Dune Hollow",
+        }
+        assert favorite_artist_row("arX", "{}") is None  # no name: not listed
+        await index.close()
         group.cancel_scope.cancel()

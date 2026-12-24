@@ -409,7 +409,17 @@ class Usage:
     def __init__(self, navidrome: sqlite3.Connection) -> None:
         self.navidrome = navidrome
         self._queued: set[str] | None = None
-        self._shared: set[str] | None = None
+        self._shared: dict[float | None, set[str]] = {}
+        self._columns: dict[str, set[str]] = {}
+
+    def has(self, table: str, column: str) -> bool:
+        """Whether the records have this column (an export of an older format, or another
+        Navidrome schema, may not)."""
+        if table not in self._columns:
+            self._columns[table] = {
+                str(r[1]) for r in self.navidrome.execute(f"PRAGMA table_info({table})")
+            }
+        return column in self._columns[table]
 
     def queued(self) -> set[str]:
         if self._queued is None:
@@ -420,14 +430,20 @@ class Usage:
             }
         return self._queued
 
-    def shared(self) -> set[str]:
-        if self._shared is None:
-            self._shared = {
+    def shared(self, at: float | None = None) -> set[str]:
+        """What is shared; ``at``: by the shares that have not expired by then (records
+        without share expiry, an export of an older format: every share)."""
+        if at is not None and not self.has("share", "expires_at"):
+            at = None
+        if at not in self._shared:
+            query = "SELECT resource_ids" + (", expires_at" if at is not None else "")
+            self._shared[at] = {
                 item.strip()
-                for (resources,) in self.navidrome.execute("SELECT resource_ids FROM share")
-                for item in str(resources or "").split(",")
+                for row in self.navidrome.execute(query + " FROM share")
+                if at is None or _unexpired(row[1], at)
+                for item in str(row[0] or "").split(",")
             }
-        return self._shared
+        return self._shared[at]
 
     def in_use(
         self,
@@ -436,6 +452,8 @@ class Usage:
         *,
         album_since: float | None = None,
         album_plays: bool = False,
+        played_since: float | None = None,
+        now: float | None = None,
     ) -> list[str]:
         """Why these songs must stay: any user's favorite, rating or play of them (also
         one taken back: Navidrome keeps a song's record of it), a playlist entry, a play
@@ -443,9 +461,18 @@ class Usage:
         playlist holding them). ``album_since``: also a favorite or rating of their album
         given after then, also one taken back (0: any time, and any record of the album) -
         the album's ID as recorded and as Navidrome has the songs - and, with
-        ``album_plays``, the album's plays (a catalog album's are its songs')."""
+        ``album_plays``, the album's plays (a catalog album's are its songs').
+
+        ``played_since`` (the cleanup's reading): only what lasts now counts - a current
+        favorite (of the album too, whenever it was given), a rating of 2 or more, a play
+        or scrobble since then, and the playlist entries, play queues, bookmarks and the
+        shares there are that have not expired by ``now``; nothing taken back, and no
+        one-star rating. Records without scrobble times or share expiry (a usage export of
+        format 1, made before an upgrade) count every scrobble as recent and every share
+        as current: they keep a release rather than take it out."""
         if not songs:
             return []
+        current = played_since is not None
         navidrome = self.navidrome
         navidrome.execute("CREATE TEMP TABLE IF NOT EXISTS usage_ids (id TEXT PRIMARY KEY)")
         navidrome.execute("DELETE FROM usage_ids")
@@ -454,33 +481,79 @@ class Usage:
             "SELECT 1 FROM annotation WHERE item_type = 'media_file'"
             " AND item_id IN (SELECT id FROM usage_ids)"
         )
+
+        def played() -> bool:
+            if played_since is None:
+                return bool(
+                    navidrome.execute(
+                        annotated + " AND (play_count > 0 OR play_date IS NOT NULL) LIMIT 1"
+                    ).fetchone()
+                )
+            dates = navidrome.execute(
+                "SELECT play_date FROM annotation WHERE item_type = 'media_file'"
+                " AND item_id IN (SELECT id FROM usage_ids) AND play_date IS NOT NULL"
+            ).fetchall()
+            if any(_after(row[0], played_since) for row in dates):
+                return True
+            # Navidrome's own record of each scrobble (also one an app sent late).
+            if not self.has("scrobbles", "media_file_id"):
+                return False
+            if not self.has("scrobbles", "submission_time"):
+                return bool(
+                    navidrome.execute(
+                        "SELECT 1 FROM scrobbles"
+                        " WHERE media_file_id IN (SELECT id FROM usage_ids) LIMIT 1"
+                    ).fetchone()
+                )
+            return bool(
+                navidrome.execute(
+                    "SELECT 1 FROM scrobbles WHERE media_file_id IN (SELECT id FROM usage_ids)"
+                    " AND submission_time >= ? LIMIT 1",
+                    [played_since],
+                ).fetchone()
+            )
+
         checks = (
-            ("favorited", annotated + " AND starred LIMIT 1"),
-            ("rated", annotated + " AND rating > 0 LIMIT 1"),
-            ("played", annotated + " AND (play_count > 0 OR play_date IS NOT NULL) LIMIT 1"),
+            ("favorited", lambda: navidrome.execute(annotated + " AND starred LIMIT 1").fetchone()),
+            (
+                "rated",
+                lambda: navidrome.execute(
+                    annotated + (" AND rating >= 2" if current else " AND rating > 0") + " LIMIT 1"
+                ).fetchone(),
+            ),
+            ("played", played),
             (
                 "in a playlist",
-                "SELECT 1 FROM playlist_tracks WHERE media_file_id IN (SELECT id FROM usage_ids)"
-                " LIMIT 1",
+                lambda: navidrome.execute(
+                    "SELECT 1 FROM playlist_tracks"
+                    " WHERE media_file_id IN (SELECT id FROM usage_ids) LIMIT 1"
+                ).fetchone(),
             ),
             (
                 "bookmarked",
-                "SELECT 1 FROM bookmark WHERE item_id IN (SELECT id FROM usage_ids) LIMIT 1",
+                lambda: navidrome.execute(
+                    "SELECT 1 FROM bookmark WHERE item_id IN (SELECT id FROM usage_ids) LIMIT 1"
+                ).fetchone(),
             ),
         )
-        reasons = [why for why, sql in checks if navidrome.execute(sql).fetchone()]
-        if not reasons and navidrome.execute(annotated + " LIMIT 1").fetchone():
-            reasons.append("favorited, rated or played once")
-        if "played" not in reasons and _optional_rows(
-            navidrome,
-            "SELECT 1 FROM scrobbles WHERE media_file_id IN (SELECT id FROM usage_ids) LIMIT 1",
-        ):
-            reasons.append("played")
+        reasons = [why for why, found in checks if found()]
+        if not current:
+            if not reasons and navidrome.execute(annotated + " LIMIT 1").fetchone():
+                reasons.append("favorited, rated or played once")
+            if "played" not in reasons and _optional_rows(
+                navidrome,
+                "SELECT 1 FROM scrobbles WHERE media_file_id IN (SELECT id FROM usage_ids) LIMIT 1",
+            ):
+                reasons.append("played")
         if not self.queued().isdisjoint(songs):
             reasons.append("in a play queue")
         albums = _albums(navidrome, album_id)
         if album_since is not None and (
-            why := _album_used(navidrome, albums, album_since, album_plays)
+            why := (
+                _album_current(navidrome, albums, album_since, album_plays, played_since)
+                if played_since is not None
+                else _album_used(navidrome, albums, album_since, album_plays)
+            )
         ):
             reasons.append(why)
         playlists = {
@@ -490,7 +563,7 @@ class Usage:
                 " WHERE media_file_id IN (SELECT id FROM usage_ids)"
             )
         }
-        if not self.shared().isdisjoint(
+        if not self.shared(now if current else None).isdisjoint(
             set(songs) | playlists | albums | _artists(navidrome, albums)
         ):
             reasons.append("shared")
@@ -504,10 +577,17 @@ def in_use(
     *,
     album_since: float | None = None,
     album_plays: bool = False,
+    played_since: float | None = None,
+    now: float | None = None,
 ) -> list[str]:
     """``Usage.in_use`` for one question."""
     return Usage(navidrome).in_use(
-        songs, album_id, album_since=album_since, album_plays=album_plays
+        songs,
+        album_id,
+        album_since=album_since,
+        album_plays=album_plays,
+        played_since=played_since,
+        now=now,
     )
 
 
@@ -606,6 +686,42 @@ def _album_used(
         if any(t is not None and _after(t, since) for t in (row["starred_at"], row["rated_at"])):
             return "its album favorited or rated once"
     return None
+
+
+def _album_current(
+    navidrome: sqlite3.Connection,
+    albums: set[str],
+    since: float,
+    plays: bool,
+    played_since: float,
+) -> str | None:
+    """The album's uses that last now (the cleanup's reading): a current favorite (given
+    any time: also one before a fill), a rating of 2 or more given after ``since`` (0: any
+    time), and with ``plays`` a play after ``played_since``."""
+    if not albums:
+        return None
+    marks = ",".join("?" * len(albums))
+    rows = navidrome.execute(
+        "SELECT starred, starred_at, rating, rated_at, play_date FROM annotation"  # noqa: S608
+        f" WHERE item_type = 'album' AND item_id IN ({marks})",
+        sorted(albums),
+    ).fetchall()
+    for row in rows:
+        if row["starred"]:
+            return "its album favorited"
+        if (row["rating"] or 0) >= 2 and _after(row["rated_at"], since):
+            return "its album rated"
+        if plays and row["play_date"] and _after(row["play_date"], played_since):
+            return "its album played"
+    return None
+
+
+def _unexpired(value: object, at: float) -> bool:
+    """Whether a share with this expiry (Navidrome's time; none, or Go's zero time: never)
+    is still there at ``at``."""
+    if value is None or str(value).strip() in ("", "0") or str(value).startswith("0001-"):
+        return True
+    return _after(value, at)
 
 
 def _after(value: object, since: float) -> bool:

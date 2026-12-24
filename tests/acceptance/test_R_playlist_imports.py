@@ -108,6 +108,7 @@ def test_csv_import_over_curation_limit_keeps_repeats_and_native_ids(
     assert w.placeholder_rows() == before
     page = browser.get(f"playlists/import/{ident}")
     assert "101 entries · 101 found" in page.text
+    assert page.text.count("data-song-preview") == 100  # this page only
     assert (
         browser.post(f"playlists/import/{ident}", {"action": "publish", "run": run}).status_code
         == 403
@@ -155,6 +156,8 @@ def test_partial_import_lists_every_row_and_requires_current_explicit_exclusions
     assert (
         "Publish without the entries not found (2)" in page.text and "Several matches" in page.text
     )
+    assert "Play the recordings" in page.text
+    assert page.text.count("data-song-preview") == 3 + len(preview["data"]["rows"][1]["choices"])
     old_form = browser.form(f"playlists/import/{ident}")
     response = browser.submit(f"playlists/import/{ident}", {"action": "publish"})
     assert response.status_code == 200 and "confirm the excluded entry count" in response.text

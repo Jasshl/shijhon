@@ -19,20 +19,19 @@ from shijhon.catalog.artwork import raster_type
 from shijhon.catalog.model import CatalogRef
 from shijhon.collection import policy
 from shijhon.collection.contracts import (
-    MODES,
     Access,
     Actor,
+    AlbumList,
     AssetLookup,
     CollectionError,
     IndexState,
-    Mode,
     Predicate,
     Query,
     Restore,
 )
 from shijhon.collection.history import record_positive
 from shijhon.collection.index import COLUMNS, Index
-from shijhon.collection.policy import builtin_profile_id
+from shijhon.collection.policy import LIBRARY
 from shijhon.collection.profiles import Profiles
 from shijhon.collection.query_index import IndexPending, QueryIndex
 from shijhon.collection.repository import (
@@ -93,7 +92,7 @@ class Collection:
         return await self.profiles.listing(owner_id)
 
     async def create_profile(
-        self, owner_id: str, name: str, *, start: str = "original", source: str = ""
+        self, owner_id: str, name: str, *, start: str = LIBRARY, source: str = ""
     ) -> str:
         await self.actor(owner_id)
         await self.profiles.ensure(owner_id)
@@ -113,15 +112,14 @@ class Collection:
         await self.actor(owner_id)
         await self.profiles.archive(owner_id, profile_id, archived=archived)
 
-    async def set_mode(self, owner_id: str, mode: Mode, *, profile_id: str | None = None) -> None:
+    async def album_list(self, owner_id: str) -> AlbumList:
+        """The account's albums list: ``whole`` (the albums it keeps as albums) or ``any``."""
         await self.actor(owner_id)
-        if mode not in MODES:
-            raise CollectionError("Choose Original imported library, Shijhon library or All.")
-        if profile_id is not None and profile_id not in ("original", "shijhon", "all"):
-            raise CollectionError("Use the library picker to activate a custom library.")
-        await self.activate_profile(
-            owner_id, {"original": "original", "saved": "shijhon", "all": "all"}[mode]
-        )
+        return await self.profiles.album_list(owner_id)
+
+    async def set_album_list(self, owner_id: str, value: str) -> None:
+        await self.actor(owner_id)
+        await self.profiles.set_album_list(owner_id, value)
 
     async def index_state(self, owner_id: str, library_id: str) -> IndexState:
         await self.actor(owner_id, library_id)
@@ -171,7 +169,6 @@ class Collection:
         *,
         song_expression: str = "id",
         database: str = "main",
-        mode: Mode | None = None,
         profile_id: str | None = None,
     ) -> Predicate:
         await self.ready(owner_id, library_id)
@@ -180,7 +177,6 @@ class Collection:
             library_id,
             song_expression=song_expression,
             database=database,
-            mode=mode,
             profile_id=profile_id,
         )
 
@@ -190,7 +186,6 @@ class Collection:
         library_id: str,
         song_ids: Sequence[str],
         *,
-        mode: Mode | None = None,
         profile_id: str | None = None,
     ) -> frozenset[str]:
         if len(song_ids) > 500:
@@ -199,7 +194,6 @@ class Collection:
             owner_id,
             library_id,
             song_expression="candidate.value",
-            mode=mode,
             profile_id=profile_id,
         )
         rows = await self.store.fetchall(
@@ -386,14 +380,31 @@ class Collection:
             raise CollectionError("Only a completed collection change can be undone.")
         key = "undo:" + ident
         async with self.store.transaction() as conn:
+            # Its Undo is one change, asked again as often as wanted: the Undo attempts are
+            # the changes recorded as its Undo (whatever their request keys, which the
+            # upgrade to schema 52 may have made distinct). One set aside (discarded by the
+            # upgrade, or after it failed) stays as a record, and Undo asked again is a new
+            # attempt, its songs guarded by their revisions as any Undo's.
             cursor = await conn.execute(
-                "SELECT id FROM collection_operations WHERE owner_id=? "
-                "AND profile_id=? AND library_id=? AND request_key=?",
-                [owner_id, source["profile_id"], source["library_id"], key],
+                "SELECT id,state FROM collection_operations WHERE owner_id=? AND profile_id=?"
+                " AND library_id=? AND action='undo' AND source=? ORDER BY created",
+                [owner_id, source["profile_id"], source["library_id"], ident],
             )
-            old = await cursor.fetchone()
-            if old:
-                return str(old["id"])
+            for attempt in await cursor.fetchall():
+                if attempt["state"] != "discarded":
+                    return str(attempt["id"])
+            # Its request key: "undo:<id>", or "undo:<id>#2"..., the first no change in the
+            # library has (a request key is the caller's to choose).
+            n = 1
+            while await (
+                await conn.execute(
+                    "SELECT 1 FROM collection_operations WHERE owner_id=? AND profile_id=?"
+                    " AND library_id=? AND request_key=?",
+                    [owner_id, source["profile_id"], source["library_id"], key],
+                )
+            ).fetchone():
+                n += 1
+                key = f"undo:{ident}#{n}"
             new = secrets.token_hex(16)
             await conn.execute(
                 "INSERT INTO collection_operations(id,owner_id,library_id,request_key,fingerprint,"
@@ -554,15 +565,9 @@ class Collection:
 
     async def _undo_batch(self, conn: Any, op: dict[str, Any]) -> None:
         """Undo a change where its choices are now: every choice it made last, at the
-        revision it made, goes back to what it was before. For a built-in library that is
-        any of the account's built-in profiles (a change made before each had a profile of
-        its own may have choices in Shijhon library's and All's); newer choices are skipped."""
+        revision it made, goes back to what it was before; newer choices are skipped."""
         owner = op["owner_id"]
-        profiles = (
-            [builtin_profile_id(owner, s) for s in ("all", "original", "shijhon")]
-            if selection_of(owner, op["profile_id"], op["selection"])
-            else [op["profile_id"]]
-        )
+        profiles = [op["profile_id"]]
         cursor = await conn.execute(
             "SELECT * FROM collection_operation_items WHERE operation_id=? AND processed=0"
             " ORDER BY track_key LIMIT 250",

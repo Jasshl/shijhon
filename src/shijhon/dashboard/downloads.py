@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from starlette.requests import Request
 from starlette.responses import Response
@@ -11,6 +11,7 @@ from starlette.routing import Route
 from shijhon.dashboard.auth import Session
 from shijhon.downloads import Preparation
 from shijhon.downloads.model import ConnectionRequired, PreparationError, SignInRequired
+from shijhon.downloads.repository import BATCH_PAGE, SHOWN_ITEMS
 from shijhon.playlists.model import PlaylistError
 
 if TYPE_CHECKING:
@@ -21,6 +22,11 @@ DISCONNECT_REFUSED = (
     "Downloads stay connected while songs are being prepared. Cancel preparation, wait for"
     " the current songs to finish, then disconnect."
 )
+
+
+def _offset(request: Request, key: str = "offset") -> int:
+    value = request.query_params.get(key, "")
+    return int(value) if value.isdecimal() and len(value) <= 8 else 0
 
 
 class Pages:
@@ -38,6 +44,7 @@ class Pages:
         page = self.dashboard._personal_page
         return [
             Route("/downloads", page(self.index, unverified=self.outage), methods=["GET"]),
+            Route("/downloads/{batch}/failed", page(self.failed), methods=["GET"]),
             Route("/downloads/connection", page(self.connect), methods=["POST"]),
             # A disconnect only takes access away: the session is enough (``disconnect``).
             Route("/downloads/disconnect", page(self.disconnect, verify=False), methods=["POST"]),
@@ -52,6 +59,7 @@ class Pages:
         *,
         sign_in_again: bool = False,
         live: bool = False,
+        offset: int = 0,
     ) -> Response:
         """The page, read only: a page load, also after a refused form, saves nothing and
         changes no preparation. A saved sign-in Downloads may take up is used to show the
@@ -62,10 +70,10 @@ class Pages:
         hold a copy of the sign-in says whether the account is connected."""
         connected, disconnected, copy, busy = False, False, False, False
         playlists: list[dict[str, object]] = []
-        batches: list[dict[str, object]] = []
+        batches: list[dict[str, Any]] = []
         try:
             service = self.service
-            batches = await service.repo.batches(session.user_id)
+            batches = await service.repo.batches(session.user_id, offset=offset)
             copy = await service.has_copy(session.user_id)
             busy = service.busy(session.user_id)
             if live:
@@ -99,6 +107,11 @@ class Pages:
             busy=busy,
             playlists=playlists,
             batches=batches,
+            offset=offset,
+            previous=max(0, offset - BATCH_PAGE) if offset else None,
+            following=offset + BATCH_PAGE
+            if batches and offset + BATCH_PAGE < batches[0]["batch_count"]
+            else None,
         )
 
     async def index(self, request: Request, session: Session) -> Response:
@@ -107,6 +120,35 @@ class Pages:
             session,
             DISCONNECT_REFUSED if refused else "",
             live=request.query_params.get("part") == "progress",
+            offset=_offset(request),
+        )
+
+    async def failed(self, request: Request, session: Session) -> Response:
+        ident = request.path_params["batch"]
+        offset = _offset(request)
+        try:
+            batch = await self.service.repo.store.fetchone(
+                "SELECT title,state FROM audio_batches WHERE id=? AND owner=?",
+                [ident, session.user_id],
+            )
+            if batch is None:
+                raise PreparationError("That preparation batch is unavailable.")
+            rows = await self.service.repo.failures(session.user_id, ident, offset)
+        except PreparationError as exc:
+            return await self.render(session, str(exc))
+        return await self.dashboard._render(
+            "download_failures.html",
+            session=session,
+            current="downloads",
+            ident=ident,
+            start=_offset(request, "start"),
+            playlist=batch["title"],
+            failures=rows[:SHOWN_ITEMS],
+            previous=max(0, offset - SHOWN_ITEMS) if offset else None,
+            following=offset + SHOWN_ITEMS if len(rows) > SHOWN_ITEMS else None,
+            retry=bool(rows)
+            and batch["state"] in ("paused", "canceled", "finished", "complete")
+            and await self.service.has_copy(session.user_id),
         )
 
     async def outage(self, request: Request, session: Session) -> Response:

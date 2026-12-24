@@ -21,7 +21,7 @@
   </nav>
 {% endif %}
 {% endmacro %}
-{% set action_words = {"change_edition": "Change edition", "dont_complete": "Don't complete", "check_again": "Check again", "complete_again": "Complete again"} %}
+{% set action_words = {"change_edition": "Change edition", "dont_complete": "Don't complete", "check_again": "Check again", "complete_again": "Complete again", "repair_missing": "Replace missing songs", "keep_as_is": "Keep as is", "review_again": "Review again"} %}
 {# The actions for the albums ticked in a list (their boxes belong to this form), or for
    all the list holds under the search. The lists' albums as this page shows them are kept
    on the server under ``selections[name].token``: the form names that, not the albums. An
@@ -53,7 +53,7 @@
 {% endmacro %}
 {% macro tick(name, row) %}{% if selections[name].albums|length > 1 and row.album_id in selections[name].albums %}<input type="checkbox" form="bulk-{{ name }}" name="album:{{ row.album_id }}" value="1" aria-label="Select {{ row.title }}" data-bulk-album>{% endif %}{% endmacro %}
 {% macro job_line(job) %}
-            <p class="small muted working">{{ {"change_edition": "Changing the edition", "dont_complete": "Leaving it with its own songs", "check_again": "Checking again", "complete_again": "Checking again"}[job.action] }} since {{ job.started|when }}…</p>
+            <p class="small muted working">{{ {"change_edition": "Changing the edition", "dont_complete": "Leaving it with its own songs", "check_again": "Checking again", "complete_again": "Checking again", "repair_missing": "Replacing missing songs"}[job.action] }} since {{ job.started|when }}…</p>
 {% endmacro %}
 {# A form for one album's action: where the page returns to, and the state of the album's
    match as it is shown (an action on a match changed since does nothing). #}
@@ -118,7 +118,7 @@
   <div class="group-head">
     <h2 id="look-title">Needs a look</h2>
     <p class="group-meta">{{ matching(look.total) }}</p>
-    <p class="group-help">Shijhon can't complete these albums safely by itself. Until you decide, they show only your songs.</p>
+    <p class="group-help">Review missing songs or check why an album couldn't be completed.</p>
   </div>
 {{ bulk_bar("look", look.page) }}
   <div class="table-wrap">
@@ -130,14 +130,41 @@
 {% for item in look["items"] %}
 {% set row = item.row %}
         <tr>
-          <td><span class="cell-pick">{{ tick("look", row) }}<span><span class="cell-title">{{ row.title }}</span><span class="cell-sub">{{ row.artist }} · {{ row.owned|count }} song{{ "s" if row.owned != 1 }}</span></span></span></td>
-          <td data-label="What happened"><span class="cell-strong">{{ row.question }}</span>{% if row.sentence %}<span class="cell-sub">{{ row.sentence }}</span>{% endif %}</td>
+          <td><span class="cell-pick">{{ tick("look", row) }}<span><span class="cell-title">{{ row.title }}</span><span class="cell-sub">{{ row.artist }}{% if row.present is not none %} · {{ row.present|count }} song{{ "s" if row.present != 1 }} available{% elif not row.changed_ref %} · {{ row.owned|count }} song{{ "s" if row.owned != 1 }}{% endif %}</span></span></span></td>
+          <td data-label="What happened"><span class="cell-strong">{{ row.question }}</span>
+{% if row.missing %}
+            <ul>{% for song in row.missing %}<li>{{ song }}</li>{% endfor %}</ul>
+{% endif %}
+            {% if row.sentence %}<span class="cell-sub">{{ row.sentence }}</span>{% endif %}
+{% if row.snapshot and auto_repair %}
+            <span class="cell-sub">Shijhon also checks for exact matches automatically.</span>
+{% endif %}
+          </td>
           <td>
 {% if item.job %}
 {{ job_line(item.job) }}
 {% else %}
-{% call album_form("look", look, row) %}
+{% if item.result is defined and item.result and not item.result.ok %}
+            <p class="small" role="alert">{{ item.result.message }}</p>
+{% endif %}
+{% call album_form("look", look, row, "album-actions-set" if row.changed_ref else "album-actions") %}
+{% if row.snapshot %}
+              <input type="hidden" name="snapshot" value="{{ row.snapshot }}">
+{% endif %}
+{% if row.action %}
               <button class="btn-small" name="action" value="{{ row.action }}">{{ action_words[row.action] }}</button>
+{% endif %}
+{% if row.changed_ref and (row.present is none or row.missing or not row.action) %}
+              <button class="btn-quiet btn-small" name="action" value="keep_as_is">Keep as is</button>
+              <span class="cell-sub">Keep as is leaves every song in place{% if auto_repair %} and stops automatic replacement{% endif %}.</span>
+{% if row.can_remove %}
+              <details class="change-release">
+                <summary class="btn btn-quiet btn-small">More options</summary>
+                <p class="small muted">Don't complete removes unused catalog songs and leaves only your original files.</p>
+                <button class="btn-quiet btn-small" name="action" value="dont_complete">Don't complete</button>
+              </details>
+{% endif %}
+{% endif %}
 {% endcall %}
 {% endif %}
           </td>
@@ -178,7 +205,7 @@
 {% set row = item.row %}
         <tr>
           <td><span class="cell-pick">{{ tick("completed", row) }}<span><span class="cell-title">{{ row.title }}</span><span class="cell-sub">{{ row.artist }}</span>{% if row.parts %}<span class="cell-sub">Also plays your songs from {% for part in row.parts %}“{{ part }}”{{ ", " if not loop.last }}{% endfor %}.</span>{% endif %}</span></span></td>
-          <td class="num" data-label="Owned">{% if row.tracks %}{{ row.owned|count }} of {{ row.tracks|count }}{% else %}{{ row.owned|count }} song{{ "s" if row.owned != 1 }}{% endif %}</td>
+          <td class="num" data-label="Owned">{% if row.catalog_only %}Catalog only{% elif row.tracks %}{{ row.owned|count }} of {{ row.tracks|count }}{% else %}{{ row.owned|count }} song{{ "s" if row.owned != 1 }}{% endif %}</td>
           <td data-label="Edition"><span class="cell-strong">{{ row.edition or "Unknown edition" }}</span><span class="cell-sub">{{ row.how }}</span>{% if item.fixed %}<span class="state-tag is-fixed">Edition fixed: {{ item.fixed }}</span>{% else %}<span class="state-tag {{ 'is-added' if row.added else 'is-shown' }}">{% if row.added %}Songs added{% else %}Nothing added yet{% endif %}</span>{% endif %}</td>
           <td>
 {% if item.job %}
@@ -233,7 +260,7 @@
 {% if notdone.total %}
     <p class="group-meta">{{ matching(notdone.total) }}</p>
 {% endif %}
-    <p class="group-help">These albums show only your own songs, either because the catalog has no release that matches them or because someone chose Don't complete. Shijhon looks for a match again after a week, or sooner when an album's files change; Check again looks right away. To complete one of them yourself, add its missing songs to your library.</p>
+    <p class="group-help">Shijhon checks unmatched albums again after a week or when their files change. You can also add missing songs to your library yourself.</p>
   </div>
 {% if notdone["items"] %}
 {{ bulk_bar("notdone", notdone.page) }}
@@ -247,7 +274,7 @@
 {% set row = item.row %}
         <tr>
           <td><span class="cell-pick">{{ tick("notdone", row) }}<span><span class="cell-title">{{ row.title }}</span><span class="cell-sub">{{ row.artist }}</span></span></span></td>
-          <td class="num" data-label="Owned">{% if row.owned %}{{ row.owned|count }} song{{ "s" if row.owned != 1 }}{% else %}Unknown{% endif %}</td>
+          <td class="num" data-label="Owned">{% if row.owned or row.action == "review_again" %}{{ row.owned|count }} song{{ "s" if row.owned != 1 }}{% else %}Unknown{% endif %}</td>
           <td data-label="Why"><span class="cell-strong">{{ row.headline }}</span>{% if row.sentence %}<span class="cell-sub">{{ row.sentence }}</span>{% endif %}</td>
           <td>
 {% if item.job %}

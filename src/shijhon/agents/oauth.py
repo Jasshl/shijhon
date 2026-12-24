@@ -36,20 +36,22 @@ from shijhon.playlists.service import Playlists
 
 SCOPES = {
     "create": "Create playlists and change your Shijhon playlists",
-    "status": "List your Shijhon playlists and check their progress",
+    "status": "List your Shijhon playlists and read listening feedback",
     "library": "Read your music library and playlists",
-    "history": "Read your listening history",
+    "history": "Read your listening history, taste and suggestions",
+    "steer": "Steer suggestions",
+    "ratings": "Read ratings",
     "settings": "Choose your playlist AI model from administrator-approved models",
     "downloads": "Prepare playlist audio on the server",
     "add": "Add catalog albums and artists' releases to your library",
     "admin": "Administer this installation: decide how partly owned albums are completed "
     "and read the server's status",
 }
-# Permissions that change the library or act for the whole installation. Consent offers
+# Permissions for taste changes, ratings, library changes or administration. Consent offers
 # them cleared unless the connection already has them, so that none is granted merely
 # because an agent app asks for every permission there is. ``admin`` is offered to, and
 # works for, Navidrome administrators only.
-ELEVATED = ("add", "admin")
+ELEVATED = ("steer", "ratings", "add", "admin")
 ACCESS_SECONDS = 3600
 REFRESH_SECONDS = 30 * 86400
 # Enough for overlapping requests and an immediate lost-response retry, while
@@ -61,6 +63,8 @@ CODE_SECONDS = 120
 
 class Code(AuthorizationCode):
     grant_id: str
+    # A pending code from before the expanded history/status consent keeps its old access.
+    discovery_consent: bool = False
 
 
 class Refresh(RefreshToken):
@@ -261,6 +265,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, Refresh, AccessToken]):
             resource=self.resource,
             subject=owner,
             grant_id=grant_id,
+            discovery_consent=True,
         )
         async with self.store.transaction() as db:
             removed = await db.execute(
@@ -305,6 +310,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, Refresh, AccessToken]):
         scopes: list[str],
         *,
         consume: tuple[str, str],
+        discovery_consent: bool = False,
     ) -> OAuthToken:
         # Fresh native validation and revocation checks precede each credential exchange.
         try:
@@ -348,7 +354,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, Refresh, AccessToken]):
                 else:
                     credential = await (
                         await db.execute(
-                            "SELECT used,scopes FROM agent_oauth_tokens"
+                            "SELECT used,scopes,discovery_consent FROM agent_oauth_tokens"
                             " WHERE id=? AND kind='refresh'"
                             " AND client=? AND grant_id=? AND resource=? AND expires>?",
                             [ident, client_id, grant_id, self.resource, now],
@@ -391,6 +397,8 @@ class OAuth(OAuthAuthorizationServerProvider[Code, Refresh, AccessToken]):
                     elif not permitted:
                         error = "Reconnect this agent."
                     else:
+                        # A newer consent to the same grant never expands a refresh token.
+                        discovery_consent = bool(credential["discovery_consent"])
                         await db.execute(
                             "UPDATE agent_oauth_tokens SET used=? WHERE id=?", [now, ident]
                         )
@@ -405,7 +413,8 @@ class OAuth(OAuthAuthorizationServerProvider[Code, Refresh, AccessToken]):
                 ):
                     await db.execute(
                         "INSERT INTO agent_oauth_tokens"
-                        "(id,kind,client,grant_id,resource,scopes,expires) VALUES (?,?,?,?,?,?,?)",
+                        "(id,kind,client,grant_id,resource,scopes,expires,discovery_consent)"
+                        " VALUES (?,?,?,?,?,?,?,?)",
                         [
                             digest(raw),
                             kind,
@@ -414,6 +423,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, Refresh, AccessToken]):
                             self.resource,
                             json.dumps(scopes),
                             now + seconds,
+                            int(discovery_consent),
                         ],
                     )
                 issued = OAuthToken(
@@ -450,6 +460,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, Refresh, AccessToken]):
             authorization_code.grant_id,
             authorization_code.scopes,
             consume=("code", authorization_code.code),
+            discovery_consent=authorization_code.discovery_consent,
         )
 
     async def load_refresh_token(
@@ -551,7 +562,11 @@ class OAuth(OAuthAuthorizationServerProvider[Code, Refresh, AccessToken]):
             expires_at=int(row["expires"]),
             resource=self.resource,
             subject=grant["owner"],
-            claims={"grant_id": row["grant_id"], "iss": self.issuer},
+            claims={
+                "grant_id": row["grant_id"],
+                "iss": self.issuer,
+                "discovery_consent": bool(row["discovery_consent"]),
+            },
         )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:

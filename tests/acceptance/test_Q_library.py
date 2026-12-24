@@ -2,13 +2,13 @@
 real Navidrome with the demo catalog's records replayed.
 
 The page says what completing does beside its main switch, and how far the background check
-is. Its lists: the albums that need a look (only when there are any; one question and one
-action each), the completed albums (how many songs are owned, the edition and how it was
+is. Its lists: the albums that need a look (including missing original files), the completed
+albums (how many songs are owned, the edition and how it was
 chosen, whether songs were added; Change edition and Don't complete until someone uses an
 added song) and those not completed (why; Check again, or Complete again for an album an
-administrator chose not to complete). Nothing here adds songs: they are added when one is
-used. Its tuning settings are under Advanced settings, the inner workings under Rarely
-changed.
+administrator chose not to complete). Replacing missing songs adds only confirmed
+catalog tracks. Tuning settings are under Advanced settings, the inner workings under
+Rarely changed.
 
 Each test uses albums of its own and does not depend on the others' order."""
 
@@ -793,7 +793,7 @@ def test_needs_a_look_is_shown_only_when_it_holds_albums(
         page = html.unescape(admin.get("library").text)
         look = section(page, "look")
         assert '<h2 id="look-title">Needs a look</h2>' in look
-        assert "Shijhon can't complete these albums safely by itself." in look
+        assert "Review missing songs or check why an album couldn't be completed." in look
         row = album_row(look, SPLIT_ALBUM.title)
         assert "Navidrome kept the added songs apart from this album" in row
         assert "Try again, or leave the album with only its own songs." in row
@@ -801,6 +801,70 @@ def test_needs_a_look_is_shown_only_when_it_holds_albums(
         assert row.count('name="action"') == 1 and 'value="check_again">Check again' in row
     finally:
         forget(world, SPLIT_ALBUM)
+
+
+def test_library_repair_keeps_the_album_and_its_playlist_entries(
+    navidrome_factory: NavidromeFactory, tmp_path: Path
+) -> None:
+    with library_world(navidrome_factory, tmp_path, [SALT]) as w:
+        view_all(w, [SALT])
+        ident = album_id(w, SALT.title)
+        fills = w.services.fills
+        assert fills
+        w.server.call(lambda: fills.fill_album(ident, "first use"), timeout=120)
+        ref = str((match(w, SALT) or {})["release_ref"])
+        count = placeholders(w, ref)
+        assert count > 0
+        for path in (w.nd.music / SALT.relative_folder).glob("*.flac"):
+            path.unlink()
+        w.nd.scan(full=True)
+        assert w.server.call(lambda: fills.note_files(ident, ref, True))
+        native = w.nd.client()
+        songs = native.ok("getAlbum", {"id": ident})["album"]["song"]
+        assert len(songs) == count
+        survivor = songs[0]["id"]
+        playlist = native.ok("createPlaylist", {"name": "Survivor", "songId": survivor})["playlist"]
+        browser = Browser(w.server.base_url)
+        try:
+            assert browser.sign_in(ADMIN_USER, ADMIN_PASSWORD).status_code == 303
+            page = browser.get("library?q=Salt").text
+            row = album_row(section(page, "look"), SALT.title)
+            assert SALT.artist in row and f"{count} songs available" in row
+            assert "2 missing songs" in row
+            assert all(t.title in row for t in SALT.tracks)
+            assert "dont_complete" not in row and "check_again" not in row
+            assert 'value="keep_as_is"' in row and 'value="repair_missing"' in row
+            snapshot = re.search(r'name="snapshot" value="([^"]+)"', row)
+            assert snapshot
+            assert act(browser, w, SALT, "keep_as_is", list="look").status_code == 303
+            page = browser.get("library").text
+            assert 'id="look"' not in page
+            kept = album_row(section(page, "not-completed"), SALT.title)
+            assert "Kept as is" in kept and 'value="review_again"' in kept
+            assert w.server.call(lambda: fills.note_files(ident, ref, True))
+            assert w.server.call(lambda: library.look_count(w.services.store, fills.scope)) == 0
+            assert placeholders(w, ref) == count
+            assert act(browser, w, SALT, "review_again", list="notdone").status_code == 303
+            assert w.server.call(lambda: library.look_count(w.services.store, fills.scope)) == 1
+            for value, expected in [("stale", False), (snapshot[1], True)]:
+                reply = act(browser, w, SALT, "repair_missing", list="look", snapshot=value)
+                assert reply.status_code == 303
+                job = wait_for_result(w, SALT)
+                assert job.ok == expected, job.message
+                assert placeholders(w, ref) == count + (2 if expected else 0)
+                if not expected:
+                    same = album_row(browser.get("library").text, SALT.title)
+                    assert "changed since the page was loaded" in same
+            assert outcome(w, SALT) == "filled"
+            page = browser.get("library").text
+            assert 'id="look"' not in page and "Replaced 2 missing songs" in page
+            completed = album_row(section(page, "completed"), SALT.title)
+            assert "Catalog only" in completed and "dont_complete" not in completed
+            assert SALT.title not in browser.get("library?changeable=1").text
+            entries = native.ok("getPlaylist", {"id": playlist["id"]})["playlist"]["entry"]
+            assert [song["id"] for song in entries] == [survivor]
+        finally:
+            browser.close()
 
 
 def test_each_album_that_needs_a_look_asks_one_question(
@@ -885,8 +949,8 @@ def test_check_again_of_an_album_that_needs_a_look_adds_no_files(
 def test_albums_not_completed_say_why(world: DeliveryWorld, admin: Browser) -> None:
     page = html.unescape(admin.get("library").text)
     found = section(page, "not-completed")
-    assert "These albums show only your own songs" in found
-    assert "add its missing songs to your library" in found
+    assert "Shijhon checks unmatched albums again" in found
+    assert "add missing songs to your library" in found
     elsewhere_row = album_row(found, ELSEWHERE.title)
     assert (match(world, ELSEWHERE) or {})["reason"] == OTHER_TITLES
     assert "Found only on other albums" in elsewhere_row

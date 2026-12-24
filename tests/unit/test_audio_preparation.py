@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import time
 from collections import Counter
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -361,6 +362,29 @@ def test_imported_length_playlists_prepare_in_bounded_reads(tmp_path: Path) -> N
             batch = (await service.repo.batches("owner-id"))[0]
             assert batch["id"] == ident and (batch["total"], batch["unique"]) == (1501, 1500)
             assert len(batch["items"]) == 50 and batch["items"][-1]["song_id"] == "song-49"
+            await store.execute("UPDATE audio_batches SET state='running' WHERE id=?", [ident])
+            await service.repo.progress(ident, "song-1200", "fetching")
+            await store.execute(
+                "UPDATE audio_items SET state='failed',error='Unavailable'"
+                " WHERE batch=? AND position BETWEEN 1300 AND 1350",
+                [ident],
+            )
+            for i in range(20):
+                await store.execute(
+                    "INSERT INTO audio_batches(id,owner,generation,library_id,playlist_id,title,"
+                    "snapshot,created,state)"
+                    " VALUES (?,'owner-id','gen',1,?,'Next','[]',?,'queued')",
+                    [str(i), str(i), time.time() + i],
+                )
+            first = (await service.repo.batches("owner-id"))[0]
+            assert first["id"] == ident and first["batch_count"] == 21
+            assert first["failed"] == 51 and first["active"][0]["position"] == 1200
+            assert len(await service.repo.batches("owner-id", offset=20)) == 1
+            assert not await service.repo.failures("other", ident, 0)
+            assert len(await service.repo.failures("owner-id", ident, 0)) == 51
+            last = await service.repo.failures("owner-id", ident, 50)
+            assert len(last) == 1 and last[0]["position"] == 1350
+            assert last[0]["error"] == "Unavailable"
             assert len(json.loads((await service.repo.batch(ident, "owner-id"))["snapshot"])) == (
                 1501
             )

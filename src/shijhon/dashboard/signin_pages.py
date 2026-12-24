@@ -43,8 +43,8 @@ log = logging.getLogger(__name__)
 class SignInPages(DashboardCore):
     async def home(self, request: Request) -> Response:
         try:
-            session = await self._session(request)
-            return self._see("/addons" if session.is_admin else "/collection")
+            await self._session(request)
+            return self._see("/home")
         except Refused as refused:
             return refused.response
 
@@ -56,8 +56,8 @@ class SignInPages(DashboardCore):
             and await self.sessions.get(request.cookies.get(SESSION_COOKIE))
         ):
             try:
-                session = await self._session(request)
-                return self._see("/addons" if session.is_admin else "/collection")
+                await self._session(request)
+                return self._see("/home")
             except Refused:
                 pass
         token = request.cookies.get(SIGNIN_COOKIE) or os.urandom(24).hex()
@@ -218,15 +218,13 @@ class SignInPages(DashboardCore):
         log.info("dashboard: %s signed in", printable(login.username))
         # Only a page of this dashboard (``own_page``); for an account that is no
         # administrator, only one of its own pages.
-        target = own_page(self.path, form.get("next", "")) or (
-            f"{self.path}/{'addons' if principal.is_admin else 'collection'}"
-        )
+        target = own_page(self.path, form.get("next", "")) or f"{self.path}/home"
         page = target.split("?", 1)[0].split("#", 1)[0]
         if not principal.is_admin and not any(
             page == f"{self.path}/{p}" or page.startswith(f"{self.path}/{p}/")
             for p in PERSONAL_PAGES
         ):
-            target = f"{self.path}/collection"
+            target = f"{self.path}/home"
         response = RedirectResponse(target, status_code=303, headers=HEADERS)
         response.set_cookie(
             SESSION_COOKIE,

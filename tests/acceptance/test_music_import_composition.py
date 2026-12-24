@@ -146,12 +146,11 @@ def test_upload_routes_publish_only_reviewed_own_originals_and_keep_active_custo
             async def selections():
                 assert (await collection.profile(owner))["id"] == profile_id
                 assert not await collection.visible_song_ids(owner, "1", [native_id])
-                for builtin in ("original", "all"):
-                    assert await collection.visible_song_ids(
-                        owner, "1", [native_id], profile_id=builtin
-                    ) == {native_id}
+                assert await collection.visible_song_ids(
+                    owner, "1", [native_id], profile_id="library"
+                ) == {native_id}
                 assert not await collection.visible_song_ids(
-                    other, "1", [native_id], profile_id="all"
+                    other, "1", [native_id], profile_id="library"
                 )
 
             server.call(selections)

@@ -524,11 +524,9 @@ class CatalogSettings(BaseModel):
     # turns it on for themselves on the dashboard): a release counts as new for this many
     # days. 0: nobody can turn it on, and nothing is checked or shown.
     new_releases_days: int = Field(default=30, ge=0, le=365)
-    # ... besides an account's favorites, this many of its most played artists are
-    # followed (0: its favorites alone).
-    new_releases_most_played: int = Field(default=25, ge=0, le=500)
     # ... and one account's daily check asks the catalog about this many artists at most,
-    # those not looked at for the longest first.
+    # the strongest first (those set to Always follow and those not looked at for a week
+    # before them).
     new_releases_artists_per_day: int = Field(default=150, ge=1, le=5000)
 
     @field_validator("kind")
@@ -796,8 +794,18 @@ class PlaylistSettings(BaseModel):
     history_days: int = Field(default=90, ge=1, le=3650)
     history_pages: int = Field(default=100, ge=1, le=1000)
     candidate_limit: int = Field(default=160, ge=30, le=400)
+    discovery_adapters: list[str] = Field(default_factory=list, max_length=4)
     import_max_entries: int = Field(default=50_000, ge=1000, le=1_000_000)
     import_max_bytes: int = Field(default=8 * 1024 * 1024, ge=1024, le=64 * 1024 * 1024)
+
+    @field_validator("discovery_adapters")
+    @classmethod
+    def adapter_names(cls, names: list[str]) -> list[str]:
+        if len(set(names)) != len(names) or any(
+            not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", name) for name in names
+        ):
+            raise ValueError("use distinct discovery adapter names")
+        return names
 
 
 class ListenBrainzSettings(BaseModel):
@@ -834,6 +842,7 @@ class NotificationSettings(BaseModel):
     usage_export: bool = True
     import_review: bool = True
     playlist_refresh: bool = True
+    short_mix: bool = False
     snapshot_skipped: bool = True
 
     @field_validator("urls")

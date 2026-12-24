@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% from "_songs.html" import song_tools with context %}
+{% from "_artwork.html" import item_cover with context %}
+{% set title = "Find that song again" %}
+{% block main %}
+<link rel="stylesheet" href="{{ prefix }}/static/discovery.css">
+<div class="page-head">
+  <div class="page-title">
+    <p class="page-back"><a href="{{ prefix }}/home">← Home</a></p>
+    <h1>Find that song again</h1>
+    <p class="page-summary">Search your listening history and published mixes. A song can appear in a mix even if you never played it.</p>
+  </div>
+</div>
+<form class="history-search" role="search" method="get" action="{{ prefix }}/home/history">
+  <label>Song, artist, album or mix<input type="search" name="q" value="{{ filters.q }}" maxlength="200" autocomplete="off"></label>
+  <label>Show<select name="source">
+    {% for key, label in [('all', 'All songs'), ('plays', 'Played'), ('mixes', 'In mixes')] %}
+    <option value="{{ key }}"{% if filters.source == key %} selected{% endif %}>{{ label }}</option>
+    {% endfor %}
+  </select></label>
+  <label>From<input type="date" name="since" value="{{ filters.since }}"></label>
+  <label>Through<input type="date" name="through" value="{{ filters.through }}"></label>
+  <input type="hidden" name="start_zone">
+  <input type="hidden" name="end_zone">
+  <button class="btn-primary">Search</button>
+  {% if filters.q or filters.since or filters.through or filters.source != 'all' or newer %}<a href="{{ prefix }}/home/history">Clear</a>{% endif %}
+</form>
+<script src="{{ prefix }}/static/history.js" defer></script>
+{% if error %}
+<p class="notice notice-error" role="alert">{{ error }}</p>
+{% elif matches %}
+<section class="group" aria-labelledby="history-title">
+  <div class="group-head"><h2 id="history-title">Newest first</h2></div>
+  <ul class="home-songs">
+    {% for item in matches %}
+    {% set track = item.track %}
+    <li>
+      <div class="home-track">
+        {{ item_cover("song", track.id, track.title) }}
+        <div class="discovery-copy">
+          <strong>{{ track.title }}</strong>
+          <p>{{ track.artist }}{% if track.album %} · {{ track.album }}{% endif %}</p>
+          <p>{% if item.source == 'mix' %}In <a href="{{ prefix }}/playlists/{{ item.mix|urlencode }}/editions?show={{ item.run|urlencode }}#songs">{{ item.name }}</a>{% elif item.source == 'import' %}Imported play{% elif item.source == 'last' %}Last played{% else %}Played{% endif %} · {{ item.at|recorded }}</p>
+        </div>
+      </div>
+      {% if track.id %}{{ song_tools(track) }}
+      {% else %}<a class="history-search-link" href="{{ prefix }}/collection/catalog?q={{ (track.artist ~ ' ' ~ track.title)|urlencode }}">Search catalog</a>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% else %}
+<div class="empty">
+  {% if filters.q or filters.since or filters.through or filters.source != 'all' or newer %}
+  <p>No matching songs. Try fewer words or a wider date range.</p>
+  {% else %}<p>No listening history or published mixes yet.</p>{% endif %}
+</div>
+{% endif %}
+{% if newer or older %}
+<nav class="form-actions" aria-label="More songs">
+  {% if newer %}<a class="btn" href="{{ newer }}">Newer songs</a>{% endif %}
+  {% if older %}<a class="btn" href="{{ older }}">Older songs</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,58 @@
+{% macro song_player(track, url, failure) -%}
+  <audio controls preload="none" data-song-player aria-label="Play {{ track.title }}" src="{{ url }}">This browser can’t play this song.</audio>
+  <p class="field-help" role="status" hidden>{{ failure }}</p>
+  <noscript><details>
+    <summary>Try MP3 playback</summary>
+    <audio controls preload="none" aria-label="Play {{ track.title }} as MP3" src="{{ url }}?format=mp3"></audio>
+  </details></noscript>
+{%- endmacro %}
+
+{% macro artist_mix(name) -%}
+{% if name %}<a class="artist-mix" href="{{ prefix }}/discovery?artist={{ name|urlencode }}#new-mix" aria-label="Start a mix from {{ name }}">Start a mix</a>{% endif %}
+{%- endmacro %}
+
+{% macro mix_links(track) -%}
+<a href="{{ prefix }}/discovery?artist={{ track.artist|urlencode }}&amp;song={{ track.title|urlencode }}{% if track.album|default('') %}&amp;album={{ track.album|urlencode }}{% endif %}#new-mix">Start a mix from this song</a>
+<a href="{{ prefix }}/discovery?artist={{ track.artist|urlencode }}#new-mix">Start a mix from {{ track.artist }}</a>
+{%- endmacro %}
+
+{% macro reactions(direct=false, exclude=true) -%}
+{% for action, label in [
+  ('love', 'Love'), ('more', 'More like this'), ('less', 'Suggest less like this'),
+  ('snooze', 'Hide for 30 days'), ('hide_song', 'Never suggest this song'),
+  ('hide_artist', 'Never suggest this artist'), ('exclude', 'Exclude from my taste')
+] if exclude or action != 'exclude' %}
+<button class="btn-small btn-quiet" {% if direct %}name="action" value="{{ action }}"{% else %}type="button" data-reaction="{{ action }}"{% endif %}>{{ label }}</button>
+{% if action == 'less' %}<span class="field-help">More and Less apply to the lead artist.</span>{% endif %}
+{% endfor %}
+{%- endmacro %}
+
+{% macro preview_link(track, key) -%}
+  <a class="btn btn-small btn-quiet song-preview" data-song-preview href="{{ prefix }}/songs/{{ key }}" aria-label="Play {{ track.title }} by {{ track.artist }}" title="Play" referrerpolicy="no-referrer">
+    <svg viewBox="0 0 20 20" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M5 2.8v14.4L17 10z"/></svg>
+  </a>
+{%- endmacro %}
+
+{% macro song_preview(track) -%}
+{% set key = song_ref(song_session, track) if song_session|default(none) and song_ref is defined else '' %}
+{% if key %}<div class="song-tools" data-song-tools>{{ preview_link(track, key) }}</div>{% endif %}
+{%- endmacro %}
+
+{% macro song_tools(track, exclude=true) -%}
+{% set key = song_ref(song_session, track) if song_session|default(none) and song_ref is defined else '' %}
+<div class="song-tools" data-song-tools{% if key %} data-csrf="{{ csrf }}"{% endif %}>
+  {% if key %}{{ preview_link(track, key) }}{% endif %}
+  <details class="song-options">
+    <summary class="btn btn-quiet btn-small" aria-label="More for {{ track.title }}">•••</summary>
+    <div class="song-choices">
+      {% if caller is defined %}{{ caller() }}{% endif %}
+      {% if key %}
+      <div class="song-reactions" hidden>{{ reactions(exclude=exclude) }}</div>
+      <noscript>Open the song for feedback and Undo.</noscript>
+      {% endif %}
+      {{ mix_links(track) }}
+    </div>
+  </details>
+  <div class="song-feedback" role="status" hidden></div>
+</div>
+{%- endmacro %}

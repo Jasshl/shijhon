@@ -371,7 +371,7 @@ your service's user, Navidrome's group, your placeholder folder and your usage f
 ## The package alone
 
 ```sh
-nix build github:Jasshl/shijhon/v0.12.1
+nix build github:Jasshl/shijhon/v0.13.0
 ./result/bin/shijhon version
 ```
 

@@ -25,6 +25,7 @@ from shijhon.collection.service import Collection
 from shijhon.collection.written import Written, native_shape
 from shijhon.proxy.params import RestCall
 from shijhon.store import Store
+from tests.unit.database import open_store
 from tests.unit.test_collection import FakeAccess, song
 from tests.unit.test_collection_query_index import valid
 from tests.unit.test_collection_reasons import Spawner
@@ -105,7 +106,7 @@ async def placeholders(store: Store, songs: list[str]) -> None:
 
 @pytest.fixture
 async def library(tmp_path: Path) -> Any:
-    store = await Store.open(tmp_path / "written.db")
+    store = await open_store(tmp_path / "written.db")
     service = Collection(store, FakeAccess([song(1, path="Original/1.flac")]))
     try:
         yield store, service

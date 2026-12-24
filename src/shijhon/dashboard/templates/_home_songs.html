@@ -1,0 +1,25 @@
+{% from "_songs.html" import song_tools with context %}
+{% from "_artwork.html" import item_cover with context %}
+{% macro songs(tracks) %}
+<ul class="home-songs">
+  {% for track in tracks %}
+    <li>
+      <div class="home-track">
+        {{ item_cover("song", track.id, track.title) }}
+        <div class="discovery-copy">
+          <strong>{{ track.title }}</strong>
+          <p>{{ track.artist }}{% if track.album %} · {{ track.album }}{% endif %}</p>
+          {% if track.reason|default("") %}<p class="field-help">{{ track.reason }}</p>{% endif %}
+        </div>
+      </div>
+      {{ song_tools(track) }}
+    </li>
+  {% endfor %}
+</ul>
+{% endmacro %}
+{% macro suggestions() %}
+  {% if picks %}{{ songs(picks) }}
+  {% elif error %}<p class="notice notice-warn" role="status">{{ error }}</p>
+  {% else %}<p>Pick a few genres or favorite some songs to get started. <a href="{{ prefix }}/discovery/tune">Tune your taste</a></p>{% endif %}
+{% endmacro %}
+{% if fragment|default(false) %}<div data-personal-picks>{{ suggestions() }}</div>{% endif %}

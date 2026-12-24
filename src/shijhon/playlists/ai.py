@@ -39,20 +39,27 @@ class Selection(Model):
     selections: list[Choice] = Field(min_length=1, max_length=100)
 
 
-def validate(selected: list[Track], definition: Definition, *, repeats: bool = False) -> None:
+def validate(
+    selected: list[Track], definition: Definition, *, repeats: bool = False, partial: bool = False
+) -> None:
     """``repeats``: an edit of a published playlist keeps the recordings the playlist
-    already repeats; every new selection repeats none."""
+    already repeats. ``partial``: publication of a completed or manually approved selection.
+    A model's answer still has to meet the count and share it was asked for."""
     if definition.mode == "import":
         if len(selected) != definition.count:
             raise PlaylistError("The import selection differs from the reviewed entry count.")
         return  # Ordered imports intentionally retain repeated recordings and artists.
     # Explicit tracks publish what resolves (all of them with ``require_all``).
-    short = definition.mode == "tracks" and not definition.require_all
+    short = (definition.mode == "tracks" and not definition.require_all) or (
+        partial and definition.mode in ("discovery", "prompt")
+    )
     if not (
         0 < len(selected) <= definition.count if short else len(selected) == definition.count
     ) or (not repeats and len({s.key for s in selected}) != len(selected)):
         raise PlaylistError("The selection has the wrong length or repeats a recording.")
-    if sum(s.unfamiliar for s in selected) < definition.unfamiliar:
+    if not (partial and definition.mode == "discovery") and (
+        sum(s.unfamiliar for s in selected) < definition.unfamiliar
+    ):
         raise PlaylistError("The selection does not meet the requested unfamiliar share.")
     counts: dict[str, int] = {}
     for song in selected:
@@ -87,7 +94,28 @@ def plain(pool: list[Track], definition: Definition) -> list[Track]:
             "Not enough confidently resolved tracks meet this mix's rules."
             " Try fewer tracks or a lower unfamiliar share."
         ) from None
-    return chosen
+    return interleaved(chosen)
+
+
+def interleaved(chosen: list[Track]) -> list[Track]:
+    """The same songs with the unfamiliar ones spread evenly among the familiar ones, each
+    kind in its order, instead of one block of new songs at the top."""
+    new = [song for song in chosen if song.unfamiliar]
+    known = [song for song in chosen if not song.unfamiliar]
+    if not new or not known:
+        return chosen
+    total, result = len(chosen), list[Track]()
+    placed_new = placed_known = 0
+    for position in range(total):
+        # A new song once the new ones fall behind their even share of the places so far.
+        behind = (placed_new + 0.5) * total <= (position + 0.5) * len(new)
+        if placed_known == len(known) or (placed_new < len(new) and behind):
+            result.append(new[placed_new])
+            placed_new += 1
+        else:
+            result.append(known[placed_known])
+            placed_known += 1
+    return result
 
 
 class Curator:
@@ -148,7 +176,15 @@ class Curator:
         payload = {
             # References belong to described playlists, not to discovery.
             "definition": definition.model_dump(
-                exclude={"reference_playlists", "reference_songs", "exclude_reference"}
+                exclude={
+                    "reference_playlists",
+                    "reference_songs",
+                    "exclude_reference",
+                    "seed_artists",
+                    "seed_songs",
+                    "exclude_genres",
+                    "new_from_artists",
+                }
             ),
             "candidates": [
                 {

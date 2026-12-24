@@ -157,10 +157,77 @@ def one_of(text: str, name: str) -> bool:
     """Whether ``name`` is one of several names in a joined artist ``text``, not all of
     it: at its start or after a separator, and followed by its end or a separator ("Ak3k"
     in "do not resurrect, Ak3k"; not "Ash" in "Ashen Vale & Bell")."""
-    folded = _folded(_unescaped(text))[0].strip()
+    return _place(_folded(_unescaped(text))[0], name) is not None
+
+
+def split_around(text: str, name: str) -> list[str] | None:
+    """A joined artist ``text`` cut around one of its names (``one_of``) and nowhere else:
+    the text before that name and the text after it are one name each, the separators
+    between them dropped ("Lumen Vale & Orrin Pike" around "Lumen Vale": Lumen Vale,
+    Orrin Pike; "Kali Fen, Salt, Ash & Ember" around "Kali Fen": Kali Fen, "Salt, Ash &
+    Ember"). The text's own spelling of each, in its order. None when ``name`` is not
+    one of several names in it - also when it is the whole text."""
+    original = _unescaped(text)
+    folded, origin = _folded(original)
+    found = _place(folded, name)
+    if found is None:
+        return None
+    start, end = origin[found[0]], origin[found[1] - 1] + 1
+    parts = [_before(original[:start]), original[start:end], _after(original[end:])]
+    names = [" ".join(p.split()) for p in parts if p.strip()]
+    keys = [_key(n) for n in names]
+    if len(names) < 2 or not all(keys) or len(set(keys)) != len(keys):
+        return None
+    return names
+
+
+_RUN_WORD = re.compile(r"^\s+(?:and|x|with)\s+$", re.I)
+
+
+def _before(text: str) -> str:
+    """The name before a separator run (``split_around``): spaces and punctuation dropped
+    from its end, or one separator word between spaces alone ("Ash x "): a word beside
+    punctuation stays in its name ("Malcolm Ivo X & ")."""
+    trimmed = text.rstrip(" \t" + "".join(_PUNCTUATION)).rstrip()
+    if trimmed != text.rstrip():
+        return trimmed
+    words = text.rstrip().rsplit(None, 1)
+    if len(words) == 2 and _RUN_WORD.fullmatch(f" {words[1]} "):
+        return words[0]
+    return text
+
+
+def _after(text: str) -> str:
+    """The name after a separator run (``split_around``): spaces and punctuation dropped
+    from its start - but not a punctuation character beginning the name after a space
+    ("& +44") -, or one separator word between spaces alone (" x Bell"): a word beside
+    punctuation stays in its name ("& X Ambassadors")."""
+    index, seen = 0, False
+    while index < len(text):
+        ch = text[index]
+        if ch.isspace():
+            index += 1
+        elif ch in _PUNCTUATION:
+            if seen and text[index - 1].isspace() and text[index + 1 : index + 2].isalnum():
+                break  # (a name that begins with it: "+44")
+            index, seen = index + 1, True
+        else:
+            break
+    if seen:
+        return text[index:]
+    words = text.split(None, 1)
+    if len(words) == 2 and _RUN_WORD.fullmatch(f" {words[0]} ") and text[:1].isspace():
+        return words[1]
+    return text
+
+
+def _place(folded: str, name: str) -> tuple[int, int] | None:
+    """Where ``name`` is one of several names in a folded joined text (``one_of``): its
+    first such place, from its first character to past its last; None when it is not
+    (``_folded`` leaves no space at either end)."""
     wanted = _folded(_unescaped(name).strip())[0]
     if not wanted or wanted == folded:
-        return False
+        return None
     start = folded.find(wanted)
     while start >= 0:
         before, rest = folded[:start].rstrip(), folded[start + len(wanted) :]
@@ -176,9 +243,9 @@ def one_of(text: str, name: str) -> bool:
             or (rest[:1] == " " and any(follows.startswith(w + " ") for w in _WORDS))
         )
         if opened and closed and (before or follows):
-            return True
+            return start, start + len(wanted)
         start = folded.find(wanted, start + 1)
-    return False
+    return None
 
 
 def maybe_joined(text: str) -> bool:

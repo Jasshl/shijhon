@@ -199,14 +199,20 @@ class Repository:
         *,
         enable_after: bool = False,
         creator: str = "",
+        default_dial: bool = False,
     ) -> str:
         """Save one creation and its first run atomically; retries reuse that creation.
         ``creator``: the agent grant that asks, "" for the owner on the dashboard; the
         mix's work runs under its authority (``Requests.guard``)."""
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,128}", key):
             raise PlaylistError("Reload the discovery mix form before submitting.")
-        original = json.dumps([definition.model_dump(), enable_after], sort_keys=True)
-        input_hash = hashlib.sha256(original.encode()).hexdigest()
+
+        def digest(values: dict[str, Any]) -> str:
+            original = json.dumps([values, enable_after], sort_keys=True)
+            return hashlib.sha256(original.encode()).hexdigest()
+
+        values = definition.model_dump()
+        input_hash = digest(values)
         async with self.store.transaction() as db:
             cursor = await db.execute(
                 "SELECT id,input_hash,creator FROM playlist_discovery_requests"
@@ -218,7 +224,20 @@ class Repository:
                 if old["creator"] is not None and old["creator"] != creator:
                     raise PlaylistError("This mix key is unavailable here.")
                 if old["input_hash"] != input_hash:
-                    raise PlaylistError("This mix key was already used with different input.")
+                    # A retry across the upgrade may have omitted the old default
+                    # of 70. New hashes always include the new fields, even if empty.
+                    if default_dial:
+                        values["unfamiliar_percent"] = 70
+                    for field in (
+                        "new_from_artists",
+                        "seed_artists",
+                        "seed_songs",
+                        "exclude_genres",
+                    ):
+                        if not values[field]:
+                            values.pop(field)
+                    if old["input_hash"] != digest(values):
+                        raise PlaylistError("This mix key was already used with different input.")
                 return str(old["id"])
             ident, run = secrets.token_hex(12), secrets.token_hex(12)
             await db.execute(

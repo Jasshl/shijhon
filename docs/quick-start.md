@@ -1,7 +1,7 @@
 # Quick start with Docker Compose
 
 ```sh
-git clone --branch v0.12.1 https://github.com/Jasshl/shijhon && cd shijhon
+git clone --branch v0.13.0 https://github.com/Jasshl/shijhon && cd shijhon
 ./setup.sh
 ```
 
@@ -62,15 +62,15 @@ Music you add to the music folder later appears in apps by itself. Once Navidrom
 scanned it, this usually takes a minute or two, and at most about five minutes.
 **Collection → More → Refresh music** on the dashboard shows it at once.
 
-Apps show **All** by default: your imports and favorites, plus everything Shijhon added
-from the catalog for you. You can switch to another library on the Collection page ([your
+Apps show **Your library** by default: your imports, the songs and albums you favorite and
+the albums you add. You can switch to a custom library on the Collection page ([your
 collection](collection.md)).
 
 To upload your own music files, enable the optional
 [music-import storage](deployment.md#music-imports) and open **Collection → Import music**.
 Before the first import, an administrator chooses which account counts as the importer
 of the music already on the server. After that setup, new accounts start empty, and each
-person's uploads join their **Original imported library** and **All**. Other people can
+person's uploads join their **Your library**. Other people can
 add shared music to their own libraries without it counting as their import.
 
 The connection is not encrypted, as with a plain Navidrome, so use it only on a network

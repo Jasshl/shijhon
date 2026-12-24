@@ -204,6 +204,41 @@ class NavidromeOwn:
                 return str(entry.get("id") or "") or None
         return None
 
+    async def artist_id(self, connection: OwnerAuthorization, name: str) -> str:
+        """A single exact match for a named seed missing from the listener's profile."""
+        reply = await self._call(
+            connection,
+            "search3",
+            [("query", name), ("artistCount", "10"), ("albumCount", "0"), ("songCount", "0")],
+        )
+        found = reply.get("searchResult3")
+        rows = _entries(found.get("artist") if isinstance(found, dict) else None)
+        matches = {
+            entry["id"]
+            for entry in rows[:10]
+            if isinstance(entry.get("id"), str)
+            and entry["id"] not in ("", "-1")
+            and fold(_name(entry.get("name"))) == fold(name)
+        }
+        return matches.pop() if len(matches) == 1 else ""
+
+    async def similar_artists(
+        self, connection: OwnerAuthorization, ident: str, limit: int
+    ) -> list[str]:
+        """Navidrome may supply a name without a library ID for a new artist."""
+        reply = await self._call(
+            connection,
+            "getArtistInfo2",
+            [("id", ident), ("count", str(limit)), ("includeNotPresent", "true")],
+        )
+        info = reply.get("artistInfo2")
+        rows = _entries(info.get("similarArtist") if isinstance(info, dict) else None)
+        return [
+            name
+            for row in rows
+            if isinstance(row.get("name"), str) and (name := _name(row["name"]))
+        ][:limit]
+
     async def similar(
         self,
         connection: OwnerAuthorization,

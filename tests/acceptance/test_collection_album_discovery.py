@@ -178,7 +178,7 @@ def albums(
                     )
             for user, profile in (("first", "partial"), ("second", "other")):
                 await app.store.execute(
-                    "INSERT INTO collection_preferences VALUES (?,?,0)",
+                    "INSERT INTO collection_preferences VALUES (?,?,0,'whole')",
                     [users[user], profile],
                 )
 

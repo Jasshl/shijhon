@@ -2,10 +2,13 @@
 library held then that no account's record explained - much of what Shijhon added before
 recorded nothing per account. They are in no account's library (they stay in Navidrome,
 in playlists, in search and in the Collection page's "Everything on the server") until
-``shijhon carry-over --account NAME`` gives them, once, to that account's Shijhon library,
-and so to its All (``policy.shijhon_albums``). Giving them again to the same account
-changes nothing; another account gets them only with ``--replace``, and the first one then
-no longer has them by this rule.
+``shijhon carry-over --account NAME`` gives them to that account's Your library, as
+albums it added (``collection_reasons`` 'add' by each release's ref, ``via``
+'carryover', with the time they were given; an account given them before schema 52 found
+them in its "Earlier additions" library, which this leaves alone). Giving them again to
+the same account adds what is missing (a release the library had not indexed yet, say)
+and changes nothing else; another account gets them only with ``--replace``, which moves
+the adds this gave (not those the first account made itself).
 
 The account is the one Navidrome names, by its immutable user ID (resolved by the caller,
 ``access.AccessService.verify``). Only Shijhon's database is written, in one short
@@ -72,25 +75,42 @@ def give(
     conn: sqlite3.Connection,
     user_id: str,
     username: str,
+    library_id: str,
     *,
     replace: bool = False,
     now: float | None = None,
 ) -> Given:
-    """Give the carried-over albums to the account, in one transaction (``conn`` in
-    autocommit mode). The same account again: nothing changes. Another account's already:
-    ``GivenAlready``, unless ``replace``."""
+    """Give the carried-over albums to the account's Your library in ``library_id``, in one
+    transaction (``conn`` in autocommit mode): an explicit add of each release, by its ref
+    (whatever the library index has of it yet). The same account again: what is missing is
+    added. Another account's already: ``GivenAlready``, unless ``replace``."""
     if not user_id:
         raise ValueError("an account's user ID is needed")
     conn.execute("BEGIN IMMEDIATE")
     try:
         found = state(conn)
         before = found.owner
-        if before is not None and before.user_id == user_id:
-            conn.execute("ROLLBACK")
-            return Given(found, changed=False, previous=None)
-        if before is not None and not replace:
+        if before is not None and before.user_id != user_id and not replace:
             raise GivenAlready(before)
-        owner = Owner(user_id, username, time.time() if now is None else now)
+        same = before is not None and before.user_id == user_id
+        owner = before if same else Owner(user_id, username, time.time() if now is None else now)
+        assert owner is not None
+        if before is not None and not same:
+            conn.execute(
+                "DELETE FROM collection_reasons WHERE owner_id=? AND reason='add'"
+                " AND via='carryover'",
+                [before.user_id],
+            )
+        added = conn.execute(
+            "INSERT OR IGNORE INTO collection_reasons(owner_id,library_id,reason,item,at,"
+            "album_id,via) SELECT ?,?,'add',r.ref,?,r.album_id,'carryover'"
+            " FROM collection_carryover c"
+            " JOIN releases r ON r.ref=c.release_ref AND r.removing_at IS NULL",
+            [owner.user_id, library_id, owner.given_at],
+        ).rowcount
+        if same:
+            conn.execute("COMMIT")
+            return Given(found, changed=added > 0, previous=None)
         conn.execute(
             "INSERT INTO collection_carryover_owner(slot,owner_id,username,given_at)"
             " VALUES (1,?,?,?) ON CONFLICT(slot) DO UPDATE SET owner_id=excluded.owner_id,"

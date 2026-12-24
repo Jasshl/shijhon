@@ -280,3 +280,43 @@ async def test_waiters_share_an_unavailable_answer_and_ask_again_after_a_denial(
         release.set()
     assert failures == [AccessDenied] * 3
     assert asked == 3
+
+
+@pytest.mark.parametrize(
+    ("answer", "removed"),
+    [
+        (httpx.Response(404, json={"error": "User(id:gone-1) not found"}), True),
+        (httpx.Response(404, text="404 page not found"), None),  # a reverse proxy's
+        (httpx.Response(404, text="<html>Not Found</html>"), None),
+        (httpx.Response(404, json={"error": "User(id:other) not found"}), None),
+        (httpx.Response(404, json={"message": "not found"}), None),
+        (httpx.Response(500, json={"error": "User(id:gone-1) not found"}), None),
+        (httpx.Response(200, json={"id": "gone-1", "userName": "listener"}), False),
+    ],
+)
+async def test_an_account_is_removed_only_on_navidrome_s_own_word(
+    answer: httpx.Response, removed: bool | None
+) -> None:
+    """Only Navidrome's JSON error naming the missing user, answering the service sign-in,
+    says an account is gone (``None``: it could not say)."""
+    from shijhon.navidrome.client import NavidromeService
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/auth/login":
+            return httpx.Response(200, json={"token": "service-token", "isAdmin": True})
+        assert request.headers["x-nd-authorization"] == "Bearer service-token"
+        assert request.url.path == "/api/user/gone-1"
+        return answer
+
+    service = NavidromeService("http://navidrome.invalid", "service", "invented")
+    await service.http.aclose()
+    service.http = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    try:
+        access = AccessService(service)
+        if removed is None:
+            with pytest.raises(AccessUnavailable):
+                await access.removed("gone-1")
+        else:
+            assert await access.removed("gone-1") is removed
+    finally:
+        await service.aclose()

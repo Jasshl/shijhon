@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections import Counter
@@ -179,14 +180,23 @@ async def ask(
     payload: dict[str, Any],
     schema: type[Model],
     instructions: str,
+    *,
+    checkpoint: dict[str, Any] | None = None,
 ) -> Model:
     try:
         with anyio.fail_after(service.settings.ai_seconds):
             prompt = json.dumps(payload, ensure_ascii=False)
+            if checkpoint is not None:
+                key = hashlib.sha256((schema.__name__ + instructions + prompt).encode()).hexdigest()
+                if checkpoint.get("key") == key:
+                    return schema.model_validate(checkpoint["answer"])
             raw = await service.curator.exchange(
                 connection, prompt, schema=schema, instructions=instructions
             )
-        return schema.model_validate(raw)
+        answer = schema.model_validate(raw)
+        if checkpoint is not None:
+            checkpoint.update(key=key, answer=answer.model_dump())
+        return answer
     except PlaylistError:
         raise
     except Exception:
@@ -201,6 +211,7 @@ async def context(
     library: bool,
     limit: int = 100,
     history_days: int | None = None,
+    for_taste: bool = False,
     authorize: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """No broad library/history reads unless each influence was explicitly enabled."""
@@ -212,7 +223,13 @@ async def context(
     result: dict[str, Any] = {}
     if history:
         await check()
-        listens, _ = await service.history.sync(connection, authorize=authorize)
+        listens, _ = await service.history.sync(connection, authorize=authorize, observed_only=True)
+        # A report still describes the actual history. Only listening used to
+        # suggest songs is subject to the person's exclusions.
+        complete = is_complete(listens)
+        if for_taste and service.taste:
+            excluded = await service.taste.exclusions.current(connection.user_id)
+            listens = await excluded.filter(listens)
         await check()
         # Aggregated music names, with no timeline, account name or credentials. Navidrome
         # gives songs last played lately with their plays over all time, not each listen.
@@ -232,7 +249,7 @@ async def context(
             if plays
             else "recording_listen_counts"
         )
-        result["history_complete"] = is_complete(listens)
+        result["history_complete"] = complete
     if library:
         await check()
         if service.library_context:
@@ -327,9 +344,16 @@ async def resolved(
     connection: Connection,
     wanted: dict[str, Any],
     failures: list[str] | None = None,
+    *,
+    progress: dict[str, Any] | None = None,
 ) -> Track | None:
     """The wanted recording, as the existing album plan has it (``failures``: the
     catalog's errors meanwhile)."""
+    if progress is not None:
+        key = hashlib.sha256(json.dumps(wanted, sort_keys=True).encode()).hexdigest()
+        if key in progress:
+            return Track.model_validate(progress[key]) if progress[key] else None
+        wanted = {**wanted, "discovery": True}
     found = (
         await service.resolver.resolve(connection, wanted)
         if failures is None
@@ -340,6 +364,8 @@ async def resolved(
             update={k: wanted[k] for k in ("required_title", "required_album")}
         )
         found = await service.matched_edition(found)
+    if progress is not None and not failures and len(progress) < 300:
+        progress[key] = found.model_dump() if found else None
     return found
 
 
@@ -385,6 +411,7 @@ async def explicit_tracks(
     library: bool = True,
     kept: dict[int, tuple[Track, dict[str, Any]]] | None = None,
     edits: Edits | None = None,
+    progress: dict[str, Any] | None = None,
 ) -> Curated:
     """The caller's tracks in their order: each the library's recording, else the
     catalog's - the original when several versions match. What resolves is published and
@@ -437,7 +464,7 @@ async def explicit_tracks(
                 "lenient_credit": True,
             }
             failures: list[str] = []
-            found = await resolved(service, connection, wanted, failures)
+            found = await resolved(service, connection, wanted, failures, progress=progress)
             await check()
             if (
                 (found is None or not accepted(suggestion, wanted, found))
@@ -449,7 +476,7 @@ async def explicit_tracks(
                 await anyio.sleep(RETRY_PAUSE)
                 await check()
                 failures = []
-                found = await resolved(service, connection, wanted, failures)
+                found = await resolved(service, connection, wanted, failures, progress=progress)
                 await check()
             if found is None or not accepted(suggestion, wanted, found):
                 explanation = await service.resolver.explain(
@@ -551,12 +578,15 @@ async def generate(
     edits: Edits | None = None,
     library: Callable[[], Awaitable[bool]] | None = None,
     kept: dict[int, tuple[Track, dict[str, Any]]] | None = None,
+    progress: dict[str, Any] | None = None,
 ) -> Curated:
     """``own``: the native playlist this definition publishes (refreshes); ``edits``: the
     owner's edits of it. ``library``: whether the requester may currently read the library
     beyond what it names (an agent's library grant); None: the owner's own request, which
     always may. ``kept``: explicit tracks already published (``explicit_tracks``)."""
     detected = False
+    saved = progress if progress is not None else {}
+    matches = saved.setdefault("matches", {})
 
     async def check() -> None:
         if authorize:
@@ -576,12 +606,14 @@ async def generate(
             library=library is None or await library(),
             kept=kept,
             edits=edits,
+            progress=matches,
         )
     influences = await context(
         service,
         connection,
         history=definition.use_history,
         library=definition.use_library,
+        for_taste=True,
         authorize=authorize,
     )
     attempted: list[Suggestion] = []
@@ -680,6 +712,7 @@ async def generate(
             + (REFERENCE + FACTS if reference else "")
             + (EDITS if user_edits else "")
             + (SOUND if pool_sound is not None else ""),
+            checkpoint=saved.setdefault(f"proposal-{round_number}", {}),
         )
         assert isinstance(answer, Proposals)
         proposals = list(answer.tracks)
@@ -692,8 +725,8 @@ async def generate(
             if suggestion in attempted:
                 continue
             attempted.append(suggestion)
-            wanted = {**suggestion.wanted(), "strict_album": True}
-            found = await resolved(service, connection, wanted)
+            wanted = {**suggestion.wanted(), "strict_album": True, "discovery": True}
+            found = await resolved(service, connection, wanted, progress=matches)
             if not accepted(suggestion, wanted, found):
                 skipped += 1
                 continue
@@ -724,15 +757,26 @@ async def generate(
                     )
                 ),
             )
+        # Final ordering still enforces the requested constraints. On the last
+        # attempt, ask for only as many distinct songs as the artist cap permits.
+        if service.taste and service.taste.steering.hidden_now(connection.user_id):
+            hidden = await service.taste.steering.hidden_tracks(
+                connection.user_id, list(pool.values())
+            )
+            pool = {key: track for key, track in pool.items() if track.id not in hidden}
         artists = Counter(fold(s.artist) for s in pool.values())
-        if sum(min(n, definition.max_per_artist) for n in artists.values()) < definition.count:
+        available = sum(min(n, definition.max_per_artist) for n in artists.values())
+        if available < definition.count and round_number < 2 and len(attempted) < budget:
             continue
+        if not available:
+            break
+        target = definition.model_copy(update={"count": min(available, definition.count)})
         options = {f"candidate-{i}": s for i, s in enumerate(pool.values())}
         await facts.describe(list(options.values()))
         await check()
         base = {
             "instructions": definition.brief,
-            "count": definition.count,
+            "count": target.count,
             "max_per_artist": definition.max_per_artist,
             **({"reference": reference} if reference else {}),
             **({"user_edits": user_edits} if user_edits else {}),
@@ -751,6 +795,7 @@ async def generate(
             {**base, "candidates": [candidate(s, i, facts) for i, s in options.items()]},
             schema,
             ORDER + notes,
+            checkpoint=saved.setdefault(f"order-{round_number}", {}),
         )
         assert isinstance(ordered, Ordered)
         await check()
@@ -762,7 +807,7 @@ async def generate(
             raise PlaylistError(
                 "AI selected a recording outside the resolved candidates."
             ) from None
-        validate(selected, definition)
+        validate(selected, target)
         revision = "none"
         flagged = [s.id for s in ordered.selections if s.fit != "meets"]
         unused = [i for i in options if i not in {s.id for s in ordered.selections}]
@@ -770,7 +815,7 @@ async def generate(
             revised = await revise(
                 service,
                 connection,
-                definition,
+                target,
                 base,
                 options,
                 ordered,
@@ -794,6 +839,17 @@ async def generate(
             "sound_pool": pools,
             "left_out": left_out,
         }
+        if definition.review_before_publishing or len(selected) < definition.count:
+            # A preview can use an unused, resolved candidate without a second
+            # request to the model. Skip songs the model replaced on revision.
+            taken = {s.id for s in selected}
+            alternatives = [
+                {"track": options[key].model_dump(), "facts": facts.shown(options[key])}
+                for key in unused
+                if options[key].id not in taken
+            ]
+            if alternatives:
+                curation["alternatives"] = alternatives
         return Curated(
             selected,
             skipped,

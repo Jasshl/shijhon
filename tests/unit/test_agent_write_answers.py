@@ -242,7 +242,9 @@ def test_explicit_tracks_are_their_own_count_and_keep_their_replay_hash() -> Non
     songs = [{"artist": "A", "title": "One"}, {"artist": "B", "title": "Two"}]
     inferred = PlaylistRequest(name="N", tracks=songs)
     assert inferred.count == 2 and inferred.definition().count == 2
-    assert PlaylistRequest(name="N", tracks=songs, count=30).count == 2
+    longer = PlaylistRequest(name="N", tracks=songs, count=30)
+    assert longer.count == 30 and longer.definition().count == 2
+    assert longer.canonical() != inferred.canonical()
     # An earlier request that sent the right count replays under the same hash.
     assert digest(PlaylistRequest(name="N", tracks=songs, count=2).canonical()) == digest(
         inferred.canonical()
@@ -266,7 +268,7 @@ def test_tool_descriptions_state_the_defaults_and_the_request_id(tmp_path: Path)
             described = {t["name"]: t["description"] for t in reply.json()["result"]["tools"]}
             create = " ".join(described["create_playlist"].split())
             assert "max_per_artist defaults to 2" in create
-            assert "`count` is ignored" in create and "inside `request`" in create
+            assert "`count` defaults to their number" in create and "inside `request`" in create
             add = " ".join(described["add_playlist_tracks"].split())
             assert "not a Navidrome playlist ID" in add
             importing = " ".join(described["import_playlist"].split())

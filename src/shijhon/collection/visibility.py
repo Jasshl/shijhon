@@ -26,6 +26,7 @@ from shijhon.collection.query_index import (
     SetupRequired,
     SourcePage,
     digest,
+    favorite_artist_row,
     patience,
 )
 from shijhon.proxy.app import ProxyApp, RequestContext
@@ -194,6 +195,81 @@ def external_failure(call: RestCall, answer: LibraryAnswer | None) -> LibraryAns
     return response(call, answer.status, payload)
 
 
+# An artists index merged with more rows than this is merged in a worker thread.
+MERGE_IN_THREAD = 2000
+
+
+def _sort_name(name: str, articles: Sequence[str]) -> str:
+    """An artist's name as an index orders it: without a leading ignored article."""
+    folded = name.strip().casefold()
+    for article in articles:
+        lead = article.casefold() + " "
+        if folded.startswith(lead):
+            return folded[len(lead) :].lstrip()
+    return folded
+
+
+def _index_group(key: str, groups: Sequence[str]) -> str:
+    """The index group of a sort name: the group naming its first letter (a single letter,
+    or a range such as ``X-Z``), else ``#`` for what is no letter, else the letter."""
+    first = key[:1].upper()
+    if not first.isalpha():
+        return "#"
+    for group in groups:
+        if group == first or (
+            len(group) >= 3 and group[1] == "-" and group[0] <= first <= group[2]
+        ):
+            return group
+    return first
+
+
+def merge_artists(
+    rows: Sequence[Mapping[str, Any]], extra: Sequence[Mapping[str, Any]], articles: Sequence[str]
+) -> list[dict[str, Any]]:
+    """Navidrome's artists index (in its order) with more artists, each in its index group
+    (an existing group, else a new one in letter order, ``#`` last) and by name, in one
+    pass: each extra artist goes before the first row that sorts after it."""
+    groups = list(dict.fromkeys(str(row.get("__index", "#")) for row in rows))
+    keyed = []
+    for artist in extra:
+        name = _sort_name(str(artist.get("name") or ""), articles)
+        group = _index_group(name, groups)
+        if group not in groups:
+            at = next(
+                (n for n, g in enumerate(groups) if (g == "#", g) > (group == "#", group)),
+                len(groups),
+            )
+            groups.insert(at, group)
+        keyed.append((group, name, artist))
+    rank = {group: n for n, group in enumerate(groups)}
+    pending = sorted(
+        ((rank[group], name, n, artist) for n, (group, name, artist) in enumerate(keyed)),
+        key=lambda item: item[:3],
+    )
+    merged: list[dict[str, Any]] = []
+    k = 0
+    for row in rows:
+        name = _sort_name(str(row.get("name") or ""), articles)
+        mine = (rank[str(row.get("__index", "#"))], name)
+        while k < len(pending) and pending[k][:2] < mine:
+            merged.append({**pending[k][3], "__index": groups[pending[k][0]], "__favorite": 1})
+            k += 1
+        merged.append(dict(row))
+    for item in pending[k:]:
+        merged.append({**item[3], "__index": groups[item[0]], "__favorite": 1})
+    return merged
+
+
+def _played_list(call: RestCall) -> bool:
+    """An album list of what was played (``recent``, ``frequent``): as Navidrome gives it,
+    whether the albums are in the library or not - the apps' own recently and often played
+    lists keep showing what was listened to."""
+    return call.name in ("getAlbumList", "getAlbumList2") and (call.get("type") or "") in (
+        "recent",
+        "frequent",
+    )
+
+
 class Visibility:
     def __init__(
         self,
@@ -325,6 +401,8 @@ class Visibility:
         if not isinstance(verdict, Caller):
             return None  # no supplied credentials: Navidrome decides the answer
         real = self.real_audio(verdict.username)
+        if not real and _played_list(call):
+            return None  # what the account played, kept or not: Navidrome's own list
         try:
             principal = await self.access.grants(verdict.username)
             if not principal.can_access(self.access.navidrome.library_id):
@@ -529,6 +607,29 @@ class Visibility:
             complete=not count,
         )
 
+    async def _favorites(self, page: SourcePage, favorites: list[tuple[str, str]]) -> SourcePage:
+        """Add to an artists index the favorited artists it does not list
+        (``QueryIndex.favorite_artists``: Navidrome's own entries of them), in their index
+        groups and name order. Marked ``__favorite``: listed while the account's favorites
+        list them, credited on a selected song or not."""
+        listed = {str(row.get("id")) for row in page.rows}
+        extra = [
+            row
+            for ident, entry in favorites
+            if ident not in listed and (row := favorite_artist_row(ident, entry)) is not None
+        ]
+        if not extra:
+            return page
+        meta = (page.envelope or {}).get("meta") or {}
+        articles = [w for w in str(meta.get("ignoredArticles") or "").split() if w]
+        if len(page.rows) + len(extra) > MERGE_IN_THREAD:
+            rows = await anyio.to_thread.run_sync(merge_artists, page.rows, extra, articles)
+        else:
+            rows = merge_artists(page.rows, extra, articles)
+        added = len(rows) - len(page.rows)
+        total = page.total + added if page.total is not None else None
+        return replace(page, rows=rows, total=total)
+
     async def _list(
         self, call: RestCall, binding: Binding, mode: Selection | None, validate: Any
     ) -> LibraryAnswer:
@@ -566,16 +667,34 @@ class Visibility:
             if k not in _PRIVATE | {count, offset_name, "ifModifiedSince"}
         )
 
+        # The artists list with the albums list ``whole``: also the artists the account
+        # favorited, where Navidrome's own index does not list them (a song's artist).
+        # With Navidrome's entries of them in its key, a read that changes one (when it
+        # was favorited) makes a new list.
+        favorites = (
+            await self.index.favorite_artists(binding)
+            if call.name in ("getArtists", "getIndexes") and mode != REAL_AUDIO
+            else []
+        )
+
         async def fetch(offset: int, limit: int) -> SourcePage:
             if not count and offset:
                 return SourcePage([])
-            return await self._source(
+            page = await self._source(
                 source, source_container, field, count, offset_name, offset, limit
             )
+            if favorites:
+                page = await self._favorites(page, favorites)
+            return page
 
         # Unpaginated artist indexes/directories are bounded by response bytes instead
         # of a made-up row limit. The cache's row budget remains an absolute ceiling.
-        query_key: object = (source.name, key_params, header(call.headers, b"host"))
+        query_key: object = (
+            source.name,
+            key_params,
+            header(call.headers, b"host"),
+            *((tuple(favorites),) if favorites else ()),
+        )
         if call.name == "getRandomSongs":
             params = [(k, v) for k, v in key_params if k not in _SEARCH_COUNTS]
             query_key = ("search3", "song", params, header(call.headers, b"host"))
@@ -717,6 +836,7 @@ class Visibility:
             groups: dict[str, list[dict[str, Any]]] = {}
             for artist in rows:
                 group = artist.pop("__index", "#")
+                artist.pop("__favorite", None)
                 groups.setdefault(group, []).append(artist)
             if groups:
                 meta["index"] = [

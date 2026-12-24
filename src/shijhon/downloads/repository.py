@@ -14,6 +14,7 @@ from shijhon.downloads.model import CHANGED_MEANWHILE, MAX_BATCHES, PreparationE
 from shijhon.store import Store
 
 SHOWN_ITEMS = 50  # songs of a batch the Downloads page lists
+BATCH_PAGE = 20
 
 
 class Repository:
@@ -41,37 +42,64 @@ class Repository:
             raise PreparationError("That preparation batch is unavailable.")
         return str(row["state"])
 
-    async def batches(self, owner: str, shown: int = SHOWN_ITEMS) -> list[dict[str, Any]]:
-        """The owner's recent batches with their totals and first ``shown`` songs (a
-        batch can hold as many songs as a playlist import; its snapshot is not read)."""
-        rows = await self.store.fetchall(
-            "SELECT id,owner,generation,library_id,playlist_id,title,created,state,error,"
-            "creator FROM audio_batches WHERE owner=? ORDER BY created DESC LIMIT 20",
-            [owner],
-        )
+    async def batches(
+        self, owner: str, shown: int = SHOWN_ITEMS, *, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """Read progress consistently, off the writer. New work cannot bury a running batch."""
         found = []
-        for row in rows:
-            batch = dict(row)
-            totals = await self.store.fetchone(
-                "SELECT COUNT(*) AS n,COALESCE(SUM(entries),0) AS total,"
-                "COALESCE(SUM(CASE WHEN state='available' THEN entries ELSE 0 END),0)"
-                " AS available,"
-                "COALESCE(SUM(CASE WHEN state='failed' THEN entries ELSE 0 END),0) AS failed"
-                " FROM audio_items WHERE batch=?",
-                [batch["id"]],
+        async with self.store.snapshot() as db:
+            rows = await db.execute_fetchall(
+                "SELECT id,owner,generation,library_id,playlist_id,title,created,state,error,"
+                "creator,COUNT(*) OVER () AS batch_count FROM audio_batches WHERE owner=?"
+                " ORDER BY CASE WHEN state IN ('running','canceling') THEN 0"
+                " WHEN state='queued' THEN 1 ELSE 2 END, created DESC,id LIMIT ? OFFSET ?",
+                [owner, BATCH_PAGE, offset],
             )
-            assert totals is not None
-            items = await self.store.fetchall(
-                "SELECT * FROM audio_items WHERE batch=? ORDER BY position LIMIT ?",
-                [batch["id"], shown],
-            )
-            batch["items"] = [dict(item) for item in items]
-            batch["total"] = totals["total"]
-            batch["unique"] = totals["n"]
-            batch["available"] = totals["available"]
-            batch["failed"] = totals["failed"]
-            found.append(batch)
+            for row in rows:
+                batch = dict(row)
+                (totals,) = await db.execute_fetchall(
+                    "SELECT COUNT(*) AS n,COALESCE(SUM(entries),0) AS total,"
+                    "COALESCE(SUM(CASE WHEN state='available' THEN entries ELSE 0 END),0)"
+                    " AS available,"
+                    "COALESCE(SUM(CASE WHEN state='failed' THEN entries ELSE 0 END),0) AS failed"
+                    " FROM audio_items WHERE batch=?",
+                    [batch["id"]],
+                )
+                items = await db.execute_fetchall(
+                    "SELECT * FROM audio_items WHERE batch=? ORDER BY position LIMIT ?",
+                    [batch["id"], shown],
+                )
+                active = list(
+                    await db.execute_fetchall(
+                        # In playlist order SQLite would scan even a finished batch for workers.
+                        "SELECT position,title,artist,state FROM audio_items INDEXED BY audio_work"
+                        " WHERE batch=?"
+                        " AND state IN ('waiting','preparing','fetching','verifying')"
+                        " ORDER BY position LIMIT ?",
+                        [batch["id"], SHOWN_ITEMS + 1],
+                    )
+                )
+                batch.update(
+                    items=[dict(item) for item in items],
+                    active=[dict(item) for item in active[:SHOWN_ITEMS]],
+                    more_active=len(active) > SHOWN_ITEMS,
+                    total=totals["total"],
+                    unique=totals["n"],
+                    available=totals["available"],
+                    failed=totals["failed"],
+                )
+                found.append(batch)
         return found
+
+    async def failures(self, owner: str, ident: str, offset: int) -> list[dict[str, Any]]:
+        """One row per recording, including the first position and number of repeats."""
+        rows = await self.store.fetchall(
+            "SELECT i.position,i.title,i.artist,i.entries,i.error FROM audio_items i"
+            " JOIN audio_batches b ON b.id=i.batch WHERE b.owner=? AND i.batch=?"
+            " AND i.state='failed' ORDER BY i.position LIMIT ? OFFSET ?",
+            [owner, ident, SHOWN_ITEMS + 1, offset],
+        )
+        return [dict(row) for row in rows]
 
     async def holding(
         self, db: aiosqlite.Connection, owner: str, authorization: str, generation: str
@@ -214,31 +242,27 @@ class Repository:
     async def finish(self, ident: str) -> None:
         """A batch changes terminal state only after every active song has finished."""
         async with self.store.transaction() as db:
-            async with db.execute("SELECT state FROM audio_batches WHERE id=?", [ident]) as cursor:
-                batch = await cursor.fetchone()
-            if batch is None:
-                return
-            # Which states its songs have (each found by index, however many songs).
+            # Read the batch and probe the index for each song state in one query.
             async with db.execute(
-                "SELECT"
-                " EXISTS(SELECT 1 FROM audio_items WHERE batch=?1 AND state IN"
+                "SELECT b.state,"
+                " EXISTS(SELECT 1 FROM audio_items WHERE batch=b.id AND state IN"
                 " ('waiting','preparing','fetching','verifying')) AS active,"
-                " EXISTS(SELECT 1 FROM audio_items WHERE batch=?1 AND state='queued') AS queued,"
-                " EXISTS(SELECT 1 FROM audio_items WHERE batch=?1 AND state='paused') AS paused,"
-                " EXISTS(SELECT 1 FROM audio_items WHERE batch=?1 AND state='failed') AS failed",
+                " EXISTS(SELECT 1 FROM audio_items WHERE batch=b.id AND state='queued') AS queued,"
+                " EXISTS(SELECT 1 FROM audio_items WHERE batch=b.id AND state='paused') AS paused,"
+                " EXISTS(SELECT 1 FROM audio_items WHERE batch=b.id AND state='failed') AS failed"
+                " FROM audio_batches b WHERE b.id=?",
                 [ident],
             ) as cursor:
-                found = await cursor.fetchone()
-            states = dict(found) if found is not None else {}
-            if states.get("active"):
+                batch = await cursor.fetchone()
+            if batch is None or batch["active"]:
                 return
             if batch["state"] == "canceling":
                 state = "canceled"
-            elif states.get("queued"):
+            elif batch["queued"]:
                 return
-            elif states.get("paused"):
+            elif batch["paused"]:
                 state = "paused"
-            elif states.get("failed"):
+            elif batch["failed"]:
                 state = "finished"
             else:
                 state = "complete"

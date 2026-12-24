@@ -131,7 +131,8 @@ def test_a_bulk_write_is_one_addition(world: World) -> None:
         for release in BULK:  # one after another, as a playlist's releases are added
             created = world.world.materialize(release).created
             songs = [created[t.ref] for t in release.tracks]
-            client.ok("star", {"id": songs[0]})  # a favorite: the album belongs in All
+            album = client.ok("getSong", {"id": songs[0]})["song"]["albumId"]
+            client.ok("star", {"albumId": album})  # a favorite: the album is kept
             new |= set(songs)
         until(client, new, time.monotonic() + SECONDS)
         for _ in range(5):

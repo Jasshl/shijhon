@@ -1,0 +1,108 @@
+/* The menu opens in the row, including inside scrolling song tables. */
+.song-tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  justify-items: end;
+  flex: 0 1 auto;
+  align-items: flex-start;
+  gap: var(--space-1);
+  max-width: 100%;
+  font-size: var(--text-sm);
+  white-space: normal;
+  text-align: start;
+}
+.song-tools:has(.song-options) {
+  grid-template-columns: minmax(0, 1fr) max-content var(--control-height);
+}
+.song-preview { grid-row: 1; grid-column: 2; z-index: 1; }
+.song-tools :is(.song-preview, summary.btn) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--control-height);
+  min-width: var(--control-height);
+  padding: var(--space-1);
+  width: fit-content;
+}
+.song-preview[data-playing] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.song-preview[data-playing] svg { display: none; }
+.song-preview[data-playing]::before {
+  content: "";
+  background: currentColor;
+  width: .75rem;
+  height: .75rem;
+}
+.song-options { grid-row: 1; grid-column: 1 / -1; min-width: 0; max-width: 100%; }
+.song-options > summary { list-style: none; margin-inline-start: auto; }
+.song-options > summary::-webkit-details-marker { display: none; }
+.song-choices, .song-reactions:not([hidden]), .song-page, .song-choices form {
+  display: grid;
+  align-items: stretch;
+  gap: var(--space-1);
+  overflow-wrap: anywhere;
+}
+.song-choices {
+  margin-block-start: var(--space-1);
+  padding: var(--space-2);
+  width: min(16rem, 68vw);
+  max-width: 100%;
+  border-radius: var(--radius-group);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  box-shadow: var(--shadow-card);
+}
+.song-choices :is(button, a), .song-page button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  justify-content: start;
+  text-align: start;
+  font-size: var(--text-sm);
+  min-height: var(--control-height);
+}
+.song-choices a { display: block; padding: var(--space-2); }
+.song-reactions .field-help { margin: 0 var(--space-2) var(--space-1); }
+.song-tools .song-feedback:not([hidden]), .song-player {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  width: min(17rem, 65vw);
+  overflow-wrap: anywhere;
+}
+.song-tools .song-feedback span { max-width: 17rem; }
+.song-player audio { max-width: 100%; width: min(17rem, 65vw); }
+.song-page { padding: var(--space-4); gap: var(--space-3); }
+.song-page audio { width: 100%; }
+.artist-mix { font-size: var(--text-sm); }
+@media (max-width: 44rem) {
+  .discovery-row:has(.song-options[open], .song-player, .song-feedback:not([hidden])) {
+    flex-wrap: wrap;
+  }
+}
+.song-results {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.song-results > li {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  overflow-wrap: anywhere;
+}
+.song-results > li + li { border-top: 1px solid var(--rule); }
+.song-results .cell-sub {
+  display: block;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  margin-block-start: var(--space-1);
+}

@@ -7,7 +7,7 @@ import json
 import re
 import secrets
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -26,6 +26,7 @@ from shijhon.playlists.model import (
     NativeId,
     PlaylistError,
     Suggestion,
+    Track,
     distinct,
     fingerprint,
 )
@@ -36,10 +37,12 @@ if TYPE_CHECKING:
 
 
 MOST_PER_ARTIST = 10  # the highest max_per_artist any playlist takes
+PICK_SECONDS = 3600
+PICKS_KEPT = 5000
 # What a run says of the songs the account's daily cap on adding left out.
 LIMIT_LEFT_OUT = (
     "The daily limit of added releases was reached, so songs whose releases are not in the "
-    "library yet were left out. The rest was published. They can be added again later."
+    "library yet were left out. They can be added again later."
 )
 
 
@@ -84,6 +87,15 @@ def artist_limit_error(tracks: Iterable[Suggestion], limit: int, how: str) -> st
     return f"The tracks exceed max_per_artist, which is {limit} here, for {', '.join(over)}. {how}"
 
 
+class Pick(Model):
+    """A ref from get_suggestions. Names are optional and must match that suggestion."""
+
+    ref: str = Field(pattern=r"^[A-Za-z0-9_-]{32}$")
+    artist: str = Field(default="", max_length=300)
+    title: str = Field(default="", max_length=300)
+    album: str = Field(default="", max_length=300)
+
+
 class PlaylistRequest(Model):
     # Keep the historical default and canonical request input stable for replays.
     # Only an explicitly empty name opts a prompt into automatic naming.
@@ -94,7 +106,7 @@ class PlaylistRequest(Model):
         ge=1,
         le=100,
         strict=True,
-        description="Songs a description asks for. Explicit tracks ignore it and use their number.",
+        description="Target length. With explicit tracks, defaults to their number.",
     )
     max_per_artist: int = Field(
         default=2,
@@ -105,7 +117,7 @@ class PlaylistRequest(Model):
     )
     use_history: bool = Field(default=False, strict=True)
     use_library: bool = Field(default=False, strict=True)
-    tracks: list[Suggestion] = Field(default_factory=list, max_length=100)
+    tracks: list[Suggestion | Pick] = Field(default_factory=list, max_length=100)
     save_instructions: bool = Field(default=False, strict=True)
     cadence: Literal["manual", "daily", "weekly"] = "manual"
     preview: bool = Field(default=False, strict=True)
@@ -136,10 +148,11 @@ class PlaylistRequest(Model):
     @model_validator(mode="before")
     @classmethod
     def count_of_tracks(cls, data: Any) -> Any:
-        """Explicit tracks are their own count, whatever was sent. A request whose count
-        already matched its tracks keeps its replay hash."""
+        """A longer goal matters for completion, never for dropping explicit picks."""
         if isinstance(data, dict) and isinstance(data.get("tracks"), list) and data["tracks"]:
-            return {**data, "count": len(data["tracks"])}
+            count = data.get("count")
+            if "count" not in data or (type(count) is int and 0 < count < len(data["tracks"])):
+                return {**data, "count": len(data["tracks"])}
         return data
 
     @field_validator("reference_playlists", "reference_songs")
@@ -163,21 +176,28 @@ class PlaylistRequest(Model):
         ):
             raise ValueError("explicit tracks cannot use context or recur")
         if message := artist_limit_error(
-            self.tracks,
+            (s for s in self.tracks if isinstance(s, Suggestion)),
             self.max_per_artist,
             "Pass a higher max_per_artist in the request, up to 10, or send fewer tracks by them.",
         ):
             raise ValueError(message)
         if self.cadence != "manual" and not self.save_instructions:
             raise ValueError("refreshes need explicit saved instructions")
-        self.definition()  # Validate the native playlist name too.
+        if not self.picks:
+            self.definition()  # Resolve refs before checking the whole artist limit and name.
         return self
 
+    @property
+    def picks(self) -> bool:
+        return any(isinstance(song, Pick) for song in self.tracks)
+
     def definition(self) -> Definition:
+        if self.picks:
+            raise RequestError("Resolve the suggestion references first.")
         return Definition(
             name="Described playlist" if self.name == "" and not self.tracks else self.name,
             auto_name=self.name == "" and not self.tracks,
-            count=self.count,
+            count=len(self.tracks) or self.count,
             max_per_artist=self.max_per_artist,
             unfamiliar_percent=0,
             exclude_days=0,
@@ -189,7 +209,7 @@ class PlaylistRequest(Model):
             mode="tracks" if self.tracks else "prompt",
             use_history=self.use_history,
             use_library=self.use_library,
-            tracks=self.tracks,
+            tracks=[s for s in self.tracks if isinstance(s, Suggestion)],
             save_instructions=self.save_instructions,
             review_before_publishing=self.preview,
             reference_playlists=self.reference_playlists,
@@ -263,6 +283,65 @@ class Requests:
     def __init__(self, service: Playlists) -> None:
         self.service = service
         self.store = service.repo.store
+        self._picks: OrderedDict[tuple[str, str, str], tuple[float, Track]] = OrderedDict()
+
+    def suggest(self, owner: str, grant: str, song: Track) -> str:
+        """Only this grant can use the ref. No catalog IDs from the caller are trusted."""
+        now = time.monotonic()
+        while self._picks and (
+            len(self._picks) >= PICKS_KEPT or next(iter(self._picks.values()))[0] <= now
+        ):
+            self._picks.popitem(last=False)
+        ref = secrets.token_urlsafe(24)
+        self._picks[owner, grant, ref] = (now + PICK_SECONDS, song)
+        return ref
+
+    def _resolve_picks(
+        self, owner: str, creator: str, spec: PlaylistRequest
+    ) -> tuple[PlaylistRequest, dict[str, Any]]:
+        """Freeze only source attribution. Resolve even a suggested song by its names."""
+        tracks: list[Suggestion] = []
+        credits: dict[str, Any] = {}
+        for position, pick in enumerate(spec.tracks, 1):
+            if isinstance(pick, Suggestion):
+                tracks.append(pick)
+                continue
+            found = self._picks.get((owner, creator, pick.ref))
+            if not found or found[0] <= time.monotonic():
+                raise RequestError("Unknown or expired suggestion. Call get_suggestions again.")
+            song = found[1]
+            if any(
+                supplied and supplied != actual
+                for supplied, actual in (
+                    (pick.artist, song.artist),
+                    (pick.title, song.title),
+                    (pick.album, song.album),
+                )
+            ):
+                raise RequestError("Use the suggestion's own names or send only its ref.")
+            tracks.append(Suggestion(artist=song.artist, title=song.title, album=song.album))
+            credits[str(position)] = {
+                "source": song.source,
+                "numbers": song.numbers,
+                "score": song.score,
+                "unfamiliar": song.unfamiliar,
+            }
+        # Validate with the actual artists, including mixed lists of refs and names.
+        resolved = PlaylistRequest.model_validate({**spec.model_dump(), "tracks": tracks})
+        return resolved, credits
+
+    @staticmethod
+    def credit_suggestions(
+        run: dict[str, Any], selected: list[Track], curation: dict[str, Any] | None
+    ) -> None:
+        """A missing or duplicate song must not shift credit to the next one."""
+        credits = run.get("suggestions")
+        if not credits or not curation:
+            return
+        resolved = (item for item in curation["tracks"] if item.get("song"))
+        for index, (track, item) in enumerate(zip(selected, resolved, strict=True)):
+            if credit := credits.get(str(item["position"])):
+                selected[index] = track.model_copy(update=credit)
 
     @property
     def library(self) -> str:
@@ -462,7 +541,8 @@ class Requests:
             isinstance(spec, PlaylistRequest)
             and bool(spec.reference_playlists or spec.reference_songs)
         )
-        if (spec.use_history and "history" not in scopes) or (
+        uses_picks = isinstance(spec, PlaylistRequest) and spec.picks
+        if ((spec.use_history or uses_picks) and "history" not in scopes) or (
             reads_library and "library" not in scopes
         ):
             raise RequestError(
@@ -487,6 +567,10 @@ class Requests:
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,128}", key):
             raise RequestError("Send an Idempotency-Key of 8 to 128 plain characters.")
         canonical = spec.canonical()
+        # Previously a track list always hashed as count=len(tracks), even if the
+        # submitted goal was larger. Distinguish new writes so rebinding their goal
+        # remains a conflict while a lost response from before the change can replay.
+        input_hash = digest(("tracks-v2:" if spec.tracks else "") + canonical)
         # The caller holds changes: token revocation, connection edits and enqueue are ordered.
         connection = await self.service.connection(owner)
         if creator:
@@ -503,9 +587,20 @@ class Requests:
         if old:
             if old["creator"] != creator or old["library"] != self.library:
                 raise RequestError("This request key is unavailable for this agent.", 403)
-            if old["input_hash"] != digest(canonical):
+            legacy = (
+                spec.tracks
+                and not spec.picks
+                and old["input_hash"]
+                == digest(spec.model_copy(update={"count": len(spec.tracks)}).canonical())
+            )
+            if old["input_hash"] != input_hash and not legacy:
                 raise RequestError("This request key was already used with different input.", 409)
             return old["id"], False
+        credits: dict[str, Any] = {}
+        if spec.picks:
+            if not creator:
+                raise RequestError("Suggestion references belong to an agent connection.", 403)
+            spec, credits = self._resolve_picks(owner, creator, spec)
         if not spec.tracks:
             self.usable_ai(connection)
         if spec.use_history:
@@ -530,6 +625,8 @@ class Requests:
                         {
                             "publish_after_generation": not spec.preview,
                             "enable_after": bool(spec.definition().interval),
+                            **({"target_count": spec.count} if spec.tracks else {}),
+                            **({"suggestions": credits} if credits else {}),
                         }
                     ),
                 ],
@@ -544,7 +641,7 @@ class Requests:
                     creator,
                     self.library,
                     key,
-                    digest(canonical),
+                    input_hash,
                     canonical,
                     run,
                     json.dumps(scopes or []),
@@ -577,13 +674,31 @@ class Requests:
             raise RequestError("This request is unavailable for this agent.", 404)
         return dict(row)
 
-    async def status(self, owner: str, ident: str, *, creator: str | None = None) -> dict[str, Any]:
+    async def status(
+        self, owner: str, ident: str, *, creator: str | None = None, label_hidden: bool = False
+    ) -> dict[str, Any]:
         await self.service.connection(owner)
         await self.owned(owner, ident, creator)
-        return await self.describe(owner, ident)
+        return await self.describe(owner, ident, label_hidden=label_hidden)
+
+    async def label_hidden(
+        self, owner: str, selected: list[dict[str, Any]], shown: list[dict[str, Any]]
+    ) -> None:
+        """Label explicit choices without disclosing what hid them."""
+        if selected and self.service.taste:
+            tracks = [Track.model_validate(s) for s in selected]
+            hidden = await self.service.taste.steering.hidden_tracks(owner, tracks)
+            for track, row in zip(tracks, shown, strict=True):
+                if track.id in hidden:
+                    row["hidden"] = True
 
     async def describe(
-        self, owner: str, ident: str, run: dict[str, Any] | None = None
+        self,
+        owner: str,
+        ident: str,
+        run: dict[str, Any] | None = None,
+        *,
+        label_hidden: bool = False,
     ) -> dict[str, Any]:
         """The latest run of the owner's playlist ``ident`` (a request's, or a discovery
         mix's), or its run ``run``, as its status shows it; the caller has checked who may
@@ -600,7 +715,7 @@ class Requests:
         # Published songs carry their Navidrome IDs, to edit the playlist by.
         native = run["data"].get("native_ids", []) if run["state"] == "published" else []
         ids = native if len(native) == len(selected) else [""] * len(selected)
-        return {
+        status: dict[str, Any] = {
             "id": ident,
             "run": run["id"],
             "state": run["state"],
@@ -609,6 +724,16 @@ class Requests:
             "name": spec.name,
             "count": spec.count,
             "refreshes": bool(mix["enabled"]),
+            **(
+                {"preview_revision": run["data"]["preview_revision"]}
+                if run["state"] == "preview" and run["data"].get("preview_revision")
+                else {}
+            ),
+            **{
+                key: run["data"][key]
+                for key in ("done_percent", "minimum", "short", "target_count", "clear_inbox")
+                if key in run["data"]
+            },
             # Songs the account's daily cap on adding left out of this run.
             **(
                 {
@@ -648,6 +773,9 @@ class Requests:
                 )
             },
         }
+        if label_hidden and (spec.mode == "tracks" or run["data"].get("agent")):
+            await self.label_hidden(owner, selected, status["selected"])
+        return status
 
     async def add_tracks(
         self,
@@ -717,12 +845,15 @@ class Requests:
             t["position"]: t for t in (reported["data"]["curation"]["tracks"] if reported else [])
         }
         tracks = list(definition.tracks)
+        previous = reported["data"] if reported else latest["data"]
+        credits = dict(previous.get("suggestions", {}))
         for change in addition.tracks:
             track = Suggestion.model_validate(change.model_dump(exclude={"replaces"}))
             if change.replaces is None:
                 tracks.append(track)
             elif report.get(change.replaces, {}).get("outcome") == "unresolved":
                 tracks[change.replaces - 1] = track
+                credits.pop(str(change.replaces), None)
             else:
                 raise RequestError(
                     f"Position {change.replaces} is not a left-out track of this playlist."
@@ -749,6 +880,8 @@ class Requests:
         data = {
             "publish_after_generation": not definition.review_before_publishing,
             "enable_after": False,
+            "target_count": max(len(tracks), previous.get("target_count", 0)),
+            **({"suggestions": credits} if credits else {}),
             # ``before``: the tracks saved so far, restored if this addition is discarded.
             "addition": {
                 "key": key,
@@ -807,7 +940,8 @@ class Requests:
         if run["state"] not in ("failed", "uncertain"):
             raise RequestError("Only a failed or uncertain run can be retried.", 409)
         # No new selection after the first one was frozen; uncertain creates reconcile.
-        state = "publishing" if run["data"].get("selected") else "queued"
+        frozen = run["data"].get("selected") or run["data"].get("clear_inbox")
+        state = "publishing" if frozen else "queued"
         # Explicit retries are manual continuations of this same run. An automatic
         # failure paused its schedule; retrying must neither be discarded as paused
         # background work nor carry pending permission to enable refreshes.
